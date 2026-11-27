@@ -6,7 +6,7 @@ import { StorageAdapter } from '../storage/adapter.js';
 import { EsedreTicket, TicketDetail, TicketLease, TicketType, TicketCategory, TicketStatus, TicketPriority, EsedreConflictError, EsedreLeaseConflictError, CURRENT_ESEDRE_VERSION, isTerminalTicketStatus } from '../types.js';
 import { EsedreVersionError } from '../migrations/index.js';
 import { resolveWorkerIdentity, isPathInside, isWorkspaceOrGitDir } from '../utils/identity.js';
-import { generateProjectSnapshot, getConflictingWorkspaceProjectCode } from '../snapshot.js';
+import { generateProjectSnapshot, getConflictingWorkspaceProjectCode, ProjectSnapshot } from '../snapshot.js';
 import { findEsedreConfig, readGlobalConfig, expandHome, EsedreConfig, resolveRemoteHost, isSelfContainedLocalWorkspace } from '../config.js';
 import { SecurityFilter } from '../securityFilter.js';
 import { HttpStorageAdapter } from '../storage/http.js';
@@ -619,9 +619,14 @@ export class EsedreMcpServer {
     return undefined;
   }
 
-  private async refreshProjectSnapshots(projectCodes: (string | undefined | null)[]): Promise<void> {
+  private async refreshProjectSnapshots(
+    projectCodes: (string | undefined | null)[],
+    options?: { includePlans?: boolean }
+  ): Promise<{ snapshotRefreshed: boolean; refreshedCount: number }> {
     const rawCodes = projectCodes.filter((c): c is string => Boolean(c && typeof c === 'string' && c.trim().length > 0));
-    if (rawCodes.length === 0) return;
+    if (rawCodes.length === 0) {
+      return { snapshotRefreshed: false, refreshedCount: 0 };
+    }
 
     // Deduplicate project codes (case-insensitive)
     const uniqueCodes: string[] = [];
@@ -634,15 +639,24 @@ export class EsedreMcpServer {
       }
     }
 
+    let refreshedCount = 0;
+
     for (const code of uniqueCodes) {
       try {
         const targetDirs = await this.resolveTargetDirsForProject(code);
         for (const targetDir of targetDirs) {
+          if (getConflictingWorkspaceProjectCode(targetDir, code)) {
+            continue;
+          }
           const lockKey = path.resolve(targetDir).toLowerCase();
           const currentLock = this.snapshotLocks.get(lockKey) || Promise.resolve();
+          let wroteTarget = false;
           const nextLock = currentLock.then(async () => {
             try {
-              await generateProjectSnapshot(this.storage, code, targetDir);
+              await generateProjectSnapshot(this.storage, code, targetDir, {
+                includePlans: options?.includePlans,
+              });
+              wroteTarget = true;
               process.stderr.write(`[Esedre MCP] Refreshed snapshot for project '${code}'\n`);
             } catch (err: any) {
               const safeReason = String(err?.message || err?.code || 'write error').replace(
@@ -654,11 +668,124 @@ export class EsedreMcpServer {
           }).catch(() => {});
           this.snapshotLocks.set(lockKey, nextLock);
           await nextLock;
+          if (wroteTarget) {
+            refreshedCount++;
+          }
         }
       } catch (err: any) {
         process.stderr.write(`[Esedre MCP] Error resolving target directories for project '${code}': ${err.message}\n`);
       }
     }
+
+    return {
+      snapshotRefreshed: refreshedCount > 0,
+      refreshedCount,
+    };
+  }
+
+  private async executeSingleProjectSnapshot(
+    projectCode: string,
+    includePlans: boolean
+  ): Promise<{
+    success: boolean;
+    version: string;
+    projectCode: string;
+    path: string | null;
+    writtenToDisk: boolean;
+    refreshedCount: number;
+    totalTickets: number;
+    lastTicketId: number;
+    activeLeasesCount: number;
+    milestonesCount: number;
+    includePlans: boolean;
+    generatedAt: string;
+  }> {
+    // Enforce SecurityFilter allow-list check first (throws EsedreAuthorizationError when unauthorized)
+    await this.storage.listTickets({ project: projectCode });
+
+    const visibleProjects = await this.storage.getProjects();
+    const matched = visibleProjects.find((p) => p.code.toLowerCase() === projectCode.toLowerCase());
+    if (visibleProjects.length > 0 && !matched) {
+      throw new Error(`Project '${projectCode}' not found`);
+    }
+    const canonicalCode = matched?.code || projectCode;
+
+    const rawTargetDirs = await this.resolveTargetDirsForProject(canonicalCode);
+    const validTargetDirs = rawTargetDirs.filter((d) => !getConflictingWorkspaceProjectCode(d, canonicalCode));
+
+    if (validTargetDirs.length === 0) {
+      const fallbackDir = this.activeWorkspaceRoot || this.options.workspaceRoot || process.cwd();
+      const memSnapshot = await generateProjectSnapshot(this.storage, canonicalCode, fallbackDir, {
+        includePlans,
+        skipDiskWrite: true,
+      });
+      return {
+        success: true,
+        version: memSnapshot.version,
+        projectCode: memSnapshot.projectCode,
+        path: null,
+        writtenToDisk: false,
+        refreshedCount: 0,
+        totalTickets: memSnapshot.totalTickets,
+        lastTicketId: memSnapshot.lastTicketId,
+        activeLeasesCount: memSnapshot.activeLeases?.length ?? 0,
+        milestonesCount: memSnapshot.milestones?.length ?? 0,
+        includePlans,
+        generatedAt: memSnapshot.generatedAt,
+      };
+    }
+
+    let firstSnapshot: ProjectSnapshot | undefined;
+    let refreshedCount = 0;
+    let lastErrorReason = '';
+
+    for (const targetDir of validTargetDirs) {
+      const lockKey = path.resolve(targetDir).toLowerCase();
+      const currentLock = this.snapshotLocks.get(lockKey) || Promise.resolve();
+      let snapOut: ProjectSnapshot | undefined;
+      let errReason = '';
+      const nextLock = currentLock
+        .then(async () => {
+          try {
+            snapOut = await generateProjectSnapshot(this.storage, canonicalCode, targetDir, { includePlans });
+            process.stderr.write(`[Esedre MCP] Refreshed snapshot for project '${canonicalCode}'\n`);
+          } catch (err: any) {
+            errReason = String(err?.message || err?.code || 'write error').replace(
+              /,\s*(?:open|stat|mkdir|rename|unlink|scandir)\s+'[^']*'(?:\s*->\s*'[^']*')?/gi,
+              ''
+            );
+            process.stderr.write(`[Esedre MCP] Failed to refresh snapshot for project '${canonicalCode}': ${errReason}\n`);
+          }
+        })
+        .catch(() => {});
+      this.snapshotLocks.set(lockKey, nextLock);
+      await nextLock;
+      if (snapOut) {
+        if (!firstSnapshot) firstSnapshot = snapOut;
+        refreshedCount++;
+      } else if (errReason) {
+        lastErrorReason = errReason;
+      }
+    }
+
+    if (!firstSnapshot) {
+      throw new Error(`Failed to write snapshot for project '${canonicalCode}': ${lastErrorReason || 'write error'}`);
+    }
+
+    return {
+      success: true,
+      version: firstSnapshot.version,
+      projectCode: firstSnapshot.projectCode,
+      path: '.esedre/snapshot.json',
+      writtenToDisk: true,
+      refreshedCount,
+      totalTickets: firstSnapshot.totalTickets,
+      lastTicketId: firstSnapshot.lastTicketId,
+      activeLeasesCount: firstSnapshot.activeLeases?.length ?? 0,
+      milestonesCount: firstSnapshot.milestones?.length ?? 0,
+      includePlans,
+      generatedAt: firstSnapshot.generatedAt,
+    };
   }
 
   private async ensureProjectSnapshotsIfMissing(projectCodes: (string | undefined | null)[]): Promise<void> {
@@ -1048,6 +1175,18 @@ export class EsedreMcpServer {
           },
         },
       },
+      {
+        name: 'esedre_snapshot',
+        description: 'Regenerate or refresh the local .esedre/snapshot.json read-only projection on disk for zero-latency agent context. Returns a compact confirmation summary without dumping the full ticket array.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: { type: 'string', description: 'Optional project code (defaults to active workspace projectCode, or pass "all" to refresh all authorized project snapshots)' },
+            includePlans: { type: 'boolean', description: 'When true, embeds implementation plan markdown (planMarkdown) in snapshot entries (default: false)' },
+            includePlan: { type: 'boolean', description: 'Alias for includePlans: embeds implementation plan markdown in snapshot entries' },
+          },
+        },
+      },
     ];
   }
 
@@ -1342,7 +1481,7 @@ export class EsedreMcpServer {
 
     const p1 = sourceTicket?.projectDescriptor?.code || sourceTicket?.meta?.project;
     const targetProjs = targetTickets.map((t) => t?.projectDescriptor?.code || t?.meta?.project);
-    await this.refreshProjectSnapshots([p1, ...targetProjs]);
+    const snapStatus = await this.refreshProjectSnapshots([p1, ...targetProjs]);
 
     const sourceProject = sourceTicket?.projectDescriptor?.code || sourceTicket?.meta?.project;
     const sourceKey = sourceProject ? `${sourceProject}-${sourceTicket.meta.id}` : `#${sourceTicket.meta.id}`;
@@ -1372,6 +1511,7 @@ export class EsedreMcpServer {
       targetSha1: targetSummaries[0]?.targetSha1,
       targets: targetSummaries,
       links: sourceTicket?.meta?.links || [],
+      snapshotRefreshed: snapStatus.snapshotRefreshed,
     };
   }
 
@@ -1422,7 +1562,7 @@ export class EsedreMcpServer {
 
     const p1 = sourceTicket?.projectDescriptor?.code || sourceTicket?.meta?.project;
     const targetProjs = targetTickets.map((t) => t?.projectDescriptor?.code || t?.meta?.project);
-    await this.refreshProjectSnapshots([p1, ...targetProjs]);
+    const snapStatus = await this.refreshProjectSnapshots([p1, ...targetProjs]);
 
     const sourceProject = sourceTicket?.projectDescriptor?.code || sourceTicket?.meta?.project;
     const sourceKey = sourceProject ? `${sourceProject}-${sourceTicket.meta.id}` : `#${sourceTicket.meta.id}`;
@@ -1451,6 +1591,7 @@ export class EsedreMcpServer {
       targetSha1: targetSummaries[0]?.targetSha1,
       targets: targetSummaries,
       links: sourceTicket?.meta?.links || [],
+      snapshotRefreshed: snapStatus.snapshotRefreshed,
     };
   }
 
@@ -1605,12 +1746,13 @@ export class EsedreMcpServer {
         await this.storage.savePlan(id, planContent, args.lastHash);
         const ticket = await this.storage.getTicket(id);
         const pCode = ticket?.projectDescriptor?.code || ticket?.meta.project;
-        await this.refreshProjectSnapshots([pCode]);
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
         return {
           success: true,
           message: `Implementation plan saved for Ticket #${id}`,
           revision: ticket?.meta?.revision,
           sha1: ticket?.sha1 || ticket?.meta?.sha1,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
         };
       }
 
@@ -1643,14 +1785,15 @@ export class EsedreMcpServer {
         });
         const pCode = created.projectDescriptor?.code || created.meta.project || args.project;
         const linkedProjects = (created.meta.links || []).map((l) => l.targetProject);
-        await this.refreshProjectSnapshots([pCode, ...linkedProjects]);
-        if (false)
-        await this.refreshProjectSnapshots([pCode]);
+        const snapStatus = await this.refreshProjectSnapshots([pCode, ...linkedProjects]);
 
-        return this.formatMcpTicketResponse(created, {
-          includeRaw: args.includeRaw,
-          mode: 'mutation',
-        });
+        return {
+          ...this.formatMcpTicketResponse(created, {
+            includeRaw: args.includeRaw,
+            mode: 'mutation',
+          }),
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
+        };
       }
 
       case 'update_ticket': {
@@ -1682,12 +1825,15 @@ export class EsedreMcpServer {
         }
         const updated = await this.storage.updateTicket(id, updates, args.lastHash);
         const pCode = updated.projectDescriptor?.code || updated.meta.project || args.project;
-        await this.refreshProjectSnapshots([pCode]);
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
 
-        return this.formatMcpTicketResponse(updated, {
-          includeRaw: args.includeRaw,
-          mode: 'mutation',
-        });
+        return {
+          ...this.formatMcpTicketResponse(updated, {
+            includeRaw: args.includeRaw,
+            mode: 'mutation',
+          }),
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
+        };
       }
 
       case 'add_comment': {
@@ -1717,11 +1863,12 @@ export class EsedreMcpServer {
         });
         const ticket = await this.storage.getTicket(id);
         const pCode = ticket?.projectDescriptor?.code || ticket?.meta.project;
-        await this.refreshProjectSnapshots([pCode]);
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
         return {
           ...comment,
           ticketRevision: ticket?.meta?.revision,
           sha1: ticket?.sha1 || ticket?.meta?.sha1,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
         };
       }
 
@@ -1779,8 +1926,11 @@ export class EsedreMcpServer {
           status: args.status,
         });
         const pCode = created.project || args.project;
-        await this.refreshProjectSnapshots([pCode]);
-        return created;
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
+        return {
+          ...created,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
+        };
       }
 
       case 'update_milestone': {
@@ -1796,8 +1946,11 @@ export class EsedreMcpServer {
           status: args.status,
         }, args.project);
         const pCode = updated.project || args.project;
-        await this.refreshProjectSnapshots([pCode]);
-        return updated;
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
+        return {
+          ...updated,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
+        };
       }
 
       case 'link_ticket': {
@@ -1944,13 +2097,14 @@ export class EsedreMcpServer {
           project: args.project,
         });
         const pCode = res.ticket?.projectDescriptor?.code || res.ticket?.meta?.project || res.lease?.project || args.project || projectCode;
-        await this.refreshProjectSnapshots([pCode]);
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
         return {
           success: true,
           renewed: res.renewed,
           overridden: res.overridden || false,
           revision: res.ticket.meta.revision,
           sha1: res.ticket.sha1,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
           lease: this.sanitizeMcpLease(res.lease),
           ticket: {
             id: res.ticket.meta.id,
@@ -1972,9 +2126,10 @@ export class EsedreMcpServer {
           project: args.project,
         });
         const pCode = lease?.project || args.project;
-        await this.refreshProjectSnapshots([pCode]);
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
         return {
           success: true,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
           lease: this.sanitizeMcpLease(lease),
         };
       }
@@ -2016,10 +2171,11 @@ export class EsedreMcpServer {
           const ticket = updatedTicket || (await this.storage.getTicket(parsedId));
           pCode = ticket?.projectDescriptor?.code || ticket?.meta.project;
         }
-        await this.refreshProjectSnapshots([pCode]);
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
         return {
           success: true,
           ...res,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
           ...(res.previousLease ? { previousLease: this.sanitizeMcpLease(res.previousLease) } : {}),
           ...(updatedTicket
             ? {
@@ -2038,6 +2194,56 @@ export class EsedreMcpServer {
           total: leases.length,
           leases: leases.map((l) => this.sanitizeMcpLease(l)),
         };
+      }
+
+      case 'refresh':
+      case 'refresh_snapshot':
+      case 'snapshot': {
+        const includePlans = Boolean(args.includePlans ?? args.includePlan);
+        const rawProjectArg =
+          (typeof args.project === 'string' && args.project.trim() ? args.project.trim() : undefined) ||
+          (typeof args.projectCode === 'string' && args.projectCode.trim() ? args.projectCode.trim() : undefined);
+
+        if (rawProjectArg && rawProjectArg.toLowerCase() === 'all') {
+          const authorizedProjects = await this.storage.getProjects();
+          const projectSummaries: Array<Record<string, any>> = [];
+          let totalRefreshedCount = 0;
+
+          for (const proj of authorizedProjects) {
+            const snapRes = await this.executeSingleProjectSnapshot(proj.code, includePlans);
+            totalRefreshedCount += snapRes.refreshedCount;
+            projectSummaries.push(snapRes);
+          }
+
+          return {
+            success: true,
+            version: CURRENT_ESEDRE_VERSION,
+            projectCode: 'all',
+            writtenToDisk: totalRefreshedCount > 0,
+            refreshedCount: totalRefreshedCount,
+            includePlans,
+            projects: projectSummaries,
+            generatedAt: new Date().toISOString(),
+          };
+        }
+
+        let targetProject =
+          rawProjectArg ||
+          this.activeProjectCode ||
+          this.options.projectCode ||
+          this.activeConfig?.projectCode ||
+          this.options.config?.projectCode;
+
+        if (!targetProject || targetProject.trim().toLowerCase() === 'all') {
+          const authorizedProjects = await this.storage.getProjects();
+          if (authorizedProjects.length === 1) {
+            targetProject = authorizedProjects[0].code;
+          } else {
+            throw new Error('Project code is required (pass project or configure projectCode in esedre.json)');
+          }
+        }
+
+        return await this.executeSingleProjectSnapshot(targetProject.trim(), includePlans);
       }
 
       default:

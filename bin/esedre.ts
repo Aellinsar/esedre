@@ -108,8 +108,9 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}lease${colors.reset}       [claim <id> | release <id> | renew <id> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--notes "..."] [--force] [--json]
                Coordinate multi-agent / multi-machine ticket ownership via TTL-backed advisory leases.
 
-  ${colors.bold}snapshot, refresh${colors.reset} [--project <code>] [--json]
+  ${colors.bold}snapshot, refresh${colors.reset} [--project <code>] [--include-plans] [--full] [--json]
                Generate lean read-only projection snapshot (.esedre/snapshot.json) for zero-latency agent context.
+               • Emits compact JSON receipt in --json mode (pass --full for full payload); run in secondary Git worktrees or after hub pulls to refresh on demand.
 
   ${colors.bold}milestone${colors.reset}   [list | get <id> | create | update <id> | delete <id>] [options] [--json]
                Manage project milestones with optional umbrella feature flags.
@@ -192,6 +193,7 @@ ${colors.bold}OPTIONS:${colors.reset}
   --push / --no-push  Enable or skip remote push during 'sync'.
   --commit / --no-commit Enable or skip local staging and commit during 'sync'.
   --host <url|local>   Override target remote Esedre daemon host URL (or 'local' for local disk).
+  --full              Stream full serialized ProjectSnapshot payload to stdout during 'snapshot --json'.
   --json              Output raw machine-readable JSON (strongly recommended for autonomous LLM coding agents).
   --last-hash <hash>  Optimistic concurrency control: last known sha1 hash of the ticket from 'get'.
   --force             Bypass optimistic concurrency last-hash conflict checks on writes.
@@ -1203,6 +1205,7 @@ async function main(): Promise<void> {
           process.exit(1);
         }
         const includePlans = Boolean(flags['include-plans'] || flags['includePlans']);
+        const isFull = Boolean(flags['full']);
         const configuredCode =
           typeof discovered.config?.projectCode === 'string' && discovered.config.projectCode.trim()
             ? discovered.config.projectCode.trim()
@@ -1233,7 +1236,29 @@ async function main(): Promise<void> {
         const targetOutputDir = explicitTargetDir || discovered.workspaceRoot;
         const snapshot = await generateProjectSnapshot(storage, projectCode, targetOutputDir, { includePlans });
         if (isJson) {
-          console.log(JSON.stringify(snapshot, null, 2));
+          if (isFull) {
+            console.log(JSON.stringify(snapshot, null, 2));
+          } else {
+            console.log(
+              JSON.stringify(
+                {
+                  success: true,
+                  version: snapshot.version,
+                  projectCode: snapshot.projectCode,
+                  path: '.esedre/snapshot.json',
+                  writtenToDisk: true,
+                  totalTickets: snapshot.totalTickets,
+                  lastTicketId: snapshot.lastTicketId,
+                  activeLeasesCount: snapshot.activeLeases?.length ?? 0,
+                  milestonesCount: snapshot.milestones?.length ?? 0,
+                  includePlans,
+                  generatedAt: snapshot.generatedAt,
+                },
+                null,
+                2
+              )
+            );
+          }
         } else {
           console.log(`${colors.green}✔ Generated projection snapshot for project '${projectCode}'${colors.reset}`);
           console.log(`  • Location: .esedre/snapshot.json`);

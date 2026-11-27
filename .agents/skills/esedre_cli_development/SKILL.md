@@ -48,7 +48,7 @@ This skill documents how to maintain, extend, and debug the Esedre CLI executabl
 | `projects` | `esedre projects [--json]` | Lists registered projects that are within the current authorized scope. |
 | `rename-project` | `esedre rename-project <oldCode> <newCode> [--name "<name>"]` | Renames a project code across directory storage paths, manifests, and tickets. |
 | `project` | `esedre project set <code> [--name "<name>"]` | Updates project metadata (such as display name). |
-| `snapshot`, `refresh` | `esedre snapshot [--project <code>] [--include-plans]` | Re-generates or refreshes `.esedre/snapshot.json` projection (`totalTickets`, `lastTicketId`, `activeLeases`, `tickets`) with lifecycle-tiered compaction (`planMarkdown` omitted by default unless `--include-plans` is passed; `Completed`/`Rejected` tickets projected as compact index records). |
+| `snapshot`, `refresh` | `esedre snapshot [--project <code>] [--include-plans] [--full] [--json]` | Re-generates or refreshes `.esedre/snapshot.json` projection (`totalTickets`, `lastTicketId`, `activeLeases`, `tickets`) with lifecycle-tiered compaction (`planMarkdown` omitted by default unless `--include-plans` is passed; `Completed`/`Rejected` tickets projected as compact index records). In `--json` mode, emits a compact confirmation receipt by default (`writtenToDisk`, `totalTickets`, `lastTicketId`, `generatedAt`); pass `--full` to stream the complete `ProjectSnapshot` JSON to `stdout`. Each Git checkout or secondary `git worktree` maintains an independent `.gitignored` `.esedre/snapshot.json` refreshed on demand via `ese snapshot` (or hydrated lazily on first MCP read). |
 | `upgrade` | `esedre upgrade [<path>] [-p\|--project <code>] [--all \| -a] [--force \| -f] [--json]` | Upgrades workspace configuration, project data schema versions (with backups in `~/.esedre/backups/`), scripts, wrappers, workspace & global Antigravity MCP configs, and agent skills across current, target project, or all registered workspaces, warning if `AGENTS.md` or `GEMINI.md` exceeds 24,000 bytes. |
 | `mcp` | `esedre mcp` | Starts the Model Context Protocol stdio server. |
 | `hook` | `esedre hook agy-pre-tool` | Evaluates the Antigravity `PreToolUse` isolation hook and writes `~/.esedre/mcp-active-context.json` for global MCP daemon scoping. |
@@ -78,7 +78,7 @@ This skill documents how to maintain, extend, and debug the Esedre CLI executabl
 - **Mandatory Pre-Edit Backup Invariant**: Any diagnostic, repair, or automated fix operation (such as future `ese doctor` or `ese fix` routines) that mutates, rewrites, or repairs configuration files, manifests, tickets, plans, or source code MUST create an atomic timestamped backup (`.bak` or `.esedre/backups/<timestamp>/`) before modifying any file on disk.
 - **24,000-Byte Rule Truncation Warning (`checkAgentRuleSizes`)**: During `ese init` and `ese upgrade`, Esedre inspects `AGENTS.md` and `GEMINI.md` in the workspace root and emits a non-fatal warning if either file exceeds `24,000` bytes so developers know to move detailed subsystem docs into `.agents/skills/`.
 
-## 6. Windows Shell & Batch Wrapper Invariants
+## 6. Cross-Platform Shell & Launcher Wrapper Invariants
 
 1. **Windows CMD Wrapper (`ese.cmd` / `esedre.cmd`)**:
    - Subroutine dispatch: `call :run %*` with `goto :eof` and `exit /b %ERRORLEVEL%`. Eliminates legacy parenthesized blocks around `goto :done` that invalidate `cmd.exe` token stream memory in consuming repositories.
@@ -88,3 +88,7 @@ This skill documents how to maintain, extend, and debug the Esedre CLI executabl
 2. **PowerShell Wrapper (`ese.ps1` / `esedre.ps1`)**:
    - Set console and output encoding to UTF-8 at startup (`[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`, `$OutputEncoding = [System.Text.Encoding]::UTF8`).
    - Ensures non-ASCII Unicode characters render cleanly across Windows hosts.
+3. **Universal Node Launcher & Bundle Precedence (`.esedre/ese.mjs`)**:
+   - Shell wrappers (`esedre.cmd`, `esedre.ps1`, `esedre`) delegate to `.esedre/ese.mjs` before falling back to `node_modules/esedre`, global `ese`, or `npx`.
+   - Bundle resolution strictly follows: `ESEDRE_BUNDLE_PATH` -> in-tree/sibling `dist/esedre.mjs` -> canonical `projects.Esedre` registered in `~/.esedre/config.json` (honoring `ESEDRE_GLOBAL_DIR` for hermetic test isolation) -> host-app `node_modules/esedre/dist/esedre.mjs` -> global `ese` / `esedre` -> `npx --yes esedre`.
+   - This guarantees nested directories and secondary Git worktrees resolve the active developer engine build ahead of older UI-embedded `node_modules/esedre` packages.

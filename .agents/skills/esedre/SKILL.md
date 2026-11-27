@@ -12,9 +12,9 @@ Esedre is the developer ticketing and LLM coding partner coordination platform. 
 All ticket discovery, inspection, and state management strictly follow this positive ingress hierarchy:
 
 1. **Step 1 (Default for Read-Only Inspection) - Local Snapshot Projection**:
-   Always read `.esedre/snapshot.json` in the workspace root first. It provides an immediate, zero-latency local projection containing all active and completed tickets, summaries (for non-terminal tickets), plan presence (`hasPlan: boolean`; full plans are fetched via `esedre_get_plan` or `.esedre/ese plan <id>`, or projected with `--include-plans`), revision numbers, completion dates (`completedAt`), and staleness metrics (`daysSinceUpdate`).
+   Always read `.esedre/snapshot.json` in the workspace root first. It provides an immediate, zero-latency local index containing all active and completed tickets, summaries (for non-terminal tickets), links, plan presence (`hasPlan: boolean`), revision numbers, hashes (`sha1`), completion dates (`completedAt`), and staleness metrics (`daysSinceUpdate`). Full plan markdown (`planMarkdown`) and parsed specification arrays (`breakdown`, `technicalDetails`, `openQuestions`, `comments`) are intentionally omitted from the default snapshot to keep it compact; fetch them via `esedre_get_ticket` / `esedre_get_plan` (or pass `includePlans: true` / `--include-plans` when embedding plans).
 2. **Step 2 (Dynamic Queries & State Mutations) - Esedre MCP Tools**:
-   Use first-class MCP tools when active in the session (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_update_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_add_comment`).
+   Use first-class MCP tools when active in the session (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_update_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_add_comment`, `esedre_snapshot`). Mutating MCP tools automatically refresh `.esedre/snapshot.json` in the active workspace and canonical registered repository, returning `snapshotRefreshed: boolean`.
 3. **Step 3 (Terminal & Script Fallback) - In-Repo CLI Wrapper**:
    - **POSIX (macOS, Linux, Git Bash, WSL)**: `.esedre/ese <command>` (e.g. `.esedre/ese get`, `.esedre/ese plan`, `.esedre/ese update`, `.esedre/ese lease`, `.esedre/ese snapshot [--include-plans]`).
    - **Windows (PowerShell / CMD)**: `.\.esedre\ese.cmd <command>` or `.\.esedre\ese.ps1 <command>` (do not invoke the extensionless POSIX script `.esedre/ese` directly in PowerShell or `cmd.exe`, as Windows will fail or prompt to select an application to open the file).
@@ -44,6 +44,7 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 | `esedre_create_milestone` | Create a project milestone with optional umbrella flag | `title`, `project`, `featureFlag`, `status`, `targetDate`, `description` |
 | `esedre_update_milestone` | Update milestone status, umbrella flag, or title | `milestoneId`, `project`, `title`, `featureFlag`, `status`, `targetDate`, `description` |
 | `esedre_add_comment` | Append developer or agent comment | `ticketId`, `text`/`content`/`comment`, `file`, `author` |
+| `esedre_snapshot` | Regenerate `.esedre/snapshot.json` on disk (e.g. in secondary Git worktrees, after external hub pulls, or with plans) and return compact confirmation summary | `project` (optional, or `all`), `includePlans` |
 
 ## 2. Core CLI Commands (Fallback via `run_command`)
 
@@ -85,11 +86,11 @@ Both `esedre` and `ese` work interchangeably. On POSIX shells use `.esedre/ese <
 ```
 
 ### Ticket Specification (`detail.md`) Sections
-When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or `esedre_update_ticket`), the snapshot compiler and UI parser recognize both `##` and `###` headings (and preserve custom headings such as `## Problem`, `## Proposed Solution`, or `## Acceptance Criteria` in `detail.breakdown`):
-- `### Summary`: Concise overview of the problem or feature.
+When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or `esedre_update_ticket`), the specification parser and UI recognize both `##` and `###` headings (and preserve custom headings such as `## Problem`, `## Proposed Solution`, or `## Acceptance Criteria` in `detail.breakdown`):
+- `### Summary`: Concise overview of the problem or feature (projected into `.esedre/snapshot.json` for non-terminal tickets).
 - `### Feature Breakdown` (or aliases `### Task Breakdown`, `### Fix Breakdown`, `### Implementation Breakdown`): Numbered or bulleted deliverables and fix steps (indented sub-bullets are preserved under their parent item). Use `### Fix Breakdown` or `### Task Breakdown` naturally for `Bug` and `Tools` tickets.
 - `### Technical Details` (or `### Technical Details & Architecture`): Bold-keyed architectural notes (e.g. `- **Architecture**: ...`, `- **Key Modules**: ...`, `- **Root Cause**: ...`, `- **Technical Detail**: ...`).
-- `### Open Questions` (or `### Open Questions & Decisions`): Unresolved design questions (`- **QuestionId**: Question text?`), which populate `openQuestions[]` in `.esedre/snapshot.json`.
+- `### Open Questions` (or `### Open Questions & Decisions`): Unresolved design questions (`- **QuestionId**: Question text?`), which populate `detail.openQuestions[]` in `esedre_get_ticket` / `ese get`.
 
 ### Ticket Leases (`ese lease`)
 ```bash
@@ -127,9 +128,11 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 
 ### Regenerate Snapshot
 ```bash
-.esedre/ese snapshot [--include-plans] [--json]
-.esedre/ese refresh [--include-plans] [--json]
+# Returns compact confirmation receipt in --json mode; pass --full to stream the full ProjectSnapshot payload
+.esedre/ese snapshot [--include-plans] [--full] [--json]
+.esedre/ese refresh [--include-plans] [--full] [--json]
 ```
+Each Git checkout or secondary `git worktree` maintains its own `.gitignored` `.esedre/snapshot.json`. Fresh checkouts and worktrees hydrate lazily on the first MCP read (`ensureProjectSnapshotsIfMissing`); when switching into an existing secondary worktree or after pulling external data hub commits, run `esedre_snapshot` (or `.esedre/ese snapshot`) to refresh that checkout on demand.
 
 ### Server Lifecycle & Daemon Management
 ```bash
