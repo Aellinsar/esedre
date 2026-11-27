@@ -214,4 +214,17 @@ Tickets with uncompleted `blocked-by` links have `isBlocked: true` projected dyn
    - Runs Git with `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`, fetches and rebases (`git rebase --autostash <remote>/<branch>`) before pushing (plus one automatic fetch + rebase retry on concurrent push race), and runs `git rebase --abort` inside the working-tree lock if rebase fails, recording `status: 'conflict'` in `~/.esedre/sync-status.json`.
    - When upstream pulls advance `HEAD`, `GitSyncCoordinator` notifies `WeakRef`-registered `FilesystemStorageAdapter` instances and `apiServer` to invalidate in-memory ticket, milestone, and HTTP ETag caches immediately.
 
+## 13. Read-Only Snapshot Projection Contract (`src/snapshot.ts`)
+
+1. **Lifecycle-Tiered Compaction (`TicketSnapshotEntry`)**:
+   - `.esedre/snapshot.json` provides a zero-latency local index (`version`, `projectCode`, `generatedAt`, `totalTickets`, `lastTicketId`, `tickets`, `milestones`, `activeLeases`).
+   - **Active Tickets (`Planned`, `In Development`)**: Project `id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `complexity`, `estimatedEffort`, `project`, `milestone`, `featureFlag`, `inheritedFeatureFlag`, `summary`, `links`, `isBlocked`, `lease` (with `worktree` redacted), `hasPlan`, `createdAt`, `updatedAt`, `revision`, `daysSinceUpdate`, and `sha1`.
+   - **Terminal Tickets (`Completed`, `Rejected`)**: Compacted to lightweight index entries (`id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `project`, `milestone`, `hasPlan`, `completedAt`, `revision`, `sha1`), omitting `summary`, `links`, and staleness counters.
+2. **Intentional Omissions vs Dynamic Reads**:
+   - Full implementation plans (`planMarkdown`) and parsed `detail.md` arrays (`breakdown[]`, `technicalDetails[]`, `openQuestions[]`, `comments[]`) are omitted from `.esedre/snapshot.json` by default to keep workspace snapshots small and fast to parse (`includePlans: true` / `--include-plans` embeds `planMarkdown` when requested).
+   - Agents inspect `detail.openQuestions[]`, `detail.breakdown[]`, `detail.technicalDetails[]`, and `comments[]` via `esedre_get_ticket` / `ese get`, and full plans via `esedre_get_plan` / `ese plan`.
+3. **Workspace Guard & Per-Worktree Isolation**:
+   - `getConflictingWorkspaceProjectCode` prevents workspace-less hub project snapshots from overwriting another project's `.esedre/snapshot.json` (`skipDiskWrite` also bypasses disk writes when streaming standalone JSON).
+   - Because `.esedre/snapshot.json` is `.gitignored`, each clone or `git worktree` owns an independent file on disk: MCP mutations refresh the active workspace and canonical registered repository, fresh worktrees lazily hydrate on first MCP read, and existing secondary worktrees refresh on demand via `esedre_snapshot` or `ese snapshot`.
+
 

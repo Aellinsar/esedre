@@ -12,6 +12,7 @@ import {
   ESE_WRAPPER_BASH,
   WRAPPER_PS1,
   ESE_WRAPPER_PS1,
+  ESEDRE_SKILL_TEMPLATE,
 } from '../src/upgrade.js';
 import {
   getGlobalConfigDir,
@@ -463,6 +464,95 @@ describe('Tier 1: Cross-Platform Compatibility Contracts (Esedre-100)', () => {
       const mjsContent = fs.readFileSync(path.join(wsDir, '.esedre', 'ese.mjs'), 'utf-8');
       expect(mjsContent).toContain('/opt/homebrew/lib/node_modules/esedre/dist/esedre.mjs');
       expect(mjsContent).toContain('/usr/local/lib/node_modules/esedre/dist/esedre.mjs');
+    });
+  });
+
+  describe('8. Snapshot Skill Expectations & Wrapper Engine Priority (Esedre-120)', () => {
+    it('documents snapshot index scope accurately without claiming openQuestions[] in .esedre/snapshot.json', () => {
+      const repoSkill = fs.readFileSync(
+        path.join(repoRoot, '.agents', 'skills', 'esedre', 'SKILL.md'),
+        'utf-8'
+      );
+      expect(ESEDRE_SKILL_TEMPLATE).not.toContain('openQuestions[]` in `.esedre/snapshot.json');
+      expect(repoSkill).not.toContain('openQuestions[]` in `.esedre/snapshot.json');
+      expect(ESEDRE_SKILL_TEMPLATE).toContain('detail.openQuestions[]');
+      expect(repoSkill).toContain('detail.openQuestions[]');
+    });
+
+    it('prioritizes registered Esedre engine repo from ESEDRE_GLOBAL_DIR/config.json ahead of local node_modules/esedre across nested folders', () => {
+      const registeredEngineDir = path.join(tempRoot, 'engine-source', 'esedre');
+      fs.mkdirSync(path.join(registeredEngineDir, 'dist'), { recursive: true });
+      fs.writeFileSync(
+        path.join(registeredEngineDir, 'dist', 'esedre.mjs'),
+        'console.log("esedre v9.9.9-registered-engine");\n',
+        'utf-8'
+      );
+
+      const nestedWorktreeDir = path.join(tempRoot, 'worktrees', 'deep', 'nested', 'app-wt');
+      fs.mkdirSync(path.join(nestedWorktreeDir, 'node_modules', 'esedre', 'dist'), { recursive: true });
+      fs.writeFileSync(
+        path.join(nestedWorktreeDir, 'node_modules', 'esedre', 'dist', 'esedre.mjs'),
+        'console.log("esedre v0.1.0-stale-node-modules");\n',
+        'utf-8'
+      );
+
+      plantWrappers(nestedWorktreeDir);
+
+      fs.writeFileSync(
+        path.join(customGlobalDir, 'config.json'),
+        JSON.stringify(
+          {
+            version: '1.3.0',
+            projects: {
+              esedre: registeredEngineDir,
+            },
+          },
+          null,
+          2
+        ) + '\n',
+        'utf-8'
+      );
+
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env, ESEDRE_GLOBAL_DIR: customGlobalDir };
+      delete cleanEnv.ESEDRE_BUNDLE_PATH;
+
+      // 1. Node launcher (.esedre/ese.mjs) picks registered engine over stale node_modules
+      const mjsOut = execFileSync(
+        process.execPath,
+        [path.join(nestedWorktreeDir, '.esedre', 'ese.mjs'), '--version'],
+        { cwd: nestedWorktreeDir, encoding: 'utf-8', env: cleanEnv }
+      ).trim();
+      expect(mjsOut).toBe('esedre v9.9.9-registered-engine');
+
+      // 2. Native shell wrapper (.esedre/ese.cmd or ./.esedre/ese) also delegates to ese.mjs and picks registered engine
+      if (process.platform === 'win32') {
+        const cmdOut = execFileSync(
+          'cmd.exe',
+          ['/c', path.join(nestedWorktreeDir, '.esedre', 'ese.cmd'), '--version'],
+          { cwd: nestedWorktreeDir, encoding: 'utf-8', windowsHide: true, env: cleanEnv }
+        ).trim();
+        expect(cmdOut).toBe('esedre v9.9.9-registered-engine');
+      } else {
+        const posixOut = execFileSync(
+          path.join(nestedWorktreeDir, '.esedre', 'ese'),
+          ['--version'],
+          { cwd: nestedWorktreeDir, encoding: 'utf-8', env: cleanEnv }
+        ).trim();
+        expect(posixOut).toBe('esedre v9.9.9-registered-engine');
+      }
+
+      // 3. When no Esedre engine repo is registered in ESEDRE_GLOBAL_DIR/config.json, falls back to node_modules hermetically without leaking to os.homedir()
+      fs.writeFileSync(
+        path.join(customGlobalDir, 'config.json'),
+        JSON.stringify({ version: '1.3.0', projects: {} }, null, 2) + '\n',
+        'utf-8'
+      );
+      const fallbackOut = execFileSync(
+        process.execPath,
+        [path.join(nestedWorktreeDir, '.esedre', 'ese.mjs'), '--version'],
+        { cwd: nestedWorktreeDir, encoding: 'utf-8', env: cleanEnv }
+      ).trim();
+      expect(fallbackOut).toBe('esedre v0.1.0-stale-node-modules');
     });
   });
 });

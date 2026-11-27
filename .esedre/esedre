@@ -16,6 +16,9 @@ fi
 if [ -f "$DIR/../esedre/dist/esedre.mjs" ]; then
   exec node "$DIR/../esedre/dist/esedre.mjs" "$@"
 fi
+if [ -f "$DIR/ese.mjs" ] && command -v node >/dev/null 2>&1; then
+  exec node "$DIR/ese.mjs" "$@"
+fi
 if [ -f "$DIR/../node_modules/esedre/dist/esedre.mjs" ]; then
   exec node "$DIR/../node_modules/esedre/dist/esedre.mjs" "$@"
 fi

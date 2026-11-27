@@ -29,6 +29,11 @@ if (Test-Path $distEsedre) {
     & node $distEsedre @args
     exit $LASTEXITCODE
 }
+$eseMjsLauncher = Join-Path $scriptDir "ese.mjs"
+if (Test-Path $eseMjsLauncher) {
+    & node $eseMjsLauncher @args
+    exit $LASTEXITCODE
+}
 $nodeModulesEsedre = Join-Path $scriptDir "..\node_modules\esedre\dist\esedre.mjs"
 if (Test-Path $nodeModulesEsedre) {
     & node $nodeModulesEsedre @args

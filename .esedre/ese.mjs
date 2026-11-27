@@ -13,13 +13,16 @@ let configuredRepoBundle = '';
 try {
   const cfgPaths = [
     path.join(scriptDir, 'config.json'),
-    ...(process.env.ESEDRE_GLOBAL_DIR ? [path.join(process.env.ESEDRE_GLOBAL_DIR, 'config.json')] : []),
-    path.join(os.homedir(), '.esedre', 'config.json'),
+    ...(process.env.ESEDRE_GLOBAL_DIR
+      ? [path.join(process.env.ESEDRE_GLOBAL_DIR, 'config.json')]
+      : [path.join(os.homedir(), '.esedre', 'config.json')]),
   ];
   for (const cp of cfgPaths) {
     if (fs.existsSync(cp)) {
       const cfg = JSON.parse(fs.readFileSync(cp, 'utf-8'));
-      const repo = cfg?.projects?.Esedre || cfg?.projects?.esedre || cfg?.projects?.ESEDRE;
+      const projects = cfg?.projects && typeof cfg.projects === 'object' ? cfg.projects : {};
+      const matchKey = Object.keys(projects).find((k) => k.trim().toLowerCase() === 'esedre');
+      const repo = matchKey ? projects[matchKey] : undefined;
       if (typeof repo === 'string' && repo.trim()) {
         const expanded = repo.startsWith('~/') || repo.startsWith('~\\') ? path.join(os.homedir(), repo.slice(2)) : repo;
         const candidate = path.resolve(expanded, 'dist/esedre.mjs');
@@ -36,12 +39,12 @@ const candidates = [
   path.resolve(localWrapperDir, '../dist/esedre.mjs'),
   path.resolve(localWrapperDir, '../../esedre/dist/esedre.mjs'),
   path.resolve(localWrapperDir, '../esedre/dist/esedre.mjs'),
-  path.resolve(localWrapperDir, '../node_modules/esedre/dist/esedre.mjs'),
   path.resolve(scriptDir, '../dist/esedre.mjs'),
   path.resolve(scriptDir, '../../esedre/dist/esedre.mjs'),
   path.resolve(scriptDir, '../esedre/dist/esedre.mjs'),
-  path.resolve(scriptDir, '../node_modules/esedre/dist/esedre.mjs'),
   ...(configuredRepoBundle ? [configuredRepoBundle] : []),
+  path.resolve(localWrapperDir, '../node_modules/esedre/dist/esedre.mjs'),
+  path.resolve(scriptDir, '../node_modules/esedre/dist/esedre.mjs'),
   ...(process.env.APPDATA ? [path.join(process.env.APPDATA, 'npm', 'node_modules', 'esedre', 'dist', 'esedre.mjs')] : []),
   ...(process.env.NPM_CONFIG_PREFIX ? [
     path.join(process.env.NPM_CONFIG_PREFIX, 'lib', 'node_modules', 'esedre', 'dist', 'esedre.mjs'),

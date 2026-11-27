@@ -31,6 +31,8 @@ const BOOLEAN_OPTIONS: Record<string, { short?: string }> = {
   'no-include-completed': {},
   includeCompleted: {},
   compact: {},
+  full: {},
+  'no-full': {},
   raw: {},
   blocked: {},
   'no-blocked': {},

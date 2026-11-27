@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { FilesystemStorageAdapter } from '../src/storage/filesystem.js';
+import { SecurityFilter } from '../src/securityFilter.js';
 import { EsedreMcpServer } from '../src/mcp/server.js';
 import { CURRENT_ESEDRE_VERSION } from '../src/types.js';
 
@@ -83,6 +84,7 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
     expect(toolNames).toContain('esedre_get_plan');
     expect(toolNames).toContain('esedre_save_plan');
     expect(toolNames).toContain('esedre_add_comment');
+    expect(toolNames).toContain('esedre_snapshot');
     expect(toolNames).not.toContain('esedre_list_projects'); // Eliminated tool
   });
 
@@ -639,7 +641,153 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
 
       expect(res.error).toBeUndefined();
       expect(res.result).toBeDefined();
-      expect(res.result.content[0].text).toContain('Resilient ticket');
+      const errPayload = JSON.parse(res.result.content[0].text);
+      expect(errPayload.meta.title).toBe('Resilient ticket');
+      expect(errPayload.snapshotRefreshed).toBe(false);
+    });
+
+    it('exposes esedre_snapshot MCP tool with compact host-path-redacted summary, includePlans, project=all, allow-list enforcement, and snapshotRefreshed flags (Ticket #119)', async () => {
+      const snapshotPath = path.join(workspaceDir, '.esedre', 'snapshot.json');
+
+      const createRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1190,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            title: 'Snapshot Tool Ticket',
+            project: 'Conquest',
+          },
+        },
+      });
+      const createdPayload = JSON.parse(createRes.result.content[0].text);
+      expect(createdPayload.snapshotRefreshed).toBe(true);
+
+      const planRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1191,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_save_plan',
+          arguments: {
+            ticketId: 1,
+            planMarkdown: '## Plan\n1. Verify MCP snapshot tool',
+          },
+        },
+      });
+      const planPayload = JSON.parse(planRes.result.content[0].text);
+      expect(planPayload.snapshotRefreshed).toBe(true);
+
+      const updateRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1192,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_update_ticket',
+          arguments: {
+            ticketId: 1,
+            summary: 'Updated summary with snapshotRefreshed flag',
+          },
+        },
+      });
+      const updatePayload = JSON.parse(updateRes.result.content[0].text);
+      expect(updatePayload.snapshotRefreshed).toBe(true);
+
+      // Remove snapshot.json to simulate a fresh clone or branch switch
+      fs.unlinkSync(snapshotPath);
+      expect(fs.existsSync(snapshotPath)).toBe(false);
+
+      // Regenerate via esedre_snapshot (default: includePlans = false)
+      const snapRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1193,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_snapshot',
+          arguments: {},
+        },
+      });
+      expect(snapRes.error).toBeUndefined();
+      const snapText = snapRes.result.content[0].text;
+      // Host Path Redaction Invariant: must never leak raw workspaceDir in MCP tool response
+      expect(snapText).not.toContain(workspaceDir);
+      const snapPayload = JSON.parse(snapText);
+      expect(snapPayload.success).toBe(true);
+      expect(snapPayload.projectCode).toBe('Conquest');
+      expect(snapPayload.path).toBe('.esedre/snapshot.json');
+      expect(snapPayload.writtenToDisk).toBe(true);
+      expect(snapPayload.refreshedCount).toBe(1);
+      expect(snapPayload.totalTickets).toBe(1);
+      expect(snapPayload.lastTicketId).toBe(1);
+      expect(snapPayload.includePlans).toBe(false);
+      expect(snapPayload.tickets).toBeUndefined();
+
+      expect(fs.existsSync(snapshotPath)).toBe(true);
+      const onDiskDefault = JSON.parse(fs.readFileSync(snapshotPath, 'utf-8'));
+      expect(onDiskDefault.tickets[0].hasPlan).toBe(true);
+      expect(onDiskDefault.tickets[0].planMarkdown).toBeUndefined();
+
+      // Regenerate via esedre_snapshot with includePlans: true
+      const snapWithPlansRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1194,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_snapshot',
+          arguments: {
+            project: 'Conquest',
+            includePlans: true,
+          },
+        },
+      });
+      expect(snapWithPlansRes.error).toBeUndefined();
+      const snapWithPlansPayload = JSON.parse(snapWithPlansRes.result.content[0].text);
+      expect(snapWithPlansPayload.includePlans).toBe(true);
+      expect(snapWithPlansPayload.tickets).toBeUndefined();
+      const onDiskWithPlans = JSON.parse(fs.readFileSync(snapshotPath, 'utf-8'));
+      expect(onDiskWithPlans.tickets[0].planMarkdown).toContain('## Plan');
+
+      // Support project: "all" across authorized projects
+      const snapAllRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1195,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_snapshot',
+          arguments: { project: 'all' },
+        },
+      });
+      expect(snapAllRes.error).toBeUndefined();
+      const snapAllPayload = JSON.parse(snapAllRes.result.content[0].text);
+      expect(snapAllPayload.success).toBe(true);
+      expect(snapAllPayload.projectCode).toBe('all');
+      expect(snapAllPayload.refreshedCount).toBe(1);
+      expect(Array.isArray(snapAllPayload.projects)).toBe(true);
+      expect(snapAllPayload.projects[0].projectCode).toBe('Conquest');
+
+      // Enforce SecurityFilter allow-list (-32603) on unauthorized project
+      const scopedStorage = new SecurityFilter(wsAdapter, {
+        projectCode: 'Conquest',
+        allowedProjects: ['Conquest'],
+      });
+      const scopedMcp = new EsedreMcpServer(scopedStorage, {
+        workspaceRoot: workspaceDir,
+        projectCode: 'Conquest',
+        config: { projectCode: 'Conquest', allowedProjects: ['Conquest'] },
+      });
+      const deniedRes = await callRpc(scopedMcp, {
+        jsonrpc: '2.0',
+        id: 1196,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_snapshot',
+          arguments: { project: 'SecretOps' },
+        },
+      });
+      expect(deniedRes.error).toBeDefined();
+      expect(deniedRes.error.code).toBe(-32603);
+      expect(deniedRes.error.message).toMatch(/Access Denied|not authorized/i);
     });
 
     it('returns compact confirmation payload for link_ticket and unlink_ticket', async () => {

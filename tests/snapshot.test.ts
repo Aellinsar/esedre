@@ -314,7 +314,7 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
   });
 
   describe('CLI Command Integration: ese snapshot', () => {
-    it('generates snapshot via ese snapshot --project Core --json', async () => {
+    it('generates snapshot and emits compact JSON receipt by default via ese snapshot --project Core --json (Ticket #118)', async () => {
       await adapter.createTicket({ title: 'CLI Ticket 1', projectCode: 'Core' });
 
       // Write .esedre/esedre.json in tempDir
@@ -338,14 +338,54 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
         }
       );
 
+      const parsed = JSON.parse(stdout);
+      expect(parsed.success).toBe(true);
+      expect(parsed.projectCode).toBe('Core');
+      expect(parsed.version).toBe(CURRENT_ESEDRE_VERSION);
+      expect(parsed.path).toBe('.esedre/snapshot.json');
+      expect(parsed.writtenToDisk).toBe(true);
+      expect(parsed.totalTickets).toBe(1);
+      expect(parsed.lastTicketId).toBe(1);
+      expect(parsed.includePlans).toBe(false);
+      expect(parsed.tickets).toBeUndefined();
+
+      const snapshotFile = path.join(tempDir, '.esedre', 'snapshot.json');
+      expect(fs.existsSync(snapshotFile)).toBe(true);
+      const onDisk: ProjectSnapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf-8'));
+      expect(onDisk.tickets[0].title).toBe('CLI Ticket 1');
+    });
+
+    it('streams full ProjectSnapshot payload when --full is passed alongside --json (Ticket #118)', async () => {
+      const created = await adapter.createTicket({ title: 'CLI Full Ticket 1', projectCode: 'Core' });
+      await adapter.savePlan(created.meta.id, '## Full Snapshot Plan\n1. Step one');
+
+      fs.mkdirSync(path.join(tempDir, '.esedre'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tempDir, '.esedre', 'esedre.json'),
+        JSON.stringify({ version: CURRENT_ESEDRE_VERSION, projectCode: 'Core' }),
+        'utf-8'
+      );
+
+      const stdout = execFileSync(
+        process.execPath,
+        [cliPath, 'snapshot', '--project', 'Core', '--include-plans', '--full', '--json'],
+        {
+          cwd: tempDir,
+          encoding: 'utf-8',
+          env: {
+            ...process.env,
+            ESEDRE_GLOBAL_DIR: path.join(tempDir, 'global-store'),
+          },
+        }
+      );
+
       const parsed: ProjectSnapshot = JSON.parse(stdout);
       expect(parsed.projectCode).toBe('Core');
       expect(parsed.version).toBe(CURRENT_ESEDRE_VERSION);
       expect(parsed.totalTickets).toBe(1);
-      expect(parsed.tickets[0].title).toBe('CLI Ticket 1');
-
-      const snapshotFile = path.join(tempDir, '.esedre', 'snapshot.json');
-      expect(fs.existsSync(snapshotFile)).toBe(true);
+      expect(Array.isArray(parsed.tickets)).toBe(true);
+      expect(parsed.tickets[0].title).toBe('CLI Full Ticket 1');
+      expect(parsed.tickets[0].planMarkdown).toContain('## Full Snapshot Plan');
     });
 
     it('generates snapshot via ese snapshot without --project using workspace config', async () => {
@@ -371,9 +411,11 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
         }
       );
 
-      const parsed: ProjectSnapshot = JSON.parse(stdout);
+      const parsed = JSON.parse(stdout);
+      expect(parsed.success).toBe(true);
       expect(parsed.projectCode).toBe('Core');
       expect(parsed.totalTickets).toBe(1);
+      expect(parsed.tickets).toBeUndefined();
     });
 
     it('prints clean human-readable confirmation when --json is omitted', async () => {

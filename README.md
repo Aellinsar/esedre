@@ -125,7 +125,7 @@ Core day-to-day workflow commands for scoping, viewing, planning, and verifying 
 | `unlink` | `ese unlink <sourceId> <targetId...> [--relation <relation>]` | Remove bi-directional links between a source ticket and one or more target tickets. |
 | `milestone` | `ese milestone [list\|get\|create\|update\|delete] [args...]` | Manage project milestones and umbrella feature flags with deliverables tracking. |
 | `comment` | `ese comment <id> ["<text>"] [--file <path>] [--text\|--content "..."] [--author "..."]` | Append a developer or LLM agent note to ticket history. |
-| `snapshot`, `refresh` | `ese snapshot [--project <code>] [--include-plans] [--json]` | Generate or refresh projection `.esedre/snapshot.json` (`totalTickets`, `lastTicketId`, `activeLeases`, `tickets` with `hasPlan: boolean`) for zero-latency agent context. |
+| `snapshot`, `refresh` | `ese snapshot [--project <code>] [--include-plans] [--full] [--json]` | Generate or refresh projection `.esedre/snapshot.json` (`totalTickets`, `lastTicketId`, `activeLeases`, `tickets` with `hasPlan: boolean`) for zero-latency agent context (`--json` returns a compact receipt; pass `--full` for full payload). Run on demand when switching into an existing secondary `git worktree` or after pulling external hub commits. |
 | `projects` | `ese projects [--json]` | List registered projects within authorized scope. |
 
 ### Service Daemon Commands
@@ -274,6 +274,7 @@ To connect Esedre to **Google Antigravity**, **Claude Code**, **Cursor**, or any
 - `esedre_create_milestone`: Create a project milestone with optional umbrella feature flag and target date.
 - `esedre_update_milestone`: Update milestone status, title, description, or umbrella feature flag.
 - `esedre_add_comment`: Append developer or LLM agent verification notes via inline `text` / `content` / `comment` or `file` path.
+- `esedre_snapshot`: Regenerate `.esedre/snapshot.json` on disk (with optional `project` or `"all"`, and `includePlans`) and return a compact confirmation summary without dumping the full ticket array; mutating MCP tools also return `snapshotRefreshed: boolean`.
 
 ### Cross-Project Linked Issues & Dependencies
 
