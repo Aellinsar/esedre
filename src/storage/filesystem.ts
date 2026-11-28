@@ -289,7 +289,31 @@ export class FilesystemStorageAdapter implements StorageAdapter {
             (fallbackWatcher as any).unref();
           }
           this.activeWatchers.set(resolvedTicketsDir, fallbackWatcher);
-          const attachSubWatchers = () => { try { for (const ent of fs.readdirSync(resolvedTicketsDir, { withFileTypes: true })) { if (!ent.isDirectory()) continue; const subDir = path.join(resolvedTicketsDir, ent.name); if (this.activeWatchers.has(subDir)) continue; try { const sw = fs.watch(subDir, { persistent: false }, () => this.invalidateTicketCache(subDir)); sw.on('error', () => { try { sw.close(); } catch {} this.activeWatchers.delete(subDir); }); if (typeof (sw as any).unref === 'function') (sw as any).unref(); this.activeWatchers.set(subDir, sw); } catch {} } } catch {} }; attachSubWatchers(); fallbackWatcher.on('change', () => attachSubWatchers());
+          const attachSubWatchers = (invalidateNew = false) => {
+            try {
+              for (const ent of fs.readdirSync(resolvedTicketsDir, { withFileTypes: true })) {
+                if (!ent.isDirectory()) continue;
+                const subDir = path.join(resolvedTicketsDir, ent.name);
+                if (this.activeWatchers.has(subDir)) continue;
+                try {
+                  const sw = fs.watch(subDir, { persistent: false }, () => this.invalidateTicketCache(subDir));
+                  sw.on('error', () => {
+                    try { sw.close(); } catch {}
+                    this.activeWatchers.delete(subDir);
+                  });
+                  if (typeof (sw as any).unref === 'function') {
+                    (sw as any).unref();
+                  }
+                  this.activeWatchers.set(subDir, sw);
+                  if (invalidateNew) {
+                    this.invalidateTicketCache(subDir);
+                  }
+                } catch {}
+              }
+            } catch {}
+          };
+          attachSubWatchers(false);
+          fallbackWatcher.on('change', () => attachSubWatchers(true));
         } catch {}
       }
     }
