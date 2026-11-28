@@ -873,13 +873,14 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_get_ticket',
-        description: 'Retrieve full details for a ticket including metadata, summary, feature breakdown, open decisions, and comments.',
+        description: 'Retrieve full details for a ticket including metadata, summary, feature breakdown, open decisions, comments, links, lease, hasPlan, and sha1. Omits planMarkdown by default (pass includePlan: true or call esedre_get_plan to read the implementation plan).',
         inputSchema: {
           type: 'object',
           properties: {
             ticketId: { type: ['number', 'integer', 'string'], description: 'Numeric ticket ID (e.g. 12, 101) or compound key (e.g. Core-12)' },
             id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: numeric ticket ID or compound key' },
             project: { type: 'string', description: 'Optional project code when numeric ticketId is used' },
+            includePlan: { type: 'boolean', description: 'When true, includes implementation plan markdown (planMarkdown) inline (default: false; use includePlan: true or esedre_get_plan when reading plans).' },
             includeRaw: { type: 'boolean', description: 'When true, includes raw unparsed markdown in ticket.detail.raw (default: false). When omitted or false, detail.hasUnparsedMarkdown is set to true if code blocks or tables were omitted from parsed arrays.' },
           },
         },
@@ -949,6 +950,8 @@ export class EsedreMcpServer {
                 required: ['relation'],
               },
             },
+            includePlan: { type: 'boolean', description: 'When true, echoes implementation plan markdown (planMarkdown) in the response (default: false; hasPlan is always returned)' },
+            includeContent: { type: 'boolean', description: 'When true, echoes full detail and planMarkdown in the response (default: false)' },
             includeRaw: { type: 'boolean', description: 'When true, includes raw unparsed markdown in ticket.detail.raw (default: false)' },
           },
           required: ['title'],
@@ -956,7 +959,7 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_update_ticket',
-        description: 'Update an existing ticket state (status, type, title, complexity, effort, active planning flag, feature flag, summary, detail, or plan).',
+        description: 'Update an existing ticket state (status, type, title, complexity, effort, active planning flag, feature flag, summary, detail, or plan). Omits planMarkdown and unchanged detail/comments from the response by default (pass includeContent: true to echo full content).',
         inputSchema: {
           type: 'object',
           properties: {
@@ -978,6 +981,9 @@ export class EsedreMcpServer {
             detailMarkdown: { type: 'string', description: 'Updated specification markdown for ticket detail' },
             plan: { type: 'string', description: 'Updated implementation plan markdown content' },
             planMarkdown: { type: 'string', description: 'Updated implementation plan markdown content (alias for plan)' },
+            includePlan: { type: 'boolean', description: 'When true, includes implementation plan markdown (planMarkdown) in the response (default: false; hasPlan is always returned)' },
+            includeDetails: { type: 'boolean', description: 'When true, includes parsed detail and comments even when detail was not modified in this update (default: false)' },
+            includeContent: { type: 'boolean', description: 'When true, includes both parsed detail/comments and planMarkdown in the response (default: false)' },
             includeRaw: { type: 'boolean', description: 'When true, includes raw unparsed markdown in ticket.detail.raw (default: false)' },
             lastHash: { type: 'string', description: 'Optimistic concurrency control: last known sha1 hash of the ticket' },
           },
@@ -1285,34 +1291,76 @@ export class EsedreMcpServer {
 
   private formatMcpTicketResponse(
     ticket: EsedreTicket,
-    options: { includeRaw?: boolean; mode: 'get' | 'mutation' }
-  ): EsedreTicket {
+    options: {
+      includeRaw?: boolean;
+      includePlan?: boolean;
+      includeDetails?: boolean;
+      includeContent?: boolean;
+      detailModified?: boolean;
+      mode: 'get' | 'create' | 'update';
+    }
+  ): Record<string, any> {
+    const includeContent = Boolean(options.includeContent);
+    const includePlan = Boolean(options.includePlan || includeContent);
+    const includeRaw = Boolean(options.includeRaw);
+    const includeDetails =
+      options.mode === 'get' ||
+      options.mode === 'create' ||
+      Boolean(options.detailModified || options.includeDetails || includeContent || includeRaw);
+    const includeComments =
+      options.mode === 'get' ||
+      options.mode === 'create' ||
+      Boolean(options.includeDetails || includeContent);
+
+    const hasPlan = Boolean(ticket.planMarkdown && ticket.planMarkdown.trim().length > 0);
     const { links: _metaLinks, lease: _metaLease, ...cleanMeta } = ticket.meta;
-    const responseTicket: EsedreTicket = {
-      ...ticket,
+    const {
+      planMarkdown: _rawPlanMarkdown,
+      detail: rawDetail,
+      comments: rawComments,
+      answers: rawAnswers,
+      inlineComments: rawInlineComments,
+      projectDescriptor: rawProjectDescriptor,
+      lease: rawLease,
+      ...restTicket
+    } = ticket;
+
+    const responseTicket: Record<string, any> = {
+      ...restTicket,
       meta: cleanMeta,
-      ...(ticket.lease ? { lease: this.sanitizeMcpLease(ticket.lease) as TicketLease } : {}),
+      hasPlan,
+      ...(includePlan ? { planMarkdown: ticket.planMarkdown || null } : {}),
     };
 
-    if (responseTicket.projectDescriptor) {
-      const { colors: _colors, ...cleanDescriptor } = responseTicket.projectDescriptor;
+    if (rawLease !== undefined) {
+      responseTicket.lease = rawLease ? (this.sanitizeMcpLease(rawLease) as TicketLease) : null;
+    }
+
+    if (rawProjectDescriptor) {
+      const { colors: _colors, ...cleanDescriptor } = rawProjectDescriptor;
       responseTicket.projectDescriptor = cleanDescriptor;
     }
 
-    if (responseTicket.detail) {
-      const shouldIncludeRaw = Boolean(options.includeRaw);
-
-      if (!shouldIncludeRaw) {
-        const hasUnparsed = this.hasOmittedRichMarkdown(responseTicket.detail);
-        const { raw: _raw, ...cleanDetail } = responseTicket.detail;
+    if (includeDetails && rawDetail) {
+      if (!includeRaw) {
+        const hasUnparsed = this.hasOmittedRichMarkdown(rawDetail);
+        const { raw: _raw, ...cleanDetail } = rawDetail;
         responseTicket.detail = {
           ...(cleanDetail as TicketDetail),
           ...(hasUnparsed ? { hasUnparsedMarkdown: true } : {}),
         };
       } else {
-        const { hasUnparsedMarkdown: _unparsed, ...fullDetail } = responseTicket.detail;
+        const { hasUnparsedMarkdown: _unparsed, ...fullDetail } = rawDetail;
         responseTicket.detail = { ...(fullDetail as TicketDetail) };
       }
+    }
+
+    if (includeComments) {
+      responseTicket.comments = rawComments || [];
+      if (rawAnswers !== undefined) responseTicket.answers = rawAnswers;
+      if (rawInlineComments !== undefined) responseTicket.inlineComments = rawInlineComments;
+    } else if (Array.isArray(rawComments) && rawComments.length > 0) {
+      responseTicket.commentsCount = rawComments.length;
     }
 
     return responseTicket;
@@ -1726,6 +1774,7 @@ export class EsedreMcpServer {
         ]);
         return this.formatMcpTicketResponse(ticket, {
           includeRaw: args.includeRaw,
+          includePlan: args.includePlan,
           mode: 'get',
         });
       }
@@ -1790,7 +1839,9 @@ export class EsedreMcpServer {
         return {
           ...this.formatMcpTicketResponse(created, {
             includeRaw: args.includeRaw,
-            mode: 'mutation',
+            includePlan: args.includePlan,
+            includeContent: args.includeContent,
+            mode: 'create',
           }),
           snapshotRefreshed: snapStatus.snapshotRefreshed,
         };
@@ -1826,11 +1877,19 @@ export class EsedreMcpServer {
         const updated = await this.storage.updateTicket(id, updates, args.lastHash);
         const pCode = updated.projectDescriptor?.code || updated.meta.project || args.project;
         const snapStatus = await this.refreshProjectSnapshots([pCode]);
+        const detailModified =
+          args.summary !== undefined ||
+          args.detail !== undefined ||
+          args.detailMarkdown !== undefined;
 
         return {
           ...this.formatMcpTicketResponse(updated, {
             includeRaw: args.includeRaw,
-            mode: 'mutation',
+            includePlan: args.includePlan,
+            includeDetails: args.includeDetails,
+            includeContent: args.includeContent,
+            detailModified,
+            mode: 'update',
           }),
           snapshotRefreshed: snapStatus.snapshotRefreshed,
         };
@@ -1955,86 +2014,10 @@ export class EsedreMcpServer {
 
       case 'link_ticket': {
         return this.handleLinkTicket(args);
-        const sourceRaw = args.sourceTicketId ?? args.id ?? args.sourceId ?? args.ticketId;
-        const targetRaw = args.targetTicketId ?? args.targetId;
-        if (!sourceRaw && !targetRaw) {
-          throw new Error('sourceTicketId and targetTicketId are required');
-        }
-        if (!sourceRaw) {
-          throw new Error('sourceTicketId is required');
-        }
-        if (!targetRaw) {
-          throw new Error('targetTicketId is required');
-        }
-        if (!args.relation) {
-          throw new Error('relation is required');
-        }
-        const sourceId = this.parseTicketId(sourceRaw, 'sourceTicketId', args.project);
-        const targetId = this.parseTicketId(targetRaw, 'targetTicketId', args.project);
-        const relation = String(args.relation).toLowerCase().replace(/_/g, '-') as any;
-        const result = await this.storage.addTicketLink(sourceId, relation, targetId, {
-          author: args.author || 'Agent',
-          project: args.project,
-        });
-        const p1 = result.source?.projectDescriptor?.code || result.source?.meta?.project;
-        const p2 = result.target?.projectDescriptor?.code || result.target?.meta?.project;
-        await this.refreshProjectSnapshots([p1, p2]);
-
-        const sourceProject = result.source?.projectDescriptor?.code || result.source?.meta?.project;
-        const sourceKey = sourceProject ? `${sourceProject}-${result.source.meta.id}` : `#${result.source.meta.id}`;
-        const targetProject = result.target?.projectDescriptor?.code || result.target?.meta?.project;
-        const targetKey = result.target
-          ? (targetProject ? `${targetProject}-${result.target?.meta.id}` : `#${result.target?.meta.id}`)
-          : String(targetId);
-
-        return {
-          success: true,
-          sourceKey,
-          relation,
-          targetKey,
-          sourceRevision: result.source?.meta?.revision || 1,
-          targetRevision: result.target?.meta?.revision,
-          links: result.source?.meta?.links || [],
-        };
       }
 
       case 'unlink_ticket': {
         return this.handleUnlinkTicket(args);
-        const sourceRaw = args.sourceTicketId ?? args.id ?? args.sourceId ?? args.ticketId;
-        const targetRaw = args.targetTicketId ?? args.targetId;
-        if (!sourceRaw && !targetRaw) {
-          throw new Error('sourceTicketId and targetTicketId are required');
-        }
-        if (!sourceRaw) {
-          throw new Error('sourceTicketId is required');
-        }
-        if (!targetRaw) {
-          throw new Error('targetTicketId is required');
-        }
-        const sourceId = this.parseTicketId(sourceRaw, 'sourceTicketId', args.project);
-        const targetId = this.parseTicketId(targetRaw, 'targetTicketId', args.project);
-        const result = await this.storage.removeTicketLink(sourceId, targetId, {
-          project: args.project,
-        });
-        const p1 = result.source?.projectDescriptor?.code || result.source?.meta?.project;
-        const p2 = result.target?.projectDescriptor?.code || result.target?.meta?.project;
-        await this.refreshProjectSnapshots([p1, p2]);
-
-        const sourceProject = result.source?.projectDescriptor?.code || result.source?.meta?.project;
-        const sourceKey = sourceProject ? `${sourceProject}-${result.source.meta.id}` : `#${result.source.meta.id}`;
-        const targetProject = result.target?.projectDescriptor?.code || result.target?.meta?.project;
-        const targetKey = result.target
-          ? (targetProject ? `${targetProject}-${result.target?.meta.id}` : `#${result.target?.meta.id}`)
-          : String(targetId);
-
-        return {
-          success: true,
-          sourceKey,
-          targetKey,
-          sourceRevision: result.source?.meta?.revision || 1,
-          targetRevision: result.target?.meta?.revision,
-          links: result.source?.meta?.links || [],
-        };
       }
 
       case 'claim_ticket': {
