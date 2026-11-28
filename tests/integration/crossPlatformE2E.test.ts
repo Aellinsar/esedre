@@ -895,6 +895,10 @@ describe('Tier 2: Cross-Platform Black-Box Subprocess, MCP Pipe & Daemon E2E (Es
         // Prime in-memory cache and initialize ticket watchers via prewarmCache()
         await storage.prewarmCache();
         expect(recursiveThrew).toBe(true);
+
+        // Allow OS watcher registration to settle (macOS libuv FSEvents schedules
+        // FSEventStreamCreate(kFSEventStreamEventIdSinceNow) asynchronously on a CFRunLoop thread)
+        await new Promise((r) => setTimeout(r, process.platform === 'darwin' ? 120 : 30));
         const genBefore = storage.getCacheGeneration();
 
         const initialList = await storage.listTickets({ project: 'PERSONAL' });
@@ -906,12 +910,29 @@ describe('Tier 2: Cross-Platform Black-Box Subprocess, MCP Pipe & Daemon E2E (Es
         const metaObj = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
         metaObj.title = 'Externally Updated Title';
         metaObj.revision = (metaObj.revision || 1) + 1;
-        const futureTime = new Date(Date.now() + 500);
-        fs.writeFileSync(metaPath, JSON.stringify(metaObj, null, 2) + '\n', 'utf-8');
-        fs.utimesSync(metaPath, futureTime, futureTime);
+        const serializedMeta = JSON.stringify(metaObj, null, 2) + '\n';
+        const writeExternalMeta = () => {
+          const futureTime = new Date(Date.now() + 1000);
+          fs.writeFileSync(metaPath, serializedMeta, 'utf-8');
+          fs.utimesSync(metaPath, futureTime, futureTime);
+        };
+        writeExternalMeta();
 
-        // Give non-recursive subdirectory watcher a brief tick to fire onFsEvent
-        await new Promise((r) => setTimeout(r, 120));
+        // Poll bounded intervals for non-recursive subdirectory watcher delivery
+        // (macOS FSEvents coalesces events and dispatches via background CFRunLoop + uv_async_send)
+        const deadline = Date.now() + 3000;
+        let retriedAfterLateRegistration = false;
+        while (storage.getCacheGeneration() <= genBefore && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 40));
+          if (
+            !retriedAfterLateRegistration &&
+            storage.getCacheGeneration() <= genBefore &&
+            Date.now() + 2400 < deadline
+          ) {
+            retriedAfterLateRegistration = true;
+            writeExternalMeta();
+          }
+        }
         expect(storage.getCacheGeneration()).toBeGreaterThan(genBefore);
 
         const refreshedTicket = await storage.getTicket('Personal-1');
