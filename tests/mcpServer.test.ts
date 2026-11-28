@@ -2054,6 +2054,194 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       const commentPayload = JSON.parse(addCommentContentRes.result.content[0].text);
       expect(commentPayload.text).toBe('Comment posted using content parameter alias.');
     });
+
+    it('omits unconditional planMarkdown and unchanged detail/comments bloat across esedre_get_ticket, esedre_create_ticket, and esedre_update_ticket (Ticket #121)', async () => {
+      // 0. Inspect tools/list schemas for includePlan / includeContent / includeDetails
+      const toolsListRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1210,
+        method: 'tools/list',
+      });
+      const tools = toolsListRes.result.tools;
+      const getSchema = tools.find((t: any) => t.name === 'esedre_get_ticket');
+      const createSchema = tools.find((t: any) => t.name === 'esedre_create_ticket');
+      const updateSchema = tools.find((t: any) => t.name === 'esedre_update_ticket');
+      expect(getSchema.inputSchema.properties.includePlan).toBeDefined();
+      expect(getSchema.description).toContain('esedre_get_plan');
+      expect(createSchema.inputSchema.properties.includePlan).toBeDefined();
+      expect(createSchema.inputSchema.properties.includeContent).toBeDefined();
+      expect(updateSchema.inputSchema.properties.includePlan).toBeDefined();
+      expect(updateSchema.inputSchema.properties.includeDetails).toBeDefined();
+      expect(updateSchema.inputSchema.properties.includeContent).toBeDefined();
+
+      // 1. Create ticket WITH a large planMarkdown -> omits planMarkdown echo by default while setting hasPlan: true
+      const largePlan = '## Detailed Implementation Plan\n' + '- Step item with architectural notes\n'.repeat(120);
+      const createRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1211,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            title: 'Compact MCP Payload Ticket',
+            project: 'Conquest',
+            detail: '### Summary\nInitial summary text.\n\n### Feature Breakdown\n1. Deliverable one',
+            planMarkdown: largePlan,
+          },
+        },
+      });
+      expect(createRes.error).toBeUndefined();
+      const created = JSON.parse(createRes.result.content[0].text);
+      expect(created.hasPlan).toBe(true);
+      expect(created.planMarkdown).toBeUndefined();
+      expect(created.detail?.summary).toBe('Initial summary text.');
+
+      // 1b. Create ticket without plan -> hasPlan: false, planMarkdown omitted; with includePlan: true -> planMarkdown: null
+      const noPlanCreateRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1212,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            title: 'No Plan Ticket',
+            project: 'Conquest',
+          },
+        },
+      });
+      const createdNoPlan = JSON.parse(noPlanCreateRes.result.content[0].text);
+      expect(createdNoPlan.hasPlan).toBe(false);
+      expect(createdNoPlan.planMarkdown).toBeUndefined();
+
+      // Append a comment on ticket #1 so we can verify comment omission on metadata-only updates
+      await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1213,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_add_comment',
+          arguments: {
+            ticketId: created.meta.id,
+            project: 'Conquest',
+            text: 'Verification comment history entry.',
+            author: 'Agent-121',
+          },
+        },
+      });
+
+      // 2. esedre_get_ticket omits planMarkdown by default (includePlan = false) and hydrates when includePlan: true
+      const getDefaultRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1214,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_get_ticket',
+          arguments: { ticketId: created.meta.id, project: 'Conquest' },
+        },
+      });
+      expect(getDefaultRes.error).toBeUndefined();
+      const fetchedDefault = JSON.parse(getDefaultRes.result.content[0].text);
+      expect(fetchedDefault.hasPlan).toBe(true);
+      expect(fetchedDefault.planMarkdown).toBeUndefined();
+      expect(fetchedDefault.detail?.summary).toBe('Initial summary text.');
+      expect(fetchedDefault.comments).toHaveLength(1);
+
+      const getWithPlanRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1215,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_get_ticket',
+          arguments: { ticketId: created.meta.id, project: 'Conquest', includePlan: true },
+        },
+      });
+      const fetchedWithPlan = JSON.parse(getWithPlanRes.result.content[0].text);
+      expect(fetchedWithPlan.hasPlan).toBe(true);
+      expect(fetchedWithPlan.planMarkdown).toBe(largePlan.trimEnd() + '\n');
+
+      const getNoPlanHydratedRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1216,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_get_ticket',
+          arguments: { ticketId: createdNoPlan.meta.id, project: 'Conquest', includePlan: true },
+        },
+      });
+      const fetchedNoPlanHydrated = JSON.parse(getNoPlanHydratedRes.result.content[0].text);
+      expect(fetchedNoPlanHydrated.hasPlan).toBe(false);
+      expect(fetchedNoPlanHydrated.planMarkdown).toBeNull();
+
+      // 3. Status-only esedre_update_ticket omits planMarkdown, unchanged detail, and comments array by default
+      const statusOnlyUpdateRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1217,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_update_ticket',
+          arguments: {
+            ticketId: created.meta.id,
+            project: 'Conquest',
+            status: 'Completed',
+            lastHash: fetchedDefault.sha1,
+          },
+        },
+      });
+      expect(statusOnlyUpdateRes.error).toBeUndefined();
+      const statusUpdated = JSON.parse(statusOnlyUpdateRes.result.content[0].text);
+      expect(statusUpdated.meta.status).toBe('Completed');
+      expect(statusUpdated.meta.completedAt).toBeDefined();
+      expect(statusUpdated.hasPlan).toBe(true);
+      expect(statusUpdated.planMarkdown).toBeUndefined();
+      expect(statusUpdated.detail).toBeUndefined();
+      expect(statusUpdated.comments).toBeUndefined();
+      expect(statusUpdated.commentsCount).toBe(1);
+      expect(statusUpdated.sha1).toMatch(/^[0-9a-f]{40}$/);
+
+      // 4. Detail-mutating esedre_update_ticket includes updated parsed detail while still omitting planMarkdown and comments
+      const detailUpdateRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1218,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_update_ticket',
+          arguments: {
+            ticketId: created.meta.id,
+            project: 'Conquest',
+            summary: 'Refined summary after completion.',
+            lastHash: statusUpdated.sha1,
+          },
+        },
+      });
+      expect(detailUpdateRes.error).toBeUndefined();
+      const detailUpdated = JSON.parse(detailUpdateRes.result.content[0].text);
+      expect(detailUpdated.detail?.summary).toBe('Refined summary after completion.');
+      expect(detailUpdated.planMarkdown).toBeUndefined();
+      expect(detailUpdated.comments).toBeUndefined();
+
+      // 5. esedre_update_ticket with includeContent: true returns full detail, comments, and planMarkdown
+      const fullContentUpdateRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1219,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_update_ticket',
+          arguments: {
+            ticketId: created.meta.id,
+            project: 'Conquest',
+            priority: 'High',
+            includeContent: true,
+            lastHash: detailUpdated.sha1,
+          },
+        },
+      });
+      expect(fullContentUpdateRes.error).toBeUndefined();
+      const fullUpdated = JSON.parse(fullContentUpdateRes.result.content[0].text);
+      expect(fullUpdated.meta.priority).toBe('High');
+      expect(fullUpdated.detail?.summary).toBe('Refined summary after completion.');
+      expect(fullUpdated.comments).toHaveLength(1);
+      expect(fullUpdated.planMarkdown).toContain('## Detailed Implementation Plan');
+    });
   });
 });
 
