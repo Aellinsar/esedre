@@ -27,6 +27,8 @@ import {
   RegisterProjectInput,
   DuplicateProjectWarning,
   SyncDataHubCallOptions,
+  MoveTicketsInput,
+  MoveTicketsResult,
 } from './storage/adapter.js';
 import { EsedreConfig, isProjectAuthorized, EsedreAuthorizationError } from './config.js';
 import { isPathInside } from './utils/identity.js';
@@ -718,5 +720,65 @@ export class SecurityFilter implements StorageAdapter {
       throw new Error('Data hub sync is not supported by the active storage adapter.');
     }
     return this.target.syncDataHub(options);
+  }
+
+  public async moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResult> {
+    if (!input.targetProject || !input.targetProject.trim()) {
+      throw new Error('Target project is required to move tickets.');
+    }
+    if (!isProjectAuthorized(input.targetProject.trim(), this.config.allowedProjects)) {
+      throw new EsedreAuthorizationError(input.targetProject.trim());
+    }
+    if (
+      input.sourceProject &&
+      input.sourceProject.trim() &&
+      !isProjectAuthorized(input.sourceProject.trim(), this.config.allowedProjects)
+    ) {
+      throw new EsedreAuthorizationError(input.sourceProject.trim());
+    }
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      throw new Error('At least one ticketId is required to move.');
+    }
+
+    const qualifiedIds: Array<number | string> = [];
+    for (const rawId of input.ticketIds) {
+      const strId = String(rawId).trim().replace(/^#/, '');
+      const prefixMatch = strId.match(/^([a-zA-Z0-9]{1,8})[-_:](\d+)$/);
+      if (prefixMatch && !isProjectAuthorized(prefixMatch[1], this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(prefixMatch[1]);
+      }
+      const { lookupId, ticket } = await this.resolveTicketLookup(rawId, input.sourceProject);
+      if (ticket) {
+        const code = ticket.projectDescriptor?.code || ticket.meta.project;
+        if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
+          throw new EsedreAuthorizationError(code);
+        }
+      }
+      qualifiedIds.push(lookupId);
+    }
+
+    try {
+      const res = await this.target.moveTickets({
+        ...input,
+        ticketIds: qualifiedIds,
+        sourceProject: input.sourceProject || this.config.projectCode,
+      });
+      return {
+        ...res,
+        moved: res.moved.map((entry) => ({
+          ...entry,
+          sourceTicket: this.redactLinks(entry.sourceTicket),
+          targetTicket: this.redactLinks(entry.targetTicket),
+        })),
+        affectedProjects: res.affectedProjects.filter((p) =>
+          isProjectAuthorized(p, this.config.allowedProjects)
+        ),
+      };
+    } catch (err: any) {
+      if (err instanceof EsedreLeaseConflictError) {
+        throw new EsedreLeaseConflictError(err.ticketKey, this.redactLease(err.activeLease)!);
+      }
+      throw err;
+    }
   }
 }

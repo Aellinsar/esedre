@@ -1182,6 +1182,46 @@ export class EsedreMcpServer {
         },
       },
       {
+        name: 'esedre_move_ticket',
+        description: 'Move one or more tickets to another project (clone and close original). Clones specification, implementation plan, comments, answers, inline comments, and attachments into targetProject with sequential IDs, migrates third-party/blocker links, and closes the original ticket as Rejected (auto-unlinking it from its source milestone). Defaults linkOriginal to true (relates-to link) and milestoneMode to clear (returning warnings[] if a milestone was unlinked unless milestoneMode is set).',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ticketId: { type: ['number', 'integer', 'string'], description: 'Single ticket ID or prefixed key (e.g. "Lab151-18" or 18) to move' },
+            id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: ticket ID or prefixed key' },
+            ticketIds: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Batch array of ticket IDs or prefixed keys to move together (preserving intra-batch links)',
+            },
+            targetProject: { type: 'string', description: 'Destination project code (e.g. "Sleep", "Esedre")' },
+            to: { type: 'string', description: 'Alias for targetProject: destination project code' },
+            project: { type: 'string', description: 'Optional source project code when passing bare numeric ticket IDs' },
+            sourceProject: { type: 'string', description: 'Alias for project: optional source project code' },
+            linkOriginal: {
+              type: 'boolean',
+              description: 'When true (default), links the Rejected original and new ticket with relates-to and provenance comments. Set false for zero cross-project linkage.',
+            },
+            link: { type: 'boolean', description: 'Alias for linkOriginal' },
+            milestoneMode: {
+              type: 'string',
+              enum: ['clone', 'select', 'keep', 'clear'],
+              description: 'How to handle source ticket milestones in targetProject: "clone" (create/reuse matching milestone in targetProject), "select" (assign to milestone parameter), "keep" (preserve cross-project <Source>:<Milestone>), or "clear" (unassign, default).',
+            },
+            milestone: {
+              type: ['string', 'null'],
+              description: 'Target milestone title or ID when milestoneMode is "select" (or pass "none"/null to clear)',
+            },
+            author: { type: 'string', description: 'Optional author name for move provenance comments and links' },
+            holder: { type: 'string', description: 'Optional active lease holder identity verifying ownership of leased source tickets' },
+            workerId: { type: 'string', description: 'Alias for holder' },
+            force: { type: 'boolean', description: 'Bypass active lease ownership checks or allow re-moving an already Rejected ticket' },
+            lastHash: { type: 'string', description: 'Optional optimistic concurrency sha1 hash when moving a single ticket' },
+          },
+          required: ['targetProject'],
+        },
+      },
+      {
         name: 'esedre_snapshot',
         description: 'Regenerate or refresh the local .esedre/snapshot.json read-only projection on disk for zero-latency agent context. Returns a compact confirmation summary without dumping the full ticket array.',
         inputSchema: {
@@ -2018,6 +2058,81 @@ export class EsedreMcpServer {
 
       case 'unlink_ticket': {
         return this.handleUnlinkTicket(args);
+      }
+
+      case 'move_ticket': {
+        const rawTargetProject = String(args.targetProject ?? args.to ?? '').trim();
+        if (!rawTargetProject) {
+          const err: any = new Error('Missing required parameter: targetProject');
+          err.code = -32602;
+          throw err;
+        }
+        const sourceProject = (args.sourceProject ?? args.project)?.trim();
+        const rawIds: Array<number | string> =
+          Array.isArray(args.ticketIds) && args.ticketIds.length > 0
+            ? args.ticketIds
+            : args.ticketId !== undefined && args.ticketId !== null
+              ? [args.ticketId]
+              : args.id !== undefined && args.id !== null
+                ? [args.id]
+                : [];
+        if (rawIds.length === 0) {
+          const err: any = new Error('Missing required parameter: ticketId or ticketIds');
+          err.code = -32602;
+          throw err;
+        }
+        const parsedTicketIds = rawIds.map((raw) =>
+          this.parseTicketId(raw, 'Ticket ID', sourceProject)
+        );
+        const holder = args.holder || args.workerId;
+        const author = args.author || holder || 'mcp-agent';
+        const linkOriginal =
+          args.linkOriginal !== undefined
+            ? Boolean(args.linkOriginal)
+            : args.link !== undefined
+              ? Boolean(args.link)
+              : true;
+
+        const res = await this.storage.moveTickets({
+          ticketIds: parsedTicketIds,
+          targetProject: rawTargetProject,
+          sourceProject,
+          linkOriginal,
+          milestoneMode: args.milestoneMode,
+          milestone: args.milestone,
+          author,
+          holder,
+          force: Boolean(args.force),
+          lastHash: args.lastHash,
+        });
+
+        const snapStatus = await this.refreshProjectSnapshots(res.affectedProjects);
+        return {
+          success: true,
+          targetProject: res.targetProject,
+          moved: res.moved.map((m) => ({
+            fromKey: m.fromKey,
+            fromProject: m.fromProject,
+            fromId: m.fromId,
+            toKey: m.toKey,
+            toProject: m.toProject,
+            toId: m.toId,
+            title: m.title,
+            linkedOriginal: m.linkedOriginal,
+            milestone: m.milestone ?? null,
+            ...(m.clonedMilestone
+              ? { clonedMilestoneId: m.clonedMilestone.id, clonedMilestoneTitle: m.clonedMilestone.title }
+              : {}),
+            migratedLinksCount: m.migratedLinksCount,
+            sourceSha1: m.sourceTicket.sha1,
+            targetSha1: m.targetTicket.sha1,
+            targetRevision: m.targetTicket.meta.revision,
+          })),
+          clonedMilestones: res.clonedMilestones,
+          affectedProjects: res.affectedProjects,
+          warnings: res.warnings,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
+        };
       }
 
       case 'claim_ticket': {

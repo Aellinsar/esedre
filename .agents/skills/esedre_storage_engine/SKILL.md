@@ -19,6 +19,7 @@ All storage engines implement the `StorageAdapter` contract defined in `src/stor
 - `getTicket(id: number | string): Promise<EsedreTicket | null>`
 - `createTicket(input: CreateTicketInput): Promise<EsedreTicket>`
 - `updateTicket(id: number | string, updates: UpdateTicketInput, lastHash?: string): Promise<EsedreTicket>`
+- `moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResult>`
 - `claimTicket(input: ClaimLeaseInput): Promise<ClaimLeaseResult>`
 - `renewLease(input: RenewLeaseInput): Promise<TicketLease>`
 - `releaseTicket(input: ReleaseLeaseInput): Promise<{ released: boolean; ticketKey: string; previousLease?: TicketLease }>`

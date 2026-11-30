@@ -63,6 +63,10 @@ import {
   CreateTicketInput,
   UpdateTicketInput,
   ListTicketsFilter,
+  MoveMilestoneMode,
+  MoveTicketsInput,
+  MovedTicketEntry,
+  MoveTicketsResult,
   RegisterProjectInput,
   DuplicateProjectWarning,
   SyncDataHubCallOptions,
@@ -134,6 +138,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
   private workspaceRoot: string;
   private config: EsedreConfig;
   private isConfigExplicit = false;
+  private initialExplicitConfig?: EsedreConfig;
   private lastConfigCheck = 0;
   private configTtlMs = 3000;
   private duplicateProjectWarnings: DuplicateProjectWarning[] = [];
@@ -514,6 +519,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     this.workspaceRoot = workspaceRoot || this.resolveWorkspaceRoot();
     if (config) {
       this.config = config;
+      this.initialExplicitConfig = { ...config };
       this.isConfigExplicit = true;
       this.lastConfigCheck = Date.now();
     } else {
@@ -554,6 +560,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
         try {
           const discovered = findEsedreConfig(this.workspaceRoot, { fallbackToGlobal: true });
           this.config = {
+            ...(this.initialExplicitConfig || {}),
             ...discovered.config,
             allowedProjects: ['*'],
           };
@@ -1518,6 +1525,10 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     if (this.config.projectCode && this.config.projectCode.toLowerCase() === oldLower) {
       this.config.projectCode = cleanNew;
       if (input.newName) this.config.projectName = input.newName.trim();
+      if (this.initialExplicitConfig?.projectCode?.toLowerCase() === oldLower) {
+        this.initialExplicitConfig.projectCode = cleanNew;
+        if (input.newName) this.initialExplicitConfig.projectName = input.newName.trim();
+      }
     }
     if (Array.isArray(this.config.allowedProjects)) {
       const idx = this.config.allowedProjects.findIndex((p) => p.toLowerCase() === oldLower);
@@ -4884,6 +4895,700 @@ ${cleanSummary || 'Summary to be defined.'}
       push: options.push,
       commit: options.commit,
       force: options.force ?? true,
+    });
+  }
+
+  private copyDirectoryRecursiveSync(srcDir: string, destDir: string): void {
+    if (!fs.existsSync(srcDir)) return;
+    fs.mkdirSync(destDir, { recursive: true });
+    const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const srcPath = path.join(srcDir, entry.name);
+      const destPath = path.join(destDir, entry.name);
+      if (entry.isDirectory()) {
+        this.copyDirectoryRecursiveSync(srcPath, destPath);
+      } else if (entry.isFile()) {
+        fs.copyFileSync(srcPath, destPath);
+      }
+    }
+  }
+
+  private rewriteMovedAttachmentRefs(text: string, oldKey: string, oldId: number, newKey: string): string {
+    if (!text || !text.includes('attachment?')) return text;
+    const encodedNew = encodeURIComponent(newKey);
+    const candidates = [
+      encodeURIComponent(oldKey),
+      oldKey,
+      String(oldId),
+    ];
+    let updated = text;
+    for (const cand of candidates) {
+      const escaped = cand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(/api/planning/attachment\\?ticketId=)${escaped}(?=&|\\)|\\s|"|'|$)`, 'gi');
+      updated = updated.replace(re, `$1${encodedNew}`);
+    }
+    return updated;
+  }
+
+  public async moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResult> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      throw new Error('At least one ticketId is required to move.');
+    }
+    const rawTargetProj = String(input.targetProject || '').trim();
+    if (!rawTargetProj) {
+      throw new Error('Target project is required to move tickets.');
+    }
+
+    const validMilestoneModes: MoveMilestoneMode[] = ['clone', 'select', 'keep', 'clear'];
+    if (input.milestoneMode !== undefined && !validMilestoneModes.includes(input.milestoneMode)) {
+      throw new Error(
+        `Invalid milestoneMode "${input.milestoneMode}". Allowed values: clone, select, keep, clear`
+      );
+    }
+
+    const locations = this.resolveProjectLocations();
+    if (locations.length === 0) {
+      throw new Error('No projects registered in workspace.');
+    }
+
+    const lowerTarget = rawTargetProj.toLowerCase();
+    const targetLoc = locations.find(
+      (l) =>
+        isProjectMatch(l.project.code, rawTargetProj) ||
+        String(l.project.id).toLowerCase() === lowerTarget ||
+        l.project.name?.toLowerCase() === lowerTarget
+    );
+    if (!targetLoc) {
+      throw new Error(`Project '${rawTargetProj}' is invalid or not registered in this workspace.`);
+    }
+
+    assertProjectCompatible(targetLoc.project, { operation: 'write' });
+
+    const resolvedSources: Array<NonNullable<ReturnType<FilesystemStorageAdapter['resolveTicketIdentifier']>>> = [];
+    const seenSourceKeys = new Set<string>();
+    const prelimExternalLocs: ResolvedProjectLocation[] = [];
+
+    for (const rawId of input.ticketIds) {
+      const resolved = this.resolveTicketIdentifier(rawId, input.sourceProject || this.config.projectCode);
+      if (!resolved) {
+        throw new Error(`Ticket #${rawId} could not be located.`);
+      }
+      if (isProjectMatch(resolved.loc.project.code, targetLoc.project.code)) {
+        throw new Error(`Ticket ${resolved.key} is already in project ${targetLoc.project.code}.`);
+      }
+      assertProjectCompatible(resolved.loc.project, { operation: 'write' });
+
+      const keyLower = resolved.key.toLowerCase();
+      if (!seenSourceKeys.has(keyLower)) {
+        seenSourceKeys.add(keyLower);
+        resolvedSources.push(resolved);
+
+        const srcMetaPath = path.join(resolved.ticketDir, 'meta.json');
+        if (fs.existsSync(srcMetaPath)) {
+          try {
+            const prelimMeta: TicketMeta = JSON.parse(fs.readFileSync(srcMetaPath, 'utf-8'));
+            if (Array.isArray(prelimMeta.links)) {
+              for (const lnk of prelimMeta.links) {
+                const extLoc = this.findTicketLocation(lnk.targetKey, locations);
+                if (extLoc) {
+                  assertProjectCompatible(extLoc.loc.project, { operation: 'write' });
+                  prelimExternalLocs.push(extLoc.loc);
+                }
+              }
+            }
+          } catch {}
+        }
+      }
+    }
+
+    if (input.lastHash !== undefined && resolvedSources.length > 1) {
+      throw new Error('lastHash optimistic concurrency check is only supported when moving a single ticket.');
+    }
+
+    const lockLocs: ResolvedProjectLocation[] = [
+      targetLoc,
+      ...resolvedSources.map((s) => s.loc),
+      ...prelimExternalLocs,
+    ];
+
+    return this.withLocationsLock(lockLocs, async () => {
+      const freshLocations = this.resolveProjectLocations();
+      const sourceSnapshots: Array<{
+        info: NonNullable<ReturnType<FilesystemStorageAdapter['resolveTicketIdentifier']>>;
+        ticket: EsedreTicket;
+        rawMeta: TicketMeta;
+      }> = [];
+
+      const effectiveHolder = (input.holder?.trim() || input.author?.trim() || '').toLowerCase();
+
+      for (const src of resolvedSources) {
+        const existing = await this.getTicket(src.key);
+        if (!existing) {
+          throw new Error(`Ticket ${src.key} could not be located.`);
+        }
+        if (existing.meta.status === 'Rejected' && !input.force) {
+          throw new Error(
+            `Ticket ${src.key} is already Rejected. Pass force: true (--force) to move a Rejected ticket.`
+          );
+        }
+
+        if (input.lastHash !== undefined) {
+          const currentHash = existing.sha1 || computeTicketHash(existing);
+          const matchesCurrent = verifyTicketHash(currentHash, input.lastHash);
+          const matchesPreClaim = Boolean(
+            !matchesCurrent &&
+              existing.lease?.preClaimSha1 &&
+              existing.lease?.claimRevision === existing.meta.revision &&
+              verifyTicketHash(existing.lease.preClaimSha1, input.lastHash)
+          );
+          if (!matchesCurrent && !matchesPreClaim) {
+            throw new EsedreConflictError(src.key, currentHash, input.lastHash);
+          }
+        }
+
+        const activeLease = this.readValidLeaseFromDir(src.ticketDir, src.project, src.id);
+        if (activeLease && !input.force) {
+          if (!effectiveHolder || activeLease.holder.toLowerCase() !== effectiveHolder) {
+            throw new EsedreLeaseConflictError(src.key, activeLease);
+          }
+        }
+
+        const rawMetaPath = path.join(src.ticketDir, 'meta.json');
+        const rawMeta: TicketMeta = JSON.parse(fs.readFileSync(rawMetaPath, 'utf-8'));
+        sourceSnapshots.push({ info: src, ticket: existing, rawMeta });
+      }
+
+      if (!fs.existsSync(targetLoc.ticketsDir)) {
+        fs.mkdirSync(targetLoc.ticketsDir, { recursive: true });
+      }
+
+      const existingTargetNums = fs
+        .readdirSync(targetLoc.ticketsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && !isNaN(parseInt(d.name, 10)))
+        .map((d) => parseInt(d.name, 10));
+      let nextTargetId = existingTargetNums.length > 0 ? Math.max(0, ...existingTargetNums) + 1 : 1;
+
+      const batchKeyMap = new Map<
+        string,
+        { newId: number; newKey: string; newProject: string }
+      >();
+      for (const snap of sourceSnapshots) {
+        const allocatedId = nextTargetId++;
+        const allocatedKey = `${targetLoc.project.code}-${allocatedId}`;
+        batchKeyMap.set(snap.info.key.toLowerCase(), {
+          newId: allocatedId,
+          newKey: allocatedKey,
+          newProject: targetLoc.project.code,
+        });
+      }
+
+      const linkOriginal = input.linkOriginal !== false;
+      const effectiveAuthor = normalizeDashesAndMojibake(
+        input.author?.trim() || input.holder?.trim() || this.config.defaultAuthor || 'Developer'
+      );
+      const now = new Date().toISOString();
+
+      const targetMilestones = this.readProjectMilestones(targetLoc);
+      const clonedMilestones: Milestone[] = [];
+      const warnings: string[] = [];
+      const affectedProjectsSet = new Set<string>([targetLoc.project.code]);
+
+      const stagedMoves: Array<{
+        fromKey: string;
+        fromProject: string;
+        fromId: number;
+        toKey: string;
+        toProject: string;
+        toId: number;
+        title: string;
+        linkedOriginal: boolean;
+        milestone?: string;
+        clonedMilestone?: Milestone;
+        migratedLinksCount: number;
+        sourceLoc: ResolvedProjectLocation;
+      }> = [];
+
+      for (let idx = 0; idx < sourceSnapshots.length; idx++) {
+        const { info: src, ticket: sourceTicket, rawMeta } = sourceSnapshots[idx];
+        const allocated = batchKeyMap.get(src.key.toLowerCase())!;
+        const { newId, newKey } = allocated;
+        affectedProjectsSet.add(src.loc.project.code);
+
+        // 1. Resolve Milestone & Feature Flag
+        const rawSourceMs = rawMeta.milestone ? normalizeDashesAndMojibake(String(rawMeta.milestone)).trim() : undefined;
+        const sourceMsExplicit = rawSourceMs
+          ? this.parseExplicitMilestoneProjectPrefix(rawSourceMs, freshLocations)
+          : null;
+        const sourceMsObj = rawSourceMs
+          ? this.resolveMilestone(rawSourceMs, sourceMsExplicit ? sourceMsExplicit.projectLoc : src.loc)
+          : null;
+
+        let effectiveMode: MoveMilestoneMode;
+        if (input.milestone !== undefined && input.milestone !== null && String(input.milestone).trim() !== '') {
+          if (isClearSentinel(input.milestone)) {
+            effectiveMode = 'clear';
+          } else if (input.milestoneMode === 'clone' || input.milestoneMode === 'keep') {
+            effectiveMode = input.milestoneMode;
+          } else {
+            effectiveMode = 'select';
+          }
+        } else if (input.milestone !== undefined && isClearSentinel(input.milestone)) {
+          effectiveMode = 'clear';
+        } else if (input.milestoneMode) {
+          effectiveMode = input.milestoneMode;
+        } else {
+          effectiveMode = 'clear';
+          if (rawSourceMs) {
+            warnings.push(
+              `Ticket ${src.key} was unlinked from milestone "${sourceMsObj?.title || rawSourceMs}" in ${src.loc.project.code}; pass milestoneMode "clone" or "keep" (or --milestone) to assign a milestone in ${targetLoc.project.code}.`
+            );
+          }
+        }
+
+        let newMilestone: string | undefined;
+        let clonedMsForTicket: Milestone | undefined;
+        let targetMsObj: Milestone | null = null;
+
+        if (effectiveMode === 'clear') {
+          newMilestone = undefined;
+        } else if (effectiveMode === 'select') {
+          const rawSelected = normalizeDashesAndMojibake(String(input.milestone || '')).trim();
+          if (!rawSelected || isClearSentinel(rawSelected)) {
+            throw new Error('A target milestone name or ID is required when milestoneMode is "select".');
+          }
+          const matchedInTarget = targetMilestones.find(
+            (m) =>
+              String(m.id).toLowerCase() === rawSelected.toLowerCase() ||
+              m.title.toLowerCase() === rawSelected.toLowerCase()
+          );
+          if (matchedInTarget) {
+            targetMsObj = { ...matchedInTarget, project: targetLoc.project.code };
+            newMilestone = matchedInTarget.title;
+          } else {
+            targetMsObj = this.resolveMilestone(rawSelected, targetLoc);
+            newMilestone = rawSelected;
+          }
+        } else if (effectiveMode === 'keep') {
+          if (rawSourceMs) {
+            if (sourceMsObj) {
+              targetMsObj = sourceMsObj;
+              newMilestone = isProjectMatch(sourceMsObj.project, targetLoc.project.code)
+                ? sourceMsObj.title
+                : `${sourceMsObj.project}:${sourceMsObj.title}`;
+            } else {
+              newMilestone = rawSourceMs.includes(':')
+                ? rawSourceMs
+                : `${src.loc.project.code}:${rawSourceMs}`;
+            }
+          }
+        } else if (effectiveMode === 'clone') {
+          if (rawSourceMs) {
+            const desiredTitle = normalizeDashesAndMojibake(
+              sourceMsObj?.title || (sourceMsExplicit ? sourceMsExplicit.targetRef : rawSourceMs)
+            ).trim();
+            const existingInTarget = targetMilestones.find(
+              (m) => m.title.toLowerCase() === desiredTitle.toLowerCase()
+            );
+            if (existingInTarget) {
+              targetMsObj = { ...existingInTarget, project: targetLoc.project.code };
+              newMilestone = existingInTarget.title;
+            } else {
+              assertProjectCompatible(targetLoc.project, { operation: 'write', feature: 'milestones' });
+              const existingMsIds = targetMilestones
+                .map((m) => (typeof m.id === 'number' ? m.id : parseInt(String(m.id), 10)))
+                .filter((n) => !isNaN(n));
+              const nextMsId = existingMsIds.length > 0 ? Math.max(...existingMsIds) + 1 : 1;
+              const createdMs: Milestone = {
+                id: nextMsId,
+                project: targetLoc.project.code,
+                title: desiredTitle,
+                ...(sourceMsObj?.description ? { description: sourceMsObj.description } : {}),
+                status: sourceMsObj?.status || 'Planned',
+                ...(sourceMsObj?.featureFlag ? { featureFlag: sourceMsObj.featureFlag } : {}),
+                ...(sourceMsObj?.targetDate ? { targetDate: sourceMsObj.targetDate } : {}),
+                ...(sourceMsObj?.completedAt ? { completedAt: sourceMsObj.completedAt } : {}),
+                createdAt: now,
+                updatedAt: now,
+              };
+              targetMilestones.push(createdMs);
+              this.writeProjectMilestones(targetLoc, targetMilestones);
+              clonedMilestones.push(createdMs);
+              clonedMsForTicket = createdMs;
+              targetMsObj = createdMs;
+              newMilestone = createdMs.title;
+              this.recordHubSyncMutation(targetLoc, {
+                action: 'create-milestone',
+                project: targetLoc.project.code,
+                milestoneId: createdMs.id,
+                title: createdMs.title,
+              });
+            }
+          }
+        }
+
+        const wasSourceFlagInherited = Boolean(
+          sourceTicket.meta.inheritedFeatureFlag &&
+            (!rawMeta.featureFlag || rawMeta.featureFlag === sourceTicket.meta.inheritedFeatureFlag)
+        );
+        const explicitFeatureFlag =
+          !wasSourceFlagInherited && rawMeta.featureFlag ? rawMeta.featureFlag : undefined;
+        const targetInheritedFlag = targetMsObj?.featureFlag || undefined;
+        const effectiveTargetFlag = explicitFeatureFlag || targetInheritedFlag;
+
+        // 2. Migrate Intra-Batch & External Third-Party Links
+        const origLinks: TicketLink[] = Array.isArray(rawMeta.links) ? rawMeta.links : [];
+        const targetLinks: TicketLink[] = [];
+        let migratedLinksCount = 0;
+
+        for (const lnk of origLinks) {
+          const lowerLinkTarget = lnk.targetKey.toLowerCase();
+          const batchMapped = batchKeyMap.get(lowerLinkTarget);
+          if (batchMapped) {
+            targetLinks.push({
+              ...lnk,
+              targetKey: batchMapped.newKey,
+              targetProject: batchMapped.newProject,
+              targetId: batchMapped.newId,
+            });
+            migratedLinksCount++;
+          } else {
+            targetLinks.push({ ...lnk });
+            migratedLinksCount++;
+
+            const extLoc = this.findTicketLocation(lnk.targetKey, freshLocations);
+            if (extLoc) {
+              const extMetaPath = path.join(extLoc.ticketDir, 'meta.json');
+              if (fs.existsSync(extMetaPath)) {
+                try {
+                  const extMeta: TicketMeta = JSON.parse(fs.readFileSync(extMetaPath, 'utf-8'));
+                  if (Array.isArray(extMeta.links)) {
+                    let extChanged = false;
+                    for (const extLnk of extMeta.links) {
+                      if (extLnk.targetKey.toLowerCase() === src.key.toLowerCase()) {
+                        extLnk.targetKey = newKey;
+                        extLnk.targetProject = targetLoc.project.code;
+                        extLnk.targetId = newId;
+                        extChanged = true;
+                      }
+                    }
+                    if (extChanged) {
+                      extMeta.updatedAt = now;
+                      extMeta.revision = (extMeta.revision || 1) + 1;
+                      Object.assign(extMeta, this.resolveTicketVersionStamps(extLoc.loc.project, extMeta));
+                      writeSafeFile(extMetaPath, JSON.stringify(extMeta, null, 2) + '\n');
+                      this.invalidateTicketCache(extLoc.ticketDir);
+                      affectedProjectsSet.add(extLoc.loc.project.code);
+                      if (
+                        extLoc.loc.sourceType === 'hub' &&
+                        extLoc.loc.hubDir &&
+                        (!targetLoc.hubDir ||
+                          normalizeRealPath(extLoc.loc.hubDir) !== normalizeRealPath(targetLoc.hubDir))
+                      ) {
+                        this.recordHubSyncMutation(extLoc.loc, {
+                          action: 'link-ticket',
+                          project: extLoc.loc.project.code,
+                          ticketId: extLoc.id,
+                          ticketKey: `${extLoc.loc.project.code}-${extLoc.id}`,
+                          targetKey: newKey,
+                        });
+                      }
+                    }
+                  }
+                } catch {}
+              }
+            }
+          }
+        }
+
+        if (
+          linkOriginal &&
+          !targetLinks.some((l) => l.targetKey.toLowerCase() === src.key.toLowerCase())
+        ) {
+          targetLinks.push({
+            relation: 'relates-to',
+            targetKey: src.key,
+            targetProject: src.loc.project.code,
+            targetId: src.id,
+            createdAt: now,
+            createdBy: effectiveAuthor,
+          });
+        }
+
+        // 3. Create Cloned Target Ticket
+        const targetTicketDir = path.join(targetLoc.ticketsDir, String(newId));
+        fs.mkdirSync(targetTicketDir, { recursive: true });
+
+        const effectiveType: TicketType =
+          sourceTicket.meta.type || sourceTicket.meta.category || 'Feature';
+        const cleanTitle = normalizeDashesAndMojibake(sourceTicket.meta.title || rawMeta.title || '')
+          .trim()
+          .slice(0, 48)
+          .trim();
+        const targetStatus =
+          sourceTicket.meta.status === 'Rejected'
+            ? 'Planned'
+            : sourceTicket.meta.status || 'Planned';
+        const cleanComplexity = normalizeComplexity(
+          sourceTicket.meta.complexity || rawMeta.complexity || 'Medium'
+        );
+        const cleanEffort = normalizeDashesAndMojibake(
+          sourceTicket.meta.estimatedEffort || rawMeta.estimatedEffort || '2.0 - 4.0 hours'
+        );
+
+        const targetMeta: TicketMeta = {
+          id: newId,
+          title: cleanTitle,
+          type: effectiveType,
+          category: effectiveType,
+          ...(sourceTicket.meta.priority ? { priority: sourceTicket.meta.priority } : {}),
+          ...(newMilestone ? { milestone: newMilestone } : {}),
+          ...(effectiveTargetFlag ? { featureFlag: effectiveTargetFlag } : {}),
+          ...(targetInheritedFlag ? { inheritedFeatureFlag: targetInheritedFlag } : {}),
+          complexity: cleanComplexity,
+          estimatedEffort: cleanEffort,
+          submittedBy: rawMeta.submittedBy || sourceTicket.meta.submittedBy || effectiveAuthor,
+          timestamp: rawMeta.timestamp || now,
+          createdAt: now,
+          updatedAt: now,
+          ...(targetStatus === 'Completed'
+            ? { completedAt: rawMeta.completedAt || sourceTicket.meta.completedAt || now }
+            : {}),
+          revision: 1,
+          isActivePlanning:
+            targetStatus === 'In Development' ? Boolean(sourceTicket.meta.isActivePlanning) : false,
+          status: targetStatus,
+          projectId: targetLoc.project.id,
+          project: targetLoc.project.code,
+          ...this.resolveTicketVersionStamps(targetLoc.project, null),
+          ...(targetLinks.length > 0 ? { links: targetLinks } : {}),
+        };
+
+        const srcDetailPath = path.join(src.ticketDir, 'detail.md');
+        let targetDetailMd: string;
+        if (fs.existsSync(srcDetailPath)) {
+          const rawSrcDetail = fs
+            .readFileSync(srcDetailPath, 'utf-8')
+            .replace(/\r\n/g, '\n')
+            .replace(/\r/g, '\n');
+          const rewritten = this.rewriteMovedAttachmentRefs(rawSrcDetail, src.key, src.id, newKey);
+          const withHeader = /^#\s+[^\n]+/m.test(rewritten)
+            ? rewritten.replace(/^#\s+[^\n]+/m, `# Ticket #${newId}: ${cleanTitle}`)
+            : `# Ticket #${newId}: ${cleanTitle}\n\n${rewritten}`;
+          targetDetailMd = this.reconcileDetailMetadataHeaders(
+            withHeader,
+            targetMeta,
+            {
+              title: targetMeta.title,
+              type: targetMeta.type,
+              status: targetMeta.status,
+              priority: targetMeta.priority ?? null,
+              milestone: targetMeta.milestone ?? null,
+              complexity: targetMeta.complexity,
+              estimatedEffort: targetMeta.estimatedEffort,
+            },
+            true
+          );
+          if (!targetDetailMd.endsWith('\n')) targetDetailMd += '\n';
+        } else {
+          targetDetailMd = this.formatTicketDetailMarkdown(
+            sourceTicket.detail?.summary || '',
+            targetMeta,
+            sourceTicket.detail?.summary
+          );
+        }
+
+        writeSafeFile(path.join(targetTicketDir, 'meta.json'), JSON.stringify(targetMeta, null, 2) + '\n');
+        writeSafeFile(path.join(targetTicketDir, 'detail.md'), targetDetailMd);
+
+        const srcPlanPath = path.join(src.ticketDir, 'implementation_plan.md');
+        if (fs.existsSync(srcPlanPath)) {
+          const rawPlan = fs.readFileSync(srcPlanPath, 'utf-8');
+          writeSafeFile(
+            path.join(targetTicketDir, 'implementation_plan.md'),
+            this.rewriteMovedAttachmentRefs(rawPlan, src.key, src.id, newKey)
+          );
+        }
+
+        const srcAnswersPath = path.join(src.ticketDir, 'answers.json');
+        if (fs.existsSync(srcAnswersPath)) {
+          writeSafeFile(path.join(targetTicketDir, 'answers.json'), fs.readFileSync(srcAnswersPath, 'utf-8'));
+        }
+
+        const srcInlinesPath = path.join(src.ticketDir, 'inline-comments.json');
+        if (fs.existsSync(srcInlinesPath)) {
+          writeSafeFile(
+            path.join(targetTicketDir, 'inline-comments.json'),
+            fs.readFileSync(srcInlinesPath, 'utf-8')
+          );
+        }
+
+        const srcAttachmentsDir = path.join(src.ticketDir, 'attachments');
+        if (fs.existsSync(srcAttachmentsDir)) {
+          this.copyDirectoryRecursiveSync(srcAttachmentsDir, path.join(targetTicketDir, 'attachments'));
+        }
+
+        const existingComments: TicketComment[] = Array.isArray(sourceTicket.comments)
+          ? sourceTicket.comments.map((c) => ({
+              ...c,
+              text: this.rewriteMovedAttachmentRefs(c.text, src.key, src.id, newKey),
+            }))
+          : [];
+        if (linkOriginal) {
+          existingComments.push({
+            id: `${Date.now()}-${idx}-moved-in`,
+            timestamp: now,
+            author: effectiveAuthor,
+            text: `Moved from ${src.key}.`,
+          });
+        }
+        if (existingComments.length > 0) {
+          writeSafeFile(
+            path.join(targetTicketDir, 'comments.json'),
+            JSON.stringify(existingComments, null, 2) + '\n'
+          );
+        }
+
+        this.invalidateTicketCache(targetTicketDir);
+
+        // 4. Close Original Source Ticket as Rejected & Unlink Milestone / Lease
+        const srcLeasePath = path.join(src.ticketDir, 'lease.json');
+        if (fs.existsSync(srcLeasePath)) {
+          try {
+            fs.unlinkSync(srcLeasePath);
+          } catch {}
+        }
+
+        const updatedSourceMeta: TicketMeta = {
+          ...rawMeta,
+          id: src.id,
+          project: src.loc.project.code,
+          status: 'Rejected',
+          isActivePlanning: false,
+          updatedAt: now,
+          revision: (rawMeta.revision || sourceTicket.meta.revision || 1) + 1,
+          ...this.resolveTicketVersionStamps(src.loc.project, rawMeta),
+        };
+        delete updatedSourceMeta.completedAt;
+        delete updatedSourceMeta.milestone;
+        if (wasSourceFlagInherited) {
+          delete updatedSourceMeta.featureFlag;
+        }
+        delete updatedSourceMeta.inheritedFeatureFlag;
+        delete updatedSourceMeta.lease;
+
+        if (linkOriginal) {
+          updatedSourceMeta.links = [
+            {
+              relation: 'relates-to',
+              targetKey: newKey,
+              targetProject: targetLoc.project.code,
+              targetId: newId,
+              createdAt: now,
+              createdBy: effectiveAuthor,
+            },
+          ];
+        } else {
+          delete updatedSourceMeta.links;
+        }
+
+        writeSafeFile(
+          path.join(src.ticketDir, 'meta.json'),
+          JSON.stringify(updatedSourceMeta, null, 2) + '\n'
+        );
+
+        if (fs.existsSync(srcDetailPath)) {
+          const curSrcDetail = fs.readFileSync(srcDetailPath, 'utf-8');
+          const reconciledSrcDetail = this.reconcileDetailMetadataHeaders(
+            curSrcDetail,
+            updatedSourceMeta,
+            { status: 'Rejected', milestone: null }
+          );
+          if (reconciledSrcDetail !== curSrcDetail) {
+            writeSafeFile(srcDetailPath, reconciledSrcDetail);
+          }
+        }
+
+        const srcCommentsPath = path.join(src.ticketDir, 'comments.json');
+        let srcComments: TicketComment[] = [];
+        if (fs.existsSync(srcCommentsPath)) {
+          try {
+            srcComments = JSON.parse(fs.readFileSync(srcCommentsPath, 'utf-8'));
+          } catch {}
+        }
+        srcComments.push({
+          id: `${Date.now()}-${idx}-moved-out`,
+          timestamp: now,
+          author: effectiveAuthor,
+          text: linkOriginal ? `Moved to ${newKey}.` : 'Closed after moving ticket.',
+        });
+        writeSafeFile(srcCommentsPath, JSON.stringify(srcComments, null, 2) + '\n');
+
+        this.invalidateTicketCache(src.ticketDir);
+
+        stagedMoves.push({
+          fromKey: src.key,
+          fromProject: src.loc.project.code,
+          fromId: src.id,
+          toKey: newKey,
+          toProject: targetLoc.project.code,
+          toId: newId,
+          title: cleanTitle,
+          linkedOriginal: linkOriginal,
+          ...(newMilestone ? { milestone: newMilestone } : {}),
+          ...(clonedMsForTicket ? { clonedMilestone: clonedMsForTicket } : {}),
+          migratedLinksCount,
+          sourceLoc: src.loc,
+        });
+      }
+
+      const moved: MovedTicketEntry[] = [];
+      for (const item of stagedMoves) {
+        const freshSource = (await this.getTicket(item.fromKey))!;
+        const freshTarget = (await this.getTicket(item.toKey))!;
+        moved.push({
+          fromKey: item.fromKey,
+          fromProject: item.fromProject,
+          fromId: item.fromId,
+          toKey: item.toKey,
+          toProject: item.toProject,
+          toId: item.toId,
+          title: item.title,
+          linkedOriginal: item.linkedOriginal,
+          ...(item.milestone ? { milestone: item.milestone } : {}),
+          ...(item.clonedMilestone ? { clonedMilestone: item.clonedMilestone } : {}),
+          migratedLinksCount: item.migratedLinksCount,
+          sourceTicket: freshSource,
+          targetTicket: freshTarget,
+        });
+
+        this.recordHubSyncMutation(item.sourceLoc, {
+          action: 'move-ticket',
+          project: item.fromProject,
+          ticketId: item.fromId,
+          ticketKey: item.fromKey,
+          title: item.title,
+          changedFields: ['moved-source'],
+          ...(item.linkedOriginal ? { targetKey: item.toKey } : {}),
+        });
+        this.recordHubSyncMutation(targetLoc, {
+          action: 'move-ticket',
+          project: item.toProject,
+          ticketId: item.toId,
+          ticketKey: item.toKey,
+          title: item.title,
+          changedFields: ['moved-target'],
+          ...(item.linkedOriginal ? { targetKey: item.fromKey } : {}),
+        });
+      }
+
+      return {
+        success: true,
+        targetProject: targetLoc.project.code,
+        moved,
+        clonedMilestones,
+        affectedProjects: Array.from(affectedProjectsSet),
+        warnings,
+      };
     });
   }
 }

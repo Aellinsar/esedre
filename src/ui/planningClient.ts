@@ -11,6 +11,8 @@ import {
   CreateMilestoneInput,
   UpdateMilestoneInput,
   TicketLinkRelation,
+  MoveTicketsInput,
+  MoveTicketsResultUI,
 } from './types';
 
 export interface PlanningServiceProvider {
@@ -53,6 +55,7 @@ export interface PlanningServiceProvider {
   deleteMilestone?(id: string | number, project?: string): Promise<boolean>;
   linkTicket?(sourceId: string | number, relation: TicketLinkRelation, targetId: string | number, author?: string): Promise<{ success: boolean; source?: any; target?: any; error?: string }>;
   unlinkTicket?(sourceId: string | number, targetId: string | number): Promise<{ success: boolean; source?: any; target?: any; error?: string }>;
+  moveTickets?(input: MoveTicketsInput): Promise<MoveTicketsResultUI>;
   listLeases?(project?: string): Promise<any[]>;
   claimLease?(ticketId: string | number, options?: { holder?: string; ttlMinutes?: number; force?: boolean; project?: string }): Promise<any>;
   renewLease?(ticketId: string | number, options?: { holder?: string; ttlMinutes?: number; force?: boolean; project?: string }): Promise<any>;
@@ -289,6 +292,13 @@ export class EsedreHttpPlanningProvider implements PlanningServiceProvider {
     return await this.request('/planning/unlink', {
       method: 'POST',
       body: JSON.stringify({ sourceId, targetId }),
+    });
+  }
+
+  async moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResultUI> {
+    return await this.request<MoveTicketsResultUI>('/planning/tickets/move', {
+      method: 'POST',
+      body: JSON.stringify(input),
     });
   }
 

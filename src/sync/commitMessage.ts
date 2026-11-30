@@ -33,6 +33,23 @@ function coalesceEventsForAnchor(anchor: string, events: SyncMutationEvent[]): s
   const latestWithTitle = [...events].reverse().find((e) => e.title && e.title.trim());
   const cleanTitle = latestWithTitle?.title ? sanitizeCommitText(latestWithTitle.title) : undefined;
 
+  if (actions.has('move-ticket')) {
+    const moveEv = [...events].reverse().find((e) => e.action === 'move-ticket');
+    const target = moveEv?.targetKey?.replace(/^#/, '');
+    if (target && anchor.toLowerCase() !== `#${target}`.toLowerCase()) {
+      const targetTicketOnly = /^[a-zA-Z0-9]{1,8}-\d+$/.test(target);
+      if (targetTicketOnly && moveEv?.changedFields?.includes('moved-source')) {
+        return `Move ticket to #${sanitizeCommitText(target)}`;
+      }
+      if (targetTicketOnly && moveEv?.changedFields?.includes('moved-target')) {
+        return cleanTitle
+          ? `Move ticket from #${sanitizeCommitText(target)}: ${truncateText(cleanTitle, 36)}`
+          : `Move ticket from #${sanitizeCommitText(target)}`;
+      }
+    }
+    return cleanTitle ? `Move ticket: ${truncateText(cleanTitle, 44)}` : 'Move ticket between projects';
+  }
+
   if (actions.has('create-ticket')) {
     if (actions.has('save-plan')) {
       return 'Create ticket and save implementation plan';
