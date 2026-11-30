@@ -1371,7 +1371,12 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
   };
 }
 
-export function startApiServer(port: number, storage: StorageAdapter, workspaceRoot: string): http.Server {
+export function startApiServer(
+  port: number,
+  storage: StorageAdapter,
+  workspaceRoot: string,
+  options?: { fallbackToEphemeral?: boolean }
+): http.Server {
   const handler = createApiHandler(storage, workspaceRoot);
 
   const server = http.createServer(async (req, res) => {
@@ -1382,8 +1387,12 @@ export function startApiServer(port: number, storage: StorageAdapter, workspaceR
   });
 
   let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
+  let initializedListeners = false;
+  let retriedEphemeral = false;
 
-  server.listen(port, '127.0.0.1', () => {
+  server.on('listening', () => {
+    if (initializedListeners) return;
+    initializedListeners = true;
     globalGitSyncCoordinator.startDaemonBackgroundLoop(() => readGlobalConfig());
 
     // Asynchronously pre-warm storage and summary/full API caches on startup
@@ -1419,12 +1428,20 @@ export function startApiServer(port: number, storage: StorageAdapter, workspaceR
   });
 
   server.on('error', (err: any) => {
+    if (err.code === 'EADDRINUSE' && options?.fallbackToEphemeral && port !== 0 && !retriedEphemeral) {
+      retriedEphemeral = true;
+      server.listen(0, '127.0.0.1');
+      return;
+    }
     if (err.code === 'EADDRINUSE') {
       console.error(`\x1b[31mError: Internal API port ${port} is already in use.\x1b[0m`);
     } else {
       console.error(`\x1b[31mAPI Server Error: ${err.message}\x1b[0m`);
     }
   });
+
+  const initialPort = port >= 0 && port <= 65535 ? port : 0;
+  server.listen(initialPort, '127.0.0.1');
 
   return server;
 }

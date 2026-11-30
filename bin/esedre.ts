@@ -79,9 +79,9 @@ ${colors.bold}USAGE:${colors.reset}
   ese <command> [options]
 
 ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
-  ${colors.bold}list${colors.reset}        [-p|--project <code|all>] [-s|--status <status>] [-t|--type <type>] [-q|--search <q>] [--json]
+  ${colors.bold}list${colors.reset}        [-p|--project <code|all>] [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [-m|--milestone <m|none>] [--flag <f|none>] [--blocked] [--leased] [--leased-by <h>] [--linked-to <key>] [-q|--search <q>] [--compact] [--no-include-completed] [--json]
                List roadmap tickets with optional filters (defaults to active project).
-               • Status values: 'Planned', 'In Development', 'Completed', 'Rejected'
+               • Status values: 'Planned', 'In Development', 'Completed', 'Rejected' (or 'active'/'closed')
                • Type values:   'Feature', 'Platform', 'Tools', 'Idea', 'Bug'
 
   ${colors.bold}get${colors.reset}         <id...> [--json]
@@ -90,7 +90,7 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}plan${colors.reset}        <id> [--file <path> | --set "<markdown>"] [--last-hash <sha1>] [--json]
                View or update implementation plan with optimistic concurrency control.
 
-  ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--json]
+  ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--link <rel>:<targetId>] [--json]
                Mint a new roadmap ticket with sequential numeric ID.
 
   ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b|none>] [--commit <sha|HEAD|url>] [--unlink-commit <sha|all>] [--pr <n|url>] [--unlink-pr <n|all>] [--comment "..."] [--link <rel>:<targetId>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--include-content] [--json]
@@ -99,12 +99,12 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}comment${colors.reset}     [<id> ["<text>"] | edit <id> <commentId> "<text>" | delete <id> <commentId>] [--file <path>] [--text|--content "..."] [--author "..."] [--json]
                Append, edit, or delete a research finding, test verification, or note in ticket history.
 
-  ${colors.bold}link${colors.reset}        <sourceId> <relation> <targetId> [--author "..."] [--json]
-               Establish a bi-directional link between two tickets (within or across projects).
+  ${colors.bold}link${colors.reset}        <sourceId> <relation> <targetId...> [--author "..."] [--json]
+               Establish bi-directional link(s) between a source ticket and one or more target tickets (within or across projects).
                • Relations: 'relates-to', 'blocks', 'blocked-by', 'parent-of', 'child-of', 'duplicates', 'duplicated-by'
 
-  ${colors.bold}unlink${colors.reset}      <sourceId> <targetId> [--json]
-               Remove a link between two tickets and its reciprocal link.
+  ${colors.bold}unlink${colors.reset}      <sourceId> <targetId...> [--relation <rel>] [--json]
+               Remove bi-directional link(s) between a source ticket and one or more target tickets.
 
   ${colors.bold}move${colors.reset}        <id...> --to <project> [--link | --no-link] [--milestone-mode <clone|select|keep|clear>] [--clone-milestone] [-m <milestone|none>] [--force] [-y] [--json]
                Move one or more tickets to another project (clones ticket artifacts & links into target project and marks original Rejected).
@@ -113,7 +113,7 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}lease${colors.reset}       [claim <id> | release <id> | renew <id> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
                Coordinate multi-agent / multi-machine ticket ownership via TTL-backed advisory leases.
 
-  ${colors.bold}snapshot, refresh${colors.reset} [--project <code>] [--include-plans] [--full] [--json]
+  ${colors.bold}snapshot, refresh${colors.reset} [-p|--project <code|c1,c2|all>] [--projects <c1,c2>] [-a|--all] [--include-plans] [--full] [--json]
                Generate lean read-only projection snapshot (.esedre/snapshot.json) for zero-latency agent context.
                • Emits compact JSON receipt in --json mode (pass --full for full payload); run in secondary Git worktrees or after hub pulls to refresh on demand.
 
@@ -133,8 +133,8 @@ ${colors.bold}SERVICE DAEMON COMMANDS:${colors.reset}
   ${colors.bold}stop${colors.reset}        [--port <n>] [--quiet] [--json]
                Stop the running Esedre background server daemon.
 
-  ${colors.bold}status${colors.reset}      [--port <n>] [--json]
-               Check health, uptime, and diagnostics of the running Esedre server.
+  ${colors.bold}status${colors.reset}      [--port <n>] [--host <url>] [--json]
+               Check health, uptime, and diagnostics of the running local or remote Esedre server.
 
   ${colors.bold}logs${colors.reset}        [--port <n>] [--lines <n>]
                Tail recent logs from the Esedre background server.
@@ -177,22 +177,30 @@ ${colors.bold}DEVELOPER ADMINISTRATION (Human Setup & Configuration):${colors.re
 
 ${colors.bold}OPTIONS:${colors.reset}
   -a, --all            Apply operation across all registered projects in central configuration.
-  -p, --project <code> Project code (e.g. CORE, WEB, DOCS).
+  -p, --project <code> Project code (or comma-separated codes for 'snapshot').
+  --projects <c1,c2>   Explicit comma-separated project filter for 'snapshot' / 'refresh'.
   -n, --name <name>    Project display name (e.g. "Web Application").
   -t, --type <type>    Ticket type ('Feature', 'Platform', 'Tools', 'Idea', 'Bug').
   -P, --priority <prio> Ticket priority ('Critical', 'High', 'Medium', 'Low', 'none').
-  -m, --milestone <name|id> Ticket milestone association.
+  -m, --milestone <name|id> Ticket milestone association ('none' to unlink).
   -s, --status <stat>  Ticket status ('Planned', 'In Development', 'Completed', 'Rejected').
   -q, --search <query> Case-insensitive substring search query.
   -r, --relation <rel> Link relation type ('relates-to', 'blocks', 'blocked-by', etc.).
-  --to <targetId>      Target ticket ID for link/unlink commands.
+  --to <target>        Target ticket ID (for 'link'/'unlink') or target project code (for 'move').
   --blocked            Filter tickets that are blocked by uncompleted tickets.
   --linked-to <key>    Filter tickets that are linked to a specific ticket.
+  --branch <b|none>    Associate or clear a Git branch name on a ticket ('create', 'update', 'lease').
+  --commit <sha|HEAD|url> Attach a Git commit SHA, 'HEAD', or GitHub/GitLab commit URL to a ticket.
+  --unlink-commit <sha|all> Remove an attached commit SHA (or 'all') from a ticket.
+  --pr <n|url>         Attach a pull request number or URL to a ticket.
+  --unlink-pr <n|all>  Remove an attached pull request number (or 'all') from a ticket.
   --summary "<s>"      Concise feature or bug summary during create or update.
   --detail "<md>"      Specification markdown for ticket detail during create or update.
   --file <path>        Path to markdown file for detail (create, update), implementation plan (plan), or comment (comment).
   --plan "<md>"        Implementation plan markdown for ticket during create or update.
   --plan-file <path>   Path to markdown file for implementation plan during create or update.
+  --include-plans      Embed full planMarkdown entries when generating '.esedre/snapshot.json'.
+  --include-content    Include full detail, planMarkdown, and comments in 'update'/'link' --json receipts.
   --commit-only       Stage and commit data hub changes locally without pulling or pushing (for 'sync').
   --pull / --no-pull  Enable or skip remote fetch and rebase during 'sync'.
   --push / --no-push  Enable or skip remote push during 'sync'.
@@ -201,7 +209,7 @@ ${colors.bold}OPTIONS:${colors.reset}
   --full              Stream full serialized ProjectSnapshot payload to stdout during 'snapshot --json'.
   --json              Output raw machine-readable JSON (strongly recommended for autonomous LLM coding agents).
   --last-hash <hash>  Optimistic concurrency control: last known sha1 hash of the ticket from 'get'.
-  --force             Bypass optimistic concurrency last-hash conflict checks on writes.
+  --force             Bypass optimistic concurrency last-hash or lease conflict checks on writes.
   -v, --version       Show the current version number.
   -h, --help          Show this help reference.
 
@@ -1282,42 +1290,142 @@ async function main(): Promise<void> {
 
       case 'refresh':
       case 'snapshot': {
-        const projectCode = (flags['project'] as string) || discovered.config?.projectCode;
-        if (!projectCode) {
-          console.error(`${colors.red}Error: Project code is required (--project <code> or configure projectCode in esedre.json).${colors.reset}`);
-          process.exit(1);
-        }
         const includePlans = Boolean(flags['include-plans'] || flags['includePlans']);
         const isFull = Boolean(flags['full']);
         const configuredCode =
           typeof discovered.config?.projectCode === 'string' && discovered.config.projectCode.trim()
             ? discovered.config.projectCode.trim()
             : undefined;
-        const explicitTargetDir =
-          configuredCode && configuredCode.toLowerCase() === projectCode.trim().toLowerCase()
-            ? discovered.workspaceRoot
-            : storage.getProjectRepoRoot?.(projectCode);
-        const conflictingWorkspaceCode = !explicitTargetDir
-          ? getConflictingWorkspaceProjectCode(discovered.workspaceRoot, projectCode)
-          : null;
 
-        if (conflictingWorkspaceCode) {
-          if (isJson) {
-            const snapshot = await generateProjectSnapshot(storage, projectCode, discovered.workspaceRoot, {
-              includePlans,
-              skipDiskWrite: true,
-            });
-            console.log(JSON.stringify(snapshot, null, 2));
-            return;
+        const rawCliProjTokens = collectCliRefValues(multiFlags, flags, ['project', 'p', 'projects']) || [];
+        const hasExplicitProjectsFlag =
+          Boolean(multiFlags['projects']?.length) || typeof flags['projects'] === 'string';
+        const isAllFlag =
+          Boolean(flags['all'] || flags['a']) ||
+          rawCliProjTokens.some((c) => c.toLowerCase() === 'all');
+
+        const dedupedCliCodes: string[] = [];
+        const seenCliLower = new Set<string>();
+        for (const c of rawCliProjTokens) {
+          const lower = c.toLowerCase();
+          if (!seenCliLower.has(lower)) {
+            seenCliLower.add(lower);
+            dedupedCliCodes.push(c);
           }
-          console.error(
-            `${colors.red}Error: Project '${projectCode}' has no registered repository root, and current workspace belongs to '${conflictingWorkspaceCode}' (.esedre/snapshot.json preserved).${colors.reset}`
-          );
-          process.exit(1);
         }
 
-        const targetOutputDir = explicitTargetDir || discovered.workspaceRoot;
-        const snapshot = await generateProjectSnapshot(storage, projectCode, targetOutputDir, { includePlans });
+        const runSingleCliSnapshot = async (
+          code: string,
+          allowSkipOnConflict: boolean
+        ): Promise<{
+          projectCode: string;
+          writtenToDisk: boolean;
+          snapshot: Awaited<ReturnType<typeof generateProjectSnapshot>>;
+        }> => {
+          const explicitTargetDir =
+            configuredCode && configuredCode.toLowerCase() === code.trim().toLowerCase()
+              ? discovered.workspaceRoot
+              : storage.getProjectRepoRoot?.(code);
+          const conflictingWorkspaceCode = !explicitTargetDir
+            ? getConflictingWorkspaceProjectCode(discovered.workspaceRoot, code)
+            : null;
+          if (conflictingWorkspaceCode) {
+            if (allowSkipOnConflict || isJson) {
+              const memSnap = await generateProjectSnapshot(storage, code, discovered.workspaceRoot, {
+                includePlans,
+                skipDiskWrite: true,
+              });
+              return { projectCode: memSnap.projectCode, writtenToDisk: false, snapshot: memSnap };
+            }
+            console.error(
+              `${colors.red}Error: Project '${code}' has no registered repository root, and current workspace belongs to '${conflictingWorkspaceCode}' (.esedre/snapshot.json preserved).${colors.reset}`
+            );
+            process.exit(1);
+          }
+          const targetOutputDir = explicitTargetDir || discovered.workspaceRoot;
+          const snap = await generateProjectSnapshot(storage, code, targetOutputDir, { includePlans });
+          return { projectCode: snap.projectCode, writtenToDisk: true, snapshot: snap };
+        };
+
+        if (isAllFlag || hasExplicitProjectsFlag || dedupedCliCodes.length > 1) {
+          const visibleProjects = await storage.getProjects();
+          let targetCodes: string[];
+          if (isAllFlag) {
+            targetCodes = visibleProjects.map((p) => p.code);
+          } else {
+            targetCodes = [];
+            for (const reqCode of dedupedCliCodes) {
+              // Atomic pre-flight authorization check before writing any snapshot
+              await storage.listTickets({ project: reqCode });
+              const matched = visibleProjects.find((p) => p.code.toLowerCase() === reqCode.toLowerCase());
+              if (visibleProjects.length > 0 && !matched) {
+                throw new Error(`Project '${reqCode}' not found.`);
+              }
+              targetCodes.push(matched?.code || reqCode);
+            }
+          }
+
+          const results: Array<Record<string, any>> = [];
+          const refreshedProjects: string[] = [];
+          for (const code of targetCodes) {
+            const single = await runSingleCliSnapshot(code, true);
+            if (single.writtenToDisk) {
+              refreshedProjects.push(single.projectCode);
+            }
+            results.push(
+              isFull
+                ? single.snapshot
+                : {
+                    success: true,
+                    version: single.snapshot.version,
+                    projectCode: single.projectCode,
+                    path: single.writtenToDisk ? '.esedre/snapshot.json' : null,
+                    writtenToDisk: single.writtenToDisk,
+                    totalTickets: single.snapshot.totalTickets,
+                    lastTicketId: single.snapshot.lastTicketId,
+                    activeLeasesCount: single.snapshot.activeLeases?.length ?? 0,
+                    milestonesCount: single.snapshot.milestones?.length ?? 0,
+                    includePlans,
+                    generatedAt: single.snapshot.generatedAt,
+                  }
+            );
+          }
+
+          if (isJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  success: true,
+                  version: CURRENT_ESEDRE_VERSION,
+                  projectCode: isAllFlag ? 'all' : targetCodes.join(','),
+                  writtenToDisk: refreshedProjects.length > 0,
+                  refreshedCount: refreshedProjects.length,
+                  refreshedProjects,
+                  includePlans,
+                  projects: results,
+                  generatedAt: new Date().toISOString(),
+                },
+                null,
+                2
+              )
+            );
+          } else {
+            console.log(
+              `${colors.green}✔ Refreshed ${refreshedProjects.length} project snapshot(s)${
+                refreshedProjects.length > 0 ? `: ${refreshedProjects.join(', ')}` : ''
+              }${colors.reset}`
+            );
+          }
+          return;
+        }
+
+        const projectCode = dedupedCliCodes[0] || configuredCode;
+        if (!projectCode) {
+          console.error(`${colors.red}Error: Project code is required (--project <code> or configure projectCode in esedre.json).${colors.reset}`);
+          process.exit(1);
+        }
+        const single = await runSingleCliSnapshot(projectCode, false);
+        const snapshot = single.snapshot;
         if (isJson) {
           if (isFull) {
             console.log(JSON.stringify(snapshot, null, 2));
@@ -1328,8 +1436,9 @@ async function main(): Promise<void> {
                   success: true,
                   version: snapshot.version,
                   projectCode: snapshot.projectCode,
-                  path: '.esedre/snapshot.json',
-                  writtenToDisk: true,
+                  path: single.writtenToDisk ? '.esedre/snapshot.json' : null,
+                  writtenToDisk: single.writtenToDisk,
+                  refreshedProjects: single.writtenToDisk ? [snapshot.projectCode] : [],
                   totalTickets: snapshot.totalTickets,
                   lastTicketId: snapshot.lastTicketId,
                   activeLeasesCount: snapshot.activeLeases?.length ?? 0,
@@ -1343,7 +1452,7 @@ async function main(): Promise<void> {
             );
           }
         } else {
-          console.log(`${colors.green}✔ Generated projection snapshot for project '${projectCode}'${colors.reset}`);
+          console.log(`${colors.green}✔ Generated projection snapshot for project '${snapshot.projectCode}'${colors.reset}`);
           console.log(`  • Location: .esedre/snapshot.json`);
           console.log(`  • Tickets: ${snapshot.totalTickets}`);
           console.log(`  • Timestamp: ${snapshot.generatedAt}`);
@@ -1389,15 +1498,15 @@ async function main(): Promise<void> {
         if (isForeground) {
           const cluster = startGatewayCluster({
             gatewayPort: ports.gateway,
-            uiPort: ports.ui,
-            apiPort: ports.api,
+            ...(ports.uiExplicit ? { uiPort: ports.ui } : {}),
+            ...(ports.apiExplicit ? { apiPort: ports.api } : {}),
             storage: serverStorage,
             workspaceRoot: discovered.workspaceRoot,
           });
 
           console.log(`${colors.bold}${colors.green}✔ Esedre Server active on http://localhost:${ports.gateway}${colors.reset}`);
-          console.log(`  • Web UI:      http://localhost:${ports.gateway}/app (internal: ${ports.ui})`);
-          console.log(`  • REST API:    http://localhost:${ports.gateway}/api (internal: ${ports.api})`);
+          console.log(`  • Web UI:      http://localhost:${ports.gateway}/app (internal: ${ports.ui || 'auto'})`);
+          console.log(`  • REST API:    http://localhost:${ports.gateway}/api (internal: ${ports.api || 'auto'})`);
           console.log(`  • Rewrite /:   http://localhost:${ports.gateway}/ -> http://localhost:${ports.gateway}/app/`);
           console.log(`  • Portfolio:   http://localhost:${ports.gateway}/app?project=all`);
           console.log(`  • Press Ctrl+C to stop.`);

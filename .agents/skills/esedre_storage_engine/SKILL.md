@@ -54,7 +54,7 @@ Methods accept both numeric IDs (`96`) and compound project keys (`Profe-96`, `E
 
 ## 2. Multi-Topology Storage Resolution
 
-`FilesystemStorageAdapter` resolves tickets across 6 distinct storage topologies:
+`FilesystemStorageAdapter` and `createStorageAdapter` resolve tickets across 7 distinct storage topologies:
 
 1. **Single Hub Topology**: `dataDir: "../esedre-data"` targeting a dedicated ticket repo (`projects/<ProjectCode>/tickets/<id>/`). Note: In project workspaces, `dataDir` is inherited from central user configuration (`~/.esedre/config.json`) when the hub contains the project, rather than hardcoded in `.esedre/esedre.json`, unless it is a local subdirectory of the repository.
 2. **In-Repo Standalone Topology**: Tickets stored in the workspace repo under `.esedre/tickets/<id>/`.
@@ -221,7 +221,7 @@ Tickets with uncompleted `blocked-by` links have `isBlocked: true` projected dyn
 
 1. **Lifecycle-Tiered Compaction (`TicketSnapshotEntry`)**:
    - `.esedre/snapshot.json` provides a zero-latency local index (`version`, `projectCode`, `generatedAt`, `totalTickets`, `lastTicketId`, `tickets`, `milestones`, `activeLeases`).
-   - **Active Tickets (`Planned`, `In Development`)**: Project `id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `complexity`, `estimatedEffort`, `project`, `milestone`, `featureFlag`, `inheritedFeatureFlag`, `summary`, `links`, `isBlocked`, `lease` (with `worktree` redacted), `hasPlan`, `createdAt`, `updatedAt`, `revision`, `daysSinceUpdate`, and `sha1`.
+   - **Active Tickets (`Planned`, `In Development`)**: Project `id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `complexity`, `estimatedEffort`, `project`, `milestone`, `featureFlag`, `inheritedFeatureFlag`, `branch`, `commits`, `prs`, `summary`, `links`, `isBlocked`, `lease` (with `worktree` redacted), `hasPlan`, `createdAt`, `updatedAt`, `revision`, `daysSinceUpdate`, and `sha1`.
    - **Terminal Tickets (`Completed`, `Rejected`)**: Compacted to lightweight index entries (`id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `project`, `milestone`, `branch`, `commits`, `prs`, `hasPlan`, `completedAt`, `revision`, `sha1`), omitting `summary`, `links`, and staleness counters while preserving Git provenance (`branch`, `commits`, `prs`) when present.
 2. **Intentional Omissions vs Dynamic Reads**:
    - Full implementation plans (`planMarkdown`) and parsed `detail.md` arrays (`breakdown[]`, `technicalDetails[]`, `openQuestions[]`, `comments[]`) are omitted from `.esedre/snapshot.json` by default to keep workspace snapshots small and fast to parse (`includePlans: true` / `--include-plans` embeds `planMarkdown` when requested).
@@ -229,5 +229,15 @@ Tickets with uncompleted `blocked-by` links have `isBlocked: true` projected dyn
 3. **Workspace Guard & Per-Worktree Isolation**:
    - `getConflictingWorkspaceProjectCode` prevents workspace-less hub project snapshots from overwriting another project's `.esedre/snapshot.json` (`skipDiskWrite` also bypasses disk writes when streaming standalone JSON).
    - Because `.esedre/snapshot.json` is `.gitignored`, each clone or `git worktree` owns an independent file on disk: MCP mutations refresh the active workspace and canonical registered repository, fresh worktrees lazily hydrate on first MCP read, and existing secondary worktrees refresh on demand via `esedre_snapshot` or `ese snapshot`.
+
+## 14. Git Provenance (`src/utils/gitRefs.ts`) & Cross-Project Ticket Movement (`moveTickets`)
+
+1. **Ticket Git Provenance (`meta.branch`, `meta.commits`, `meta.prs`)**:
+   - Tickets optionally persist `branch` (`string`), `commits` (`TicketCommitRef[]`: `{ sha, shortSha, url?, title?, branch?, author?, linkedAt }`), and `prs` (`TicketPullRequestRef[]`: `{ number?, url?, title?, state?, linkedAt }`) directly inside `meta.json` (while `detail.md` remains pure specification text).
+   - `parseCommitRefInput` and `parsePullRequestRefInput` resolve `"HEAD"` and short/full SHAs against the target project repository (`getProjectRepoRoot`) and build GitHub/GitLab web URLs from `project.repoUrl` (`ese project set <code> --repo <url|none>`) or local `remote.origin.url`.
+   - Releasing a leased ticket as `Completed` automatically promotes `previousLease.branch` onto durable `meta.branch` unless explicitly overridden.
+2. **Cross-Project Ticket Movement (`moveTickets` in `FilesystemStorageAdapter` & `HttpStorageAdapter`)**:
+   - Clones `detail.md`, `implementation_plan.md`, `comments.json`, `answers.json`, `inline-comments.json`, binary `attachments/`, and Git provenance into new sequential ticket IDs in `targetProject`, rewrites both intra-batch and external third-party bi-directional links, marks source tickets `Rejected` (clearing source `milestone` and releasing active leases after verifying `holder`/`force`), and supports `milestoneMode` (`clone` | `select` | `keep` | `clear`) plus optional `relates-to` audit linkage (`linkOriginal`).
+
 
 

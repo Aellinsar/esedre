@@ -127,6 +127,47 @@ describe('Antigravity Global MCP Isolation, Hook Bridge & Zero Path Leaks (Esedr
     });
     expect(denySiblingFromChild.decision).toBe('deny');
     expect(denySiblingFromChild.reason).toContain("Project 'Sleep'");
+
+    // 4. Multi-project esedre_snapshot({ projects: [...] }) and comma-separated project are enforced (#Esedre-132)
+    const allowMultiFromLab = evaluateAntigravityPreToolHook({
+      conversationId: 'conv-lab',
+      workspacePaths: [labUmbrellaDir],
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'esedre',
+          ToolName: 'esedre_snapshot',
+          Arguments: { projects: ['Lab151', 'Sleep'] },
+        },
+      },
+    });
+    expect(allowMultiFromLab.decision).toBe('allow');
+
+    const denyMultiFromChild = evaluateAntigravityPreToolHook({
+      conversationId: 'conv-tcg',
+      workspacePaths: [tcgChildDir],
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'esedre',
+          ToolName: 'esedre_snapshot',
+          Arguments: { projects: ['TCG', 'Sleep'] },
+        },
+      },
+    });
+    expect(denyMultiFromChild.decision).toBe('deny');
+    expect(denyMultiFromChild.reason).toContain("Project 'Sleep'");
+
+    const denyCsvFromChild = evaluateAntigravityPreToolHook({
+      conversationId: 'conv-tcg',
+      workspacePaths: [tcgChildDir],
+      toolCall: {
+        name: 'esedre_snapshot',
+        args: { project: 'TCG,Lab151' },
+      },
+    });
+    expect(denyCsvFromChild.decision).toBe('deny');
+    expect(denyCsvFromChild.reason).toContain("Project 'Lab151'");
   });
 
   it('unions allowedProjects across multi-root workspacePaths and executes standalone agy-pre-tool-hook.mjs', () => {

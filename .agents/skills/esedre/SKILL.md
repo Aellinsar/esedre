@@ -14,7 +14,7 @@ All ticket discovery, inspection, and state management strictly follow this posi
 1. **Step 1 (Default for Read-Only Inspection) - Local Snapshot Projection**:
    Always read `.esedre/snapshot.json` in the workspace root first. It provides an immediate, zero-latency local index containing all active and completed tickets, summaries (for non-terminal tickets), links, plan presence (`hasPlan: boolean`), revision numbers, hashes (`sha1`), completion dates (`completedAt`), and staleness metrics (`daysSinceUpdate`). Full plan markdown (`planMarkdown`) and parsed specification arrays (`breakdown`, `technicalDetails`, `openQuestions`, `comments`) are intentionally omitted from the default snapshot to keep it compact; fetch them via `esedre_get_ticket` / `esedre_get_plan` (or pass `includePlans: true` / `--include-plans` when embedding plans).
 2. **Step 2 (Dynamic Queries & State Mutations) - Esedre MCP Tools**:
-   Use first-class MCP tools when active in the session (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_update_ticket`, `esedre_move_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_add_comment`, `esedre_update_comment`, `esedre_delete_comment`, `esedre_snapshot`). Mutating MCP tools automatically refresh `.esedre/snapshot.json` in the active workspace and canonical registered repository, returning `snapshotRefreshed: boolean`.
+   Use first-class MCP tools when active in the session (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_update_ticket`, `esedre_move_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_add_comment`, `esedre_update_comment`, `esedre_delete_comment`, `esedre_snapshot`). Mutating MCP tools automatically refresh `.esedre/snapshot.json` across affected authorized workspaces and return `snapshotRefreshed: boolean` plus `refreshedProjects: string[]` (scoped to `allowedProjects`), so you do not need to call `esedre_snapshot` manually after normal writes.
 3. **Step 3 (Terminal & Script Fallback) - In-Repo CLI Wrapper**:
    - **POSIX (macOS, Linux, Git Bash, WSL)**: `.esedre/ese <command>` (e.g. `.esedre/ese get`, `.esedre/ese plan`, `.esedre/ese update`, `.esedre/ese lease`, `.esedre/ese snapshot [--include-plans]`).
    - **Windows (PowerShell / CMD)**: `.\.esedre\ese.cmd <command>` or `.\.esedre\ese.ps1 <command>` (do not invoke the extensionless POSIX script `.esedre/ese` directly in PowerShell or `cmd.exe`, as Windows will fail or prompt to select an application to open the file).
@@ -47,7 +47,7 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 | `esedre_add_comment` | Append developer or agent comment (auto-normalizes single-line escaped `\\n` line breaks) | `ticketId`, `text`/`content`/`comment`, `file`, `author` |
 | `esedre_update_comment` | Edit an existing ticket comment by `commentId` | `ticketId`, `commentId`, `text`/`content`/`comment`, `file`, `author` |
 | `esedre_delete_comment` | Delete an existing ticket comment by `commentId` | `ticketId`, `commentId` |
-| `esedre_snapshot` | Regenerate `.esedre/snapshot.json` on disk (e.g. in secondary Git worktrees, after external hub pulls, or with plans) and return compact confirmation summary | `project` (optional, or `all`), `includePlans` |
+| `esedre_snapshot` | Regenerate `.esedre/snapshot.json` on disk (e.g. in secondary Git worktrees, after external hub pulls, or with plans) and return compact confirmation summary with `refreshedProjects[]` | `project` (optional, comma-separated, or `all`), `projects` (`string[]`), `includePlans` |
 
 ## 2. Core CLI Commands (Fallback via `run_command`)
 
@@ -72,7 +72,7 @@ Both `esedre` and `ese` work interchangeably. On POSIX shells use `.esedre/ese <
 
 ### Create a Ticket
 ```bash
-.esedre/ese create --title "..." [-p|--project <code>] [-t|--type Feature] [-P|--priority High] [-m|--milestone <name>] [--flag <flag>] [--complexity Medium] [--effort "2.0 - 4.0 hours"] [--detail "<md>"] [--file <path>] [--link <relation>:<targetId>] [--json]
+.esedre/ese create --title "..." [-p|--project <code>] [-t|--type Feature] [-P|--priority High] [-m|--milestone <name>] [--flag <flag>] [--complexity Medium] [--effort "2.0 - 4.0 hours"] [--detail "<md>"] [--file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--link <relation>:<targetId>] [--json]
 ```
 
 ### Update Ticket Status & Attributes
@@ -136,8 +136,8 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 ### Regenerate Snapshot
 ```bash
 # Returns compact confirmation receipt in --json mode; pass --full to stream the full ProjectSnapshot payload
-.esedre/ese snapshot [--include-plans] [--full] [--json]
-.esedre/ese refresh [--include-plans] [--full] [--json]
+.esedre/ese snapshot [-p|--project <code|c1,c2|all>] [--projects <c1,c2>] [-a|--all] [--include-plans] [--full] [--json]
+.esedre/ese refresh [-p|--project <code|c1,c2|all>] [--projects <c1,c2>] [-a|--all] [--include-plans] [--full] [--json]
 ```
 Each Git checkout or secondary `git worktree` maintains its own `.gitignored` `.esedre/snapshot.json`. Fresh checkouts and worktrees hydrate lazily on the first MCP read (`ensureProjectSnapshotsIfMissing`); when switching into an existing secondary worktree or after pulling external data hub commits, run `esedre_snapshot` (or `.esedre/ese snapshot`) to refresh that checkout on demand.
 
@@ -157,6 +157,9 @@ Each Git checkout or secondary `git worktree` maintains its own `.gitignored` `.
 
 # Stop background server daemon
 .esedre/ese stop [--port 5674] [--quiet] [--json]
+
+# Synchronize dedicated Esedre data hub locally (--commit-only) or with Git remote
+.esedre/ese sync [--status] [--commit-only] [--pull] [--push] [--all] [--json]
 ```
 
 ## 3. Embedded View & Theme Token Contract

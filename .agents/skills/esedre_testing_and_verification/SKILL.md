@@ -14,10 +14,10 @@ This skill establishes the mandatory verification standards, testing practices, 
 You are strictly and absolutely required to execute test and build checks whenever modifying code:
 
 ```bash
-# Run complete test suite (34+ test files including cross-platform contracts and E2E integration)
+# Run complete test suite (41+ test files including cross-platform contracts and E2E integration)
 npm test
 
-# Run multi-distro Linux Docker verification matrix (Debian slim Node 22, Alpine Node 22, Debian Node 20 LTS)
+# Run 6-distro Linux Docker verification matrix (Debian Bookworm, Alpine, Node 20 LTS, Ubuntu, Fedora, Arch)
 npm run test:docker
 
 # Run full production build verification (lint + UI build + CLI bundling)

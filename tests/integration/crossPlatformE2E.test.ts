@@ -16,19 +16,54 @@ const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..', '..');
 const cliScript = path.join(repoRoot, 'dist', 'esedre.mjs');
 
-async function getFreePortBlock(): Promise<number> {
-  return new Promise((resolve, reject) => {
+function tryBindPort(port: number, host: string): Promise<net.Server | null> {
+  return new Promise((resolve) => {
     const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const basePort = typeof addr === 'object' && addr ? addr.port : 15674;
-      srv.close((err) => {
-        if (err) reject(err);
-        else resolve(basePort);
-      });
-    });
-    srv.on('error', reject);
+    srv.unref();
+    srv.once('error', () => resolve(null));
+    srv.listen(port, host, () => resolve(srv));
   });
+}
+
+function closeNetServer(srv: net.Server): Promise<void> {
+  return new Promise((resolve) => srv.close(() => resolve()));
+}
+
+async function getFreePortBlock(): Promise<number> {
+  // Probe random 3-port blocks in 19000..31000 first so we stay outside OS ephemeral
+  // outbound client port ranges on Linux (32768..60999), macOS (49152..65535), and Windows (49152..65535).
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const candidate =
+      attempt < 40
+        ? 19000 + Math.floor(Math.random() * 12000)
+        : 0;
+    const gwProbe = await tryBindPort(candidate, '0.0.0.0');
+    if (!gwProbe) continue;
+    const addr = gwProbe.address();
+    const basePort = typeof addr === 'object' && addr ? addr.port : 0;
+    if (!basePort || basePort > 65533) {
+      await closeNetServer(gwProbe);
+      continue;
+    }
+    const uiProbe = await tryBindPort(basePort + 1, '127.0.0.1');
+    if (!uiProbe) {
+      await closeNetServer(gwProbe);
+      continue;
+    }
+    const apiProbe = await tryBindPort(basePort + 2, '127.0.0.1');
+    if (!apiProbe) {
+      await closeNetServer(uiProbe);
+      await closeNetServer(gwProbe);
+      continue;
+    }
+    await Promise.all([
+      closeNetServer(apiProbe),
+      closeNetServer(uiProbe),
+      closeNetServer(gwProbe),
+    ]);
+    return basePort;
+  }
+  throw new Error('Could not allocate a contiguous 3-port block for E2E daemon test');
 }
 
 function httpGetJson(url: string): Promise<{ status: number; body: any }> {
@@ -806,19 +841,30 @@ describe('Tier 2: Cross-Platform Black-Box Subprocess, MCP Pipe & Daemon E2E (Es
 
       const child = spawn(process.execPath, [cliScript, 'start', '--foreground', '--port', String(port)], {
         cwd: wsDir,
-        stdio: 'ignore',
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ESEDRE_GLOBAL_DIR: customGlobalDir },
       });
 
+      let stderr = '';
+      child.stderr.on('data', (d) => (stderr += d.toString('utf-8')));
+
       try {
         let ready = false;
-        for (let i = 0; i < 40; i++) {
+        for (let i = 0; i < 80; i++) {
           const ping = await pingDaemon(port);
           if (ping.responding && ping.isEsedre) {
             ready = true;
             break;
           }
+          if (child.exitCode !== null) {
+            break;
+          }
           await new Promise((r) => setTimeout(r, 150));
+        }
+        if (!ready) {
+          throw new Error(
+            `Foreground daemon on port ${port} failed to become ready (exitCode=${child.exitCode}, stderr=${stderr.trim()})`
+          );
         }
         expect(ready).toBe(true);
 

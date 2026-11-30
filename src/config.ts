@@ -351,6 +351,8 @@ export interface ResolvedPorts {
   gateway: number;
   ui: number;
   api: number;
+  uiExplicit?: boolean;
+  apiExplicit?: boolean;
 }
 
 export function resolvePorts(
@@ -368,19 +370,26 @@ export function resolvePorts(
     ?? globalConfig?.port
     ?? DEFAULT_ESEDRE_PORT;
 
-  const ui = overrides?.uiPort
+  const explicitUi = overrides?.uiPort
     ?? overrides?.ports?.ui
     ?? config?.ports?.ui
-    ?? globalConfig?.ports?.ui
-    ?? (gateway + 1);
+    ?? globalConfig?.ports?.ui;
 
-  const api = overrides?.apiPort
+  const explicitApi = overrides?.apiPort
     ?? overrides?.ports?.api
     ?? config?.ports?.api
-    ?? globalConfig?.ports?.api
-    ?? (gateway + 2);
+    ?? globalConfig?.ports?.api;
 
-  return { gateway, ui, api };
+  const ui = explicitUi ?? (gateway > 0 && gateway + 1 <= 65535 ? gateway + 1 : 0);
+  const api = explicitApi ?? (gateway > 0 && gateway + 2 <= 65535 ? gateway + 2 : 0);
+
+  return {
+    gateway,
+    ui,
+    api,
+    uiExplicit: explicitUi !== undefined,
+    apiExplicit: explicitApi !== undefined,
+  };
 }
 
 export class EsedreAuthorizationError extends Error {
