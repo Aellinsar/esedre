@@ -96,7 +96,7 @@
    - `ese init [path]`: Initializes a workspace, data hub (`--hub`), or hub project (`--project <Code> [--name <Name>] [--hub <hub>]`).
    - `ese configure`: Manages `~/.esedre/config.json` (`add`, `remove`, `set`).
    - `ese upgrade [<path>] [-p|--project <Code>] [--all|-a] [--force|-f]`: Upgrades workspace config schema, project storage schema versions (`schemaVersion` / `esedreVersion` with pre-migration backups in `~/.esedre/backups/`), wrappers, MCP config (including the Antigravity `PreToolUse` isolation hook), and `.agents/skills/esedre/SKILL.md`, while registering the workspace in `~/.esedre/config.json` (with warnings if `AGENTS.md` or `GEMINI.md` exceeds 24,000 bytes).
-   - `ese rename-project <oldCode> <newCode> [--name "<name>"]` and `ese project set <code> [--name "<name>"]`.
+   - `ese rename-project <oldCode> <newCode> [--name "<name>"]` and `ese project set <code> [--name "<name>"] [--desc "<text>"] [--repo <url|none>]`.
 3. **Multi-Project Agent Isolation (`allowedProjects`)**:
    - Agents are strictly scoped to projects in `.esedre/esedre.json`'s `allowedProjects` (or `"*"` for umbrella workspaces).
    - Unauthorized requests throw `EsedreAuthorizationError` immediately (MCP `-32603`, CLI exit `1`, REST `403 Forbidden`).
@@ -141,8 +141,9 @@
 1. **Daemon & Gateway (`ese start | stop | status | logs`)**:
    - Unified gateway on port `5674` routes `/app` to Web UI (`5675`) and `/api` to REST API (`5676`) with unconstrained portfolio storage and a 3s config reload TTL.
    - On Windows, parent processes must call `fs.closeSync(outFd)` and `fs.closeSync(errFd)` immediately after `child.unref()`, and liveness checks must verify both `GET /api/ping` and PID liveness.
-2. **Schema, Milestones & Cross-Project Linking**:
+2. **Schema, Milestones, Git Provenance & Cross-Project Linking**:
    - Always use `type` (`Feature`, `Platform`, `Tools`, `Idea`, `Bug`); legacy `category` is deprecated. Optional `priority` supports `Critical`, `High`, `Medium`, `Low` (or `none` to clear).
+   - Tickets support non-intrusive Git provenance (`meta.branch`, `meta.commits`, `meta.prs`, with `HEAD`/SHA/PR shorthand resolution via `project.repoUrl` or `remote.origin.url`, automatic `lease.branch` retention on `Completed`, and projection on both active and completed `.esedre/snapshot.json` entries).
    - Milestones (`milestones.json`) support optional umbrella `featureFlag` inheritance (`meta.inheritedFeatureFlag`).
    - Bi-directional ticket links (`relates-to`, `blocks`/`blocked-by`, `parent-of`/`child-of`, `duplicates`/`duplicated-by`) enforce cycle detection, project `isBlocked: true` when blocked by uncompleted tickets, and redact restricted cross-project targets.
 3. **Compound IDs, Hydration, TOC Split & Embedded Theme Contract**:

@@ -14,6 +14,8 @@ import {
   CreateMilestoneInput,
   UpdateMilestoneInput,
   TicketLinkRelation,
+  TicketCommitRef,
+  TicketPullRequestRef,
   TicketLease,
   ClaimLeaseInput,
   RenewLeaseInput,
@@ -62,6 +64,9 @@ export interface CreateTicketInput {
   planMarkdown?: string;
   milestone?: string;
   featureFlag?: string;
+  branch?: string | null;
+  commits?: Array<string | Partial<TicketCommitRef>>;
+  prs?: Array<string | number | Partial<TicketPullRequestRef>>;
   links?: CreateTicketLinkInput[];
 }
 
@@ -84,6 +89,7 @@ export interface RegisterProjectInput {
   code: string;
   name?: string;
   description?: string;
+  repoUrl?: string;
   hub?: string;
   colors?: {
     name?: string;
@@ -99,10 +105,18 @@ export interface DuplicateProjectWarning {
   duplicateHub: string;
 }
 
-export interface UpdateTicketInput extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone'> {
+export interface UpdateTicketInput
+  extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone' | 'branch' | 'commits' | 'prs'> {
   priority?: TicketPriority | 'none' | null | string;
   featureFlag?: string | null;
   milestone?: string | null;
+  branch?: string | null;
+  defaultBranch?: string;
+  commits?: Array<string | Partial<TicketCommitRef>> | null;
+  removeCommits?: string[];
+  prs?: Array<string | number | Partial<TicketPullRequestRef>> | null;
+  removePrs?: Array<string | number>;
+  author?: string;
   summary?: string;
   detail?: string;
   detailMarkdown?: string;

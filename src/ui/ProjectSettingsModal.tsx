@@ -34,6 +34,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
   const [description, setDescription] = useState('');
+  const [repoUrl, setRepoUrl] = useState('');
   const [guidelinesRef, setGuidelinesRef] = useState('');
   const [techStackStr, setTechStackStr] = useState('');
   const [groundingRulesStr, setGroundingRulesStr] = useState('');
@@ -67,6 +68,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
       setName(project.name || '');
       setCode(project.code || '');
       setDescription(project.description || '');
+      setRepoUrl(project.repoUrl || '');
       setGuidelinesRef(project.guidelinesRef || 'AGENTS.md');
       
       const techArr = Array.isArray(project.techStack)
@@ -111,13 +113,14 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
       name.trim() !== (project.name || '') ||
       code.trim() !== project.code ||
       description.trim() !== (project.description || '') ||
+      repoUrl.trim() !== (project.repoUrl || '') ||
       guidelinesRef.trim() !== (project.guidelinesRef || 'AGENTS.md') ||
       techStackStr.trim() !== origTech.trim() ||
       groundingRulesStr.trim() !== origRules.trim() ||
       selectedPaletteIdx !== origPaletteIdx ||
       hasCodeChanged
     );
-  }, [name, code, description, guidelinesRef, techStackStr, groundingRulesStr, selectedPaletteIdx, hasCodeChanged, project]);
+  }, [name, code, description, repoUrl, guidelinesRef, techStackStr, groundingRulesStr, selectedPaletteIdx, hasCodeChanged, project]);
 
   const handleRequestClose = useCallback(() => {
     if (hasUnsavedChanges) {
@@ -214,6 +217,7 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
           code: activeCode,
           name: cleanName,
           description: description.trim(),
+          repoUrl: repoUrl.trim() ? repoUrl.trim() : (project.repoUrl ? 'none' : undefined),
           colors: PALETTES[selectedPaletteIdx],
           guidelinesRef: guidelinesRef.trim() || undefined,
           techStack: parsedTech.length > 0 ? parsedTech : undefined,
@@ -405,6 +409,22 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
                   className="w-full px-3 py-2 bg-[var(--bg-input)] border border-[var(--border-subtle)] rounded-xl text-xs font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors resize-none"
                   placeholder="Brief summary of the project scope and purpose..."
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  Repository URL (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={repoUrl}
+                  onChange={(e) => setRepoUrl(e.target.value)}
+                  className="w-full px-3 py-2 bg-[var(--bg-input)] border border-[var(--border-subtle)] rounded-xl text-xs font-mono text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
+                  placeholder="https://github.com/org/repo"
+                />
+                <div className="text-[10px] text-[var(--text-muted)] mt-1 font-mono">
+                  Used to auto-link commit SHAs and PR numbers (falls back to local remote.origin.url when omitted)
+                </div>
               </div>
 
               <div>

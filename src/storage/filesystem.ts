@@ -32,6 +32,8 @@ import {
   TicketLink,
   EnrichedTicketLink,
   INVERSE_RELATIONS,
+  TicketCommitRef,
+  TicketPullRequestRef,
   TicketLease,
   ClaimLeaseInput,
   RenewLeaseInput,
@@ -58,6 +60,16 @@ import {
   getProjectSchemaVersion,
 } from '../migrations/index.js';
 import { resolveWorkerIdentity, isPathInside, isWorkspaceOrGitDir } from '../utils/identity.js';
+import {
+  normalizeRepoWebUrl,
+  detectGitRepoWebUrl,
+  parseCommitRefInput,
+  parsePullRequestRefInput,
+  mergeCommitRefs,
+  removeCommitRefs,
+  mergePullRequestRefs,
+  removePullRequestRefs,
+} from '../utils/gitRefs.js';
 import {
   StorageAdapter,
   CreateTicketInput,
@@ -470,20 +482,14 @@ export class FilesystemStorageAdapter implements StorageAdapter {
       }
     }
 
-    // 2. Check global config.projects (~/.esedre/config.json)
-    try {
-      const globalConfig = readGlobalConfig();
-      if (globalConfig?.projects && typeof globalConfig.projects === 'object') {
-        for (const [key, rawPath] of Object.entries(globalConfig.projects)) {
-          if (key.trim().toLowerCase() === normCode && typeof rawPath === 'string') {
-            const resolved = path.resolve(expandHome(rawPath));
-            if (fs.existsSync(resolved)) {
-              return resolved;
-            }
-          }
-        }
-      }
-    } catch {}
+    // 2. Active workspace matching configured projectCode (supports worktrees and isolated test repos)
+    if (
+      this.config.projectCode &&
+      this.config.projectCode.trim().toLowerCase() === normCode &&
+      fs.existsSync(this.workspaceRoot)
+    ) {
+      return this.workspaceRoot;
+    }
 
     // 3. Check resolved project locations
     const locations = this.resolveProjectLocations();
@@ -504,12 +510,31 @@ export class FilesystemStorageAdapter implements StorageAdapter {
       }
     }
 
-    // 4. Check if current workspace corresponds to this project
-    if (this.config.projectCode && this.config.projectCode.trim().toLowerCase() === normCode) {
-      return this.workspaceRoot;
-    }
+    // 4. Check global config.projects (~/.esedre/config.json)
+    try {
+      const globalConfig = readGlobalConfig();
+      if (globalConfig?.projects && typeof globalConfig.projects === 'object') {
+        for (const [key, rawPath] of Object.entries(globalConfig.projects)) {
+          if (key.trim().toLowerCase() === normCode && typeof rawPath === 'string') {
+            const resolved = path.resolve(expandHome(rawPath));
+            if (fs.existsSync(resolved)) {
+              return resolved;
+            }
+          }
+        }
+      }
+    } catch {}
 
     return undefined;
+  }
+
+  private resolveEffectiveRepoContext(loc: ResolvedProjectLocation): {
+    repoDir?: string;
+    repoUrl?: string;
+  } {
+    const repoDir = this.getProjectRepoRoot(loc.project.code);
+    const repoUrl = normalizeRepoWebUrl(loc.project.repoUrl) || detectGitRepoWebUrl(repoDir);
+    return { repoDir, repoUrl };
   }
 
   public getWorkspaceRoot(): string {
@@ -914,6 +939,13 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     const cleanName = input.name?.trim() || cleanCode;
     const cleanDesc = input.description?.trim() || `${cleanName} project`;
     const cleanLower = cleanCode.toLowerCase();
+    let cleanRepoUrl: string | undefined;
+    if (input.repoUrl !== undefined && !isClearSentinel(input.repoUrl)) {
+      cleanRepoUrl = normalizeRepoWebUrl(input.repoUrl);
+      if (!cleanRepoUrl) {
+        throw new Error(`Invalid repository URL "${input.repoUrl}". Expected an HTTPS or SSH Git repository URL.`);
+      }
+    }
 
     const colors = input.colors || {
       badge: 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300',
@@ -1062,6 +1094,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
           code: resolvedCode,
           name: cleanName,
           description: cleanDesc,
+          ...(cleanRepoUrl || existingPJson?.repoUrl ? { repoUrl: cleanRepoUrl || existingPJson?.repoUrl } : {}),
           colors,
           ...(existingPJson ? (existingPJson.schemaVersion ? { schemaVersion: existingPJson.schemaVersion } : {}) : { schemaVersion: CURRENT_DATA_VERSION }),
           ...(existingPJson ? (existingPJson.esedreVersion ? { esedreVersion: existingPJson.esedreVersion } : {}) : { esedreVersion: CURRENT_ESEDRE_VERSION }),
@@ -1122,6 +1155,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
       code: resolvedCode,
       name: cleanName,
       description: cleanDesc,
+      ...(cleanRepoUrl || existingPJson?.repoUrl ? { repoUrl: cleanRepoUrl || existingPJson?.repoUrl } : {}),
       colors,
       ...(existingPJson ? (existingPJson.schemaVersion ? { schemaVersion: existingPJson.schemaVersion } : {}) : { schemaVersion: CURRENT_DATA_VERSION }),
       ...(existingPJson ? (existingPJson.esedreVersion ? { esedreVersion: existingPJson.esedreVersion } : {}) : { esedreVersion: CURRENT_ESEDRE_VERSION }),
@@ -1167,16 +1201,31 @@ export class FilesystemStorageAdapter implements StorageAdapter {
 
     assertProjectCompatible(loc.project, { operation: 'write' });
 
+    const shouldClearRepoUrl = input.repoUrl !== undefined && isClearSentinel(input.repoUrl);
+    let normalizedRepoUrl: string | undefined;
+    if (input.repoUrl !== undefined && !shouldClearRepoUrl) {
+      normalizedRepoUrl = normalizeRepoWebUrl(input.repoUrl);
+      if (!normalizedRepoUrl) {
+        throw new Error(
+          `Invalid repository URL "${input.repoUrl}". Expected an HTTPS or SSH Git repository URL (or "none" to clear).`
+        );
+      }
+    }
+
     return this.withLocationsLock([loc], async () => {
       const updatedDesc: ProjectDescriptor = {
         ...loc.project,
         ...(input.name !== undefined ? { name: input.name.trim() } : {}),
         ...(input.description !== undefined ? { description: input.description.trim() } : {}),
+        ...(normalizedRepoUrl !== undefined ? { repoUrl: normalizedRepoUrl } : {}),
         ...(input.colors !== undefined ? { colors: input.colors } : {}),
         ...(input.techStack !== undefined ? { techStack: input.techStack } : {}),
         ...(input.groundingRules !== undefined ? { groundingRules: input.groundingRules } : {}),
         ...(input.guidelinesRef !== undefined ? { guidelinesRef: input.guidelinesRef } : {}),
       };
+      if (shouldClearRepoUrl) {
+        delete updatedDesc.repoUrl;
+      }
 
       if (loc.sourceType === 'hub' && loc.hubDir) {
         const projectDir = path.dirname(loc.ticketsDir);
@@ -1186,6 +1235,9 @@ export class FilesystemStorageAdapter implements StorageAdapter {
           try { existingPJson = JSON.parse(fs.readFileSync(pJsonPath, 'utf-8')); } catch {}
         }
         const mergedPJson = { ...existingPJson, ...updatedDesc };
+        if (shouldClearRepoUrl) {
+          delete mergedPJson.repoUrl;
+        }
         writeSafeFile(pJsonPath, JSON.stringify(mergedPJson, null, 2) + '\n');
 
         const hubProjectsFile = path.join(loc.hubDir, 'projects.json');
@@ -1196,7 +1248,11 @@ export class FilesystemStorageAdapter implements StorageAdapter {
               const arr: ProjectDescriptor[] = JSON.parse(fs.readFileSync(f, 'utf-8'));
               const idx = arr.findIndex((p) => p.code.toLowerCase() === cleanLower);
               if (idx >= 0) {
-                arr[idx] = { ...arr[idx], ...updatedDesc };
+                const nextEntry = { ...arr[idx], ...updatedDesc };
+                if (shouldClearRepoUrl) {
+                  delete nextEntry.repoUrl;
+                }
+                arr[idx] = nextEntry;
                 writeSafeFile(f, JSON.stringify(arr, null, 2) + '\n');
               }
             } catch {}
@@ -1215,6 +1271,9 @@ export class FilesystemStorageAdapter implements StorageAdapter {
             try {
               const existing = JSON.parse(fs.readFileSync(pJsonPath, 'utf-8'));
               const merged = { ...existing, ...updatedDesc };
+              if (shouldClearRepoUrl) {
+                delete merged.repoUrl;
+              }
               writeSafeFile(pJsonPath, JSON.stringify(merged, null, 2) + '\n');
             } catch {}
           }
@@ -1230,7 +1289,11 @@ export class FilesystemStorageAdapter implements StorageAdapter {
               const arr: ProjectDescriptor[] = JSON.parse(fs.readFileSync(projectsJsonPath, 'utf-8'));
               const idx = arr.findIndex((p) => p.code.toLowerCase() === cleanLower);
               if (idx >= 0) {
-                arr[idx] = { ...arr[idx], ...updatedDesc };
+                const nextEntry = { ...arr[idx], ...updatedDesc };
+                if (shouldClearRepoUrl) {
+                  delete nextEntry.repoUrl;
+                }
+                arr[idx] = nextEntry;
                 writeSafeFile(projectsJsonPath, JSON.stringify(arr, null, 2) + '\n');
               }
             } catch {}
@@ -2449,7 +2512,34 @@ export class FilesystemStorageAdapter implements StorageAdapter {
           const matchesNum = String(meta.id).includes(term) || `${meta.project}-${meta.id}`.toLowerCase().includes(term);
           const matchesSummary = Boolean(ticketObj.detail?.summary && ticketObj.detail.summary.toLowerCase().includes(term));
           const matchesFlag = Boolean(meta.featureFlag && meta.featureFlag.toLowerCase().includes(term));
-          if (!matchesTitle && !matchesNum && !matchesSummary && !matchesFlag) {
+          const matchesBranch = Boolean(meta.branch && meta.branch.toLowerCase().includes(term));
+          const matchesCommits = Boolean(
+            meta.commits?.some(
+              (c) =>
+                c.sha.toLowerCase().includes(term) ||
+                Boolean(c.shortSha && c.shortSha.toLowerCase().includes(term)) ||
+                Boolean(c.message && c.message.toLowerCase().includes(term)) ||
+                Boolean(c.url && c.url.toLowerCase().includes(term))
+            )
+          );
+          const matchesPrs = Boolean(
+            meta.prs?.some(
+              (p) =>
+                p.id.toLowerCase().includes(term) ||
+                (p.number !== undefined && String(p.number) === term.replace(/^#/, '')) ||
+                Boolean(p.title && p.title.toLowerCase().includes(term)) ||
+                Boolean(p.url && p.url.toLowerCase().includes(term))
+            )
+          );
+          if (
+            !matchesTitle &&
+            !matchesNum &&
+            !matchesSummary &&
+            !matchesFlag &&
+            !matchesBranch &&
+            !matchesCommits &&
+            !matchesPrs
+          ) {
             continue;
           }
         }
@@ -3433,6 +3523,50 @@ ${body.trim()}\n`;
       cleanFeatureFlag = initialFlag;
     }
 
+    const cleanBranch =
+      input.branch && !isClearSentinel(input.branch)
+        ? normalizeDashesAndMojibake(String(input.branch)).trim()
+        : undefined;
+    const hasInitialGitRefs =
+      (Array.isArray(input.commits) && input.commits.length > 0) ||
+      (Array.isArray(input.prs) && input.prs.length > 0);
+    const repoCtx = hasInitialGitRefs
+      ? this.resolveEffectiveRepoContext(chosenTargetLoc)
+      : { repoDir: undefined, repoUrl: undefined };
+    const initialCommits: TicketCommitRef[] =
+      Array.isArray(input.commits) && input.commits.length > 0
+        ? mergeCommitRefs(
+            [],
+            input.commits
+              .filter((c) => c !== undefined && c !== null && !isClearSentinel(c))
+              .map((c) =>
+                parseCommitRefInput(c, {
+                  repoUrl: repoCtx.repoUrl,
+                  repoDir: repoCtx.repoDir,
+                  author: input.submittedBy || 'Developer',
+                  branch: cleanBranch,
+                  now,
+                })
+              )
+          )
+        : [];
+    const initialPrs: TicketPullRequestRef[] =
+      Array.isArray(input.prs) && input.prs.length > 0
+        ? mergePullRequestRefs(
+            [],
+            input.prs
+              .filter((p) => p !== undefined && p !== null && !isClearSentinel(p))
+              .map((p) =>
+                parsePullRequestRefInput(p, {
+                  repoUrl: repoCtx.repoUrl,
+                  repoDir: repoCtx.repoDir,
+                  author: input.submittedBy || 'Developer',
+                  now,
+                })
+              )
+          )
+        : [];
+
     const meta: TicketMeta = {
       id: nextId,
       title: cleanTitle,
@@ -3442,6 +3576,9 @@ ${body.trim()}\n`;
       ...(cleanMilestone ? { milestone: cleanMilestone } : {}),
       ...(cleanFeatureFlag ? { featureFlag: cleanFeatureFlag } : {}),
       ...(inheritedFlag ? { inheritedFeatureFlag: inheritedFlag } : {}),
+      ...(cleanBranch ? { branch: cleanBranch } : {}),
+      ...(initialCommits.length > 0 ? { commits: initialCommits } : {}),
+      ...(initialPrs.length > 0 ? { prs: initialPrs } : {}),
       complexity: cleanComplexity,
       estimatedEffort: cleanEffort,
       submittedBy: input.submittedBy || 'Developer',
@@ -3630,7 +3767,24 @@ ${cleanSummary || 'Summary to be defined.'}
       : (updates.status && updates.status !== 'Completed' ? undefined : existing.meta.completedAt);
     const revision = (existing.meta.revision || 1) + 1;
 
-    const { priority: _p, featureFlag: _ff, milestone: _ms, summary: _s, detail: _d, detailMarkdown: _dm, plan: _pl, planMarkdown: _pm, ...metaFields } = updates;
+    const {
+      priority: _p,
+      featureFlag: _ff,
+      milestone: _ms,
+      branch: _br,
+      defaultBranch: _dbr,
+      commits: _cm,
+      removeCommits: _rcm,
+      prs: _prs,
+      removePrs: _rprs,
+      author: _au,
+      summary: _s,
+      detail: _d,
+      detailMarkdown: _dm,
+      plan: _pl,
+      planMarkdown: _pm,
+      ...metaFields
+    } = updates;
     const sanitizedUpdates: Partial<TicketMeta> = { ...metaFields };
     if (
       (updates.status === 'Completed' || updates.status === 'Rejected') &&
@@ -3766,6 +3920,110 @@ ${cleanSummary || 'Summary to be defined.'}
         }
       } else {
         updatedMeta.featureFlag = normalizeDashesAndMojibake(String(rawFlag)).trim();
+      }
+    }
+
+    if ('branch' in updates && updates.branch !== undefined) {
+      if (isClearSentinel(updates.branch)) {
+        delete updatedMeta.branch;
+      } else {
+        const cleanBr = normalizeDashesAndMojibake(String(updates.branch)).trim();
+        if (cleanBr) {
+          updatedMeta.branch = cleanBr;
+        } else {
+          delete updatedMeta.branch;
+        }
+      }
+    } else if (!updatedMeta.branch) {
+      const fallbackBranch =
+        updates.defaultBranch ||
+        (updates.status === 'Completed' ? existing.lease?.branch : undefined);
+      if (fallbackBranch && !isClearSentinel(fallbackBranch)) {
+        const cleanFallback = normalizeDashesAndMojibake(String(fallbackBranch)).trim();
+        if (cleanFallback) {
+          updatedMeta.branch = cleanFallback;
+        }
+      }
+    }
+
+    const needsRepoCtx =
+      (Array.isArray(updates.commits) && updates.commits.length > 0) ||
+      (Array.isArray(updates.prs) && updates.prs.length > 0);
+    const repoCtx = needsRepoCtx
+      ? this.resolveEffectiveRepoContext(locInfo.loc)
+      : { repoDir: undefined, repoUrl: undefined };
+    const effectiveAuthor = updates.author || existing.lease?.holder || undefined;
+
+    if (('commits' in updates && updates.commits !== undefined) || (updates.removeCommits && updates.removeCommits.length > 0)) {
+      let nextCommits: TicketCommitRef[] = Array.isArray(updatedMeta.commits)
+        ? [...updatedMeta.commits]
+        : [];
+      if ('commits' in updates && updates.commits !== undefined) {
+        if (
+          updates.commits === null ||
+          (Array.isArray(updates.commits) &&
+            updates.commits.length === 1 &&
+            isClearSentinel(updates.commits[0]))
+        ) {
+          nextCommits = [];
+        } else if (Array.isArray(updates.commits) && updates.commits.length > 0) {
+          const parsedCommits = updates.commits
+            .filter((c) => c !== undefined && c !== null && !isClearSentinel(c))
+            .map((c) =>
+              parseCommitRefInput(c, {
+                repoUrl: repoCtx.repoUrl,
+                repoDir: repoCtx.repoDir,
+                author: effectiveAuthor,
+                branch: updatedMeta.branch,
+                now,
+              })
+            );
+          nextCommits = mergeCommitRefs(nextCommits, parsedCommits);
+        }
+      }
+      if (Array.isArray(updates.removeCommits) && updates.removeCommits.length > 0) {
+        nextCommits = removeCommitRefs(nextCommits, updates.removeCommits);
+      }
+      if (nextCommits.length > 0) {
+        updatedMeta.commits = nextCommits;
+      } else {
+        delete updatedMeta.commits;
+      }
+    }
+
+    if (('prs' in updates && updates.prs !== undefined) || (updates.removePrs && updates.removePrs.length > 0)) {
+      let nextPrs: TicketPullRequestRef[] = Array.isArray(updatedMeta.prs)
+        ? [...updatedMeta.prs]
+        : [];
+      if ('prs' in updates && updates.prs !== undefined) {
+        if (
+          updates.prs === null ||
+          (Array.isArray(updates.prs) &&
+            updates.prs.length === 1 &&
+            isClearSentinel(updates.prs[0]))
+        ) {
+          nextPrs = [];
+        } else if (Array.isArray(updates.prs) && updates.prs.length > 0) {
+          const parsedPrs = updates.prs
+            .filter((p) => p !== undefined && p !== null && !isClearSentinel(p))
+            .map((p) =>
+              parsePullRequestRefInput(p, {
+                repoUrl: repoCtx.repoUrl,
+                repoDir: repoCtx.repoDir,
+                author: effectiveAuthor,
+                now,
+              })
+            );
+          nextPrs = mergePullRequestRefs(nextPrs, parsedPrs);
+        }
+      }
+      if (Array.isArray(updates.removePrs) && updates.removePrs.length > 0) {
+        nextPrs = removePullRequestRefs(nextPrs, updates.removePrs);
+      }
+      if (nextPrs.length > 0) {
+        updatedMeta.prs = nextPrs;
+      } else {
+        delete updatedMeta.prs;
       }
     }
 
@@ -5500,6 +5758,13 @@ ${cleanSummary || 'Summary to be defined.'}
           projectId: targetLoc.project.id,
           project: targetLoc.project.code,
           ...this.resolveTicketVersionStamps(targetLoc.project, null),
+          ...(sourceTicket.meta.branch ? { branch: sourceTicket.meta.branch } : {}),
+          ...(Array.isArray(sourceTicket.meta.commits) && sourceTicket.meta.commits.length > 0
+            ? { commits: sourceTicket.meta.commits.map((c) => ({ ...c })) }
+            : {}),
+          ...(Array.isArray(sourceTicket.meta.prs) && sourceTicket.meta.prs.length > 0
+            ? { prs: sourceTicket.meta.prs.map((p) => ({ ...p })) }
+            : {}),
           ...(targetLinks.length > 0 ? { links: targetLinks } : {}),
         };
 

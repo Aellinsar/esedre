@@ -90,11 +90,11 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}plan${colors.reset}        <id> [--file <path> | --set "<markdown>"] [--last-hash <sha1>] [--json]
                View or update implementation plan with optimistic concurrency control.
 
-  ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--json]
+  ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--json]
                Mint a new roadmap ticket with sequential numeric ID.
 
-  ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--comment "..."] [--link <rel>:<targetId>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--include-content] [--json]
-               Mutate ticket status, type, priority, title, complexity, effort, summary, detail, plan, active state, feature flag, comment, or links with OCC protection.
+  ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b|none>] [--commit <sha|HEAD|url>] [--unlink-commit <sha|all>] [--pr <n|url>] [--unlink-pr <n|all>] [--comment "..."] [--link <rel>:<targetId>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--include-content] [--json]
+               Mutate ticket status, type, priority, title, complexity, effort, summary, detail, plan, Git provenance, active state, feature flag, comment, or links with OCC protection.
 
   ${colors.bold}comment${colors.reset}     [<id> ["<text>"] | edit <id> <commentId> "<text>" | delete <id> <commentId>] [--file <path>] [--text|--content "..."] [--author "..."] [--json]
                Append, edit, or delete a research finding, test verification, or note in ticket history.
@@ -110,7 +110,7 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
                Move one or more tickets to another project (clones ticket artifacts & links into target project and marks original Rejected).
                • Shorthand: ese move <id...> <targetProject>
 
-  ${colors.bold}lease${colors.reset}       [claim <id> | release <id> | renew <id> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--notes "..."] [--force] [--json]
+  ${colors.bold}lease${colors.reset}       [claim <id> | release <id> | renew <id> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
                Coordinate multi-agent / multi-machine ticket ownership via TTL-backed advisory leases.
 
   ${colors.bold}snapshot, refresh${colors.reset} [--project <code>] [--include-plans] [--full] [--json]
@@ -169,7 +169,7 @@ ${colors.bold}DEVELOPER ADMINISTRATION (Human Setup & Configuration):${colors.re
   ${colors.bold}projects${colors.reset}    [--json]
                List registered workspace projects, project codes (e.g. 'CORE', 'WEB', 'DOCS'), and descriptions.
 
-  ${colors.bold}project${colors.reset}     [set <code> [-n|--name <name>] [-d|--desc <text>] | rename <old> <new>] [--json]
+  ${colors.bold}project${colors.reset}     [set <code> [-n|--name <name>] [-d|--desc <text>] [--repo <url|none>] | rename <old> <new>] [--json]
                Inspect, update metadata, or rename workspace projects.
 
   ${colors.bold}rename-project${colors.reset} <oldCode> <newCode> [-n|--name <name>] [--json]
@@ -460,6 +460,33 @@ function parseCreateLinkSpecs(
     }
   }
   return specs.length > 0 ? specs : undefined;
+}
+
+function collectCliRefValues(
+  multiFlags: Record<string, string[]>,
+  flags: Record<string, string | boolean>,
+  keys: string[]
+): string[] | undefined {
+  const rawEntries: string[] = [];
+  for (const k of keys) {
+    if (Array.isArray(multiFlags[k]) && multiFlags[k].length > 0) {
+      rawEntries.push(...multiFlags[k]);
+    } else if (typeof flags[k] === 'string') {
+      rawEntries.push(flags[k] as string);
+    }
+  }
+  const values: string[] = [];
+  for (const raw of rawEntries) {
+    if (/^https?:\/\//i.test(raw.trim())) {
+      values.push(raw.trim());
+      continue;
+    }
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) values.push(trimmed);
+    }
+  }
+  return values.length > 0 ? values : undefined;
 }
 
 function formatCompactCliMutationTicket(
@@ -1690,13 +1717,20 @@ async function main(): Promise<void> {
           }
           const name = (flags['name'] || flags['n']) as string | undefined;
           const description = (flags['description'] || flags['desc'] || flags['d']) as string | undefined;
-          const updated = await storage.updateProject({ code, name, description });
+          const repoUrl =
+            (flags['repo'] as string | undefined) ??
+            (flags['repo-url'] as string | undefined) ??
+            (flags['repoUrl'] as string | undefined);
+          const updated = await storage.updateProject({ code, name, description, repoUrl });
           if (isJson) {
             console.log(JSON.stringify(updated, null, 2));
           } else {
             console.log(`${colors.green}✔ Updated project "${updated.code}"${colors.reset}`);
             console.log(`  • Name: ${updated.name}`);
             console.log(`  • Description: ${updated.description}`);
+            if (updated.repoUrl) {
+              console.log(`  • Repository: ${updated.repoUrl}`);
+            }
           }
           return;
         }
@@ -2029,6 +2063,9 @@ async function main(): Promise<void> {
           planMarkdown,
           milestone,
           featureFlag,
+          branch: typeof flags['branch'] === 'string' ? flags['branch'] : undefined,
+          commits: collectCliRefValues(multiFlags, flags, ['commit', 'commits']),
+          prs: collectCliRefValues(multiFlags, flags, ['pr', 'prs', 'pull-request', 'pullRequest']),
           links: parseCreateLinkSpecs(multiFlags, flags),
         });
         await refreshCliSnapshotAfterMutation(storage, discovered, [
@@ -2127,6 +2164,41 @@ async function main(): Promise<void> {
         if (planMarkdown !== undefined) {
           updates.planMarkdown = planMarkdown;
           updates.plan = planMarkdown;
+        }
+
+        if (typeof flags['branch'] === 'string') {
+          updates.branch = flags['branch'];
+        }
+        const addCommits = collectCliRefValues(multiFlags, flags, ['commit', 'commits']);
+        const removeCommits = collectCliRefValues(multiFlags, flags, [
+          'unlink-commit',
+          'unlinkCommit',
+          'remove-commit',
+          'removeCommit',
+        ]);
+        const addPrs = collectCliRefValues(multiFlags, flags, [
+          'pr',
+          'prs',
+          'pull-request',
+          'pullRequest',
+        ]);
+        const removePrs = collectCliRefValues(multiFlags, flags, [
+          'unlink-pr',
+          'unlinkPr',
+          'remove-pr',
+          'removePr',
+        ]);
+        if (addCommits) updates.commits = addCommits;
+        if (removeCommits) updates.removeCommits = removeCommits;
+        if (addPrs) updates.prs = addPrs;
+        if (removePrs) updates.removePrs = removePrs;
+        const explicitAuthor =
+          (flags['author'] as string) ||
+          (flags['by'] as string) ||
+          discovered.config?.defaultAuthor ||
+          undefined;
+        if (explicitAuthor && (addCommits || addPrs)) {
+          updates.author = explicitAuthor;
         }
 
         const inlineCommentArg = (flags['comment'] ?? flags['notes'] ?? flags['note']) as
@@ -3133,6 +3205,26 @@ async function main(): Promise<void> {
           }
           const finalStatus = ((flags['status'] || flags['final-status'] || flags['finalStatus']) as TicketStatus) || undefined;
           const notes = (flags['notes'] as string) || undefined;
+          const releaseBranch = typeof flags['branch'] === 'string' ? flags['branch'] : undefined;
+          const releaseCommits = collectCliRefValues(multiFlags, flags, ['commit', 'commits']);
+          const releaseRemoveCommits = collectCliRefValues(multiFlags, flags, [
+            'unlink-commit',
+            'unlinkCommit',
+            'remove-commit',
+            'removeCommit',
+          ]);
+          const releasePrs = collectCliRefValues(multiFlags, flags, [
+            'pr',
+            'prs',
+            'pull-request',
+            'pullRequest',
+          ]);
+          const releaseRemovePrs = collectCliRefValues(multiFlags, flags, [
+            'unlink-pr',
+            'unlinkPr',
+            'remove-pr',
+            'removePr',
+          ]);
           const res = await storage.releaseTicket({
             ticketId: targetArg,
             holder,
@@ -3144,12 +3236,28 @@ async function main(): Promise<void> {
           ]);
           if (false) ({
           });
+          const hasReleaseProvenance = Boolean(
+            releaseBranch !== undefined ||
+              releaseCommits ||
+              releaseRemoveCommits ||
+              releasePrs ||
+              releaseRemovePrs
+          );
           let updatedTicket;
-          if (finalStatus) {
+          if (finalStatus || hasReleaseProvenance) {
             const isTerminalStatus = finalStatus === 'Completed' || finalStatus === 'Rejected';
             updatedTicket = await storage.updateTicket(res.ticketKey || targetArg, {
-              status: finalStatus,
+              ...(finalStatus ? { status: finalStatus } : {}),
               ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+              ...(finalStatus === 'Completed' && res.previousLease?.branch
+                ? { defaultBranch: res.previousLease.branch }
+                : {}),
+              ...(releaseBranch !== undefined ? { branch: releaseBranch } : {}),
+              ...(releaseCommits ? { commits: releaseCommits } : {}),
+              ...(releaseRemoveCommits ? { removeCommits: releaseRemoveCommits } : {}),
+              ...(releasePrs ? { prs: releasePrs } : {}),
+              ...(releaseRemovePrs ? { removePrs: releaseRemovePrs } : {}),
+              author: holder || res.previousLease?.holder || discovered.config?.defaultAuthor || 'Developer',
             });
           }
           if (notes) {
@@ -3175,6 +3283,9 @@ async function main(): Promise<void> {
                         status: updatedTicket.meta.status,
                         isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
                         ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                        ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
+                        ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
+                        ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
                         sha1: updatedTicket.sha1,
                       }
                     : {}),

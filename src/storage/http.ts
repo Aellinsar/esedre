@@ -48,6 +48,11 @@ import {
   isPathInside,
   isWorkspaceOrGitDir,
 } from '../utils/identity.js';
+import {
+  detectGitRepoWebUrl,
+  parseCommitRefInput,
+} from '../utils/gitRefs.js';
+import { TicketCommitRef } from '../types.js';
 
 export interface HttpStorageOptions {
   host: string;
@@ -290,10 +295,62 @@ export class HttpStorageAdapter implements StorageAdapter {
     }
   }
 
+  private preResolveLocalCommits(
+    commits: Array<string | Partial<TicketCommitRef>> | null | undefined,
+    projectCode?: string,
+    author?: string,
+    branch?: string | null
+  ): Array<string | Partial<TicketCommitRef>> | null | undefined {
+    if (!Array.isArray(commits) || commits.length === 0) return commits;
+    const effectiveProject = projectCode || this.config.projectCode;
+    const repoDir =
+      (effectiveProject ? this.getProjectRepoRoot(effectiveProject) : undefined) ||
+      (this.workspaceRoot && isWorkspaceOrGitDir(this.workspaceRoot) ? this.workspaceRoot : undefined);
+    if (!repoDir) return commits;
+    const localRepoUrl = detectGitRepoWebUrl(repoDir);
+    return commits.map((item) => {
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (trimmed.toUpperCase() === 'HEAD' || trimmed === '@') {
+          return parseCommitRefInput(trimmed, {
+            repoDir,
+            repoUrl: localRepoUrl,
+            author,
+            branch: branch || undefined,
+          });
+        }
+        if (/^[0-9a-fA-F]{7,64}$/.test(trimmed)) {
+          try {
+            return parseCommitRefInput(trimmed, {
+              repoDir,
+              repoUrl: localRepoUrl,
+              author,
+              branch: branch || undefined,
+            });
+          } catch {
+            return item;
+          }
+        }
+      }
+      return item;
+    });
+  }
+
   public async createTicket(input: CreateTicketInput): Promise<EsedreTicket> {
+    const targetProject = input.projectCode || input.project || this.config.projectCode;
     const payload: CreateTicketInput = {
       ...input,
-      projectCode: input.projectCode || input.project || this.config.projectCode,
+      projectCode: targetProject,
+      ...(Array.isArray(input.commits)
+        ? {
+            commits: this.preResolveLocalCommits(
+              input.commits,
+              targetProject,
+              input.submittedBy,
+              input.branch
+            ) as Array<string | Partial<TicketCommitRef>>,
+          }
+        : {}),
     };
     const { data } = await this.request<{ ticketId: string; meta: TicketMeta; ticket?: EsedreTicket }>(
       'POST',
@@ -316,12 +373,27 @@ export class HttpStorageAdapter implements StorageAdapter {
     lastHash?: string
   ): Promise<EsedreTicket> {
     const qualified = this.qualifyTicketId(id, updates.project);
+    const prefixMatch = String(qualified).match(/^([a-zA-Z0-9]{1,8})-\d+$/);
+    const targetProject = prefixMatch ? prefixMatch[1] : updates.project || this.config.projectCode;
+    const preparedUpdates: UpdateTicketInput = {
+      ...updates,
+      ...(Array.isArray(updates.commits)
+        ? {
+            commits: this.preResolveLocalCommits(
+              updates.commits,
+              targetProject,
+              updates.author,
+              updates.branch
+            ),
+          }
+        : {}),
+    };
     const { data } = await this.request<{ meta: TicketMeta; ticket?: EsedreTicket }>(
       'POST',
       '/api/planning/update-meta',
       {
         ticketId: qualified,
-        updates,
+        updates: preparedUpdates,
         lastHash,
       }
     );

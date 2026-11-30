@@ -257,6 +257,7 @@ export const HISTORIC_SKILL_HASHES: string[] = [
   '0911ec35ebca3d14be9f1b6c8b14a4fe730ae7db',
   'c218071f65eeacd7e1359e763b914cef5f37c34e',
   'b7fea0b4eda9615e307608237900425bd7c4b179',
+  '3ba165aea0dd8bfb16461f72799bb3f435acc2bd',
 ];
 
 
@@ -293,11 +294,11 @@ When Esedre MCP is active in your agent session (\`.agents/mcp.json\` or \`.agen
 | \`esedre_get_ticket\` | Full specification, summary, comments, links, lease, \`hasPlan\`, revision & sha1 (omits \`planMarkdown\` and \`detail.raw\` by default; use \`esedre_get_plan\` or \`includePlan: true\` for plans, and \`detail.hasUnparsedMarkdown: true\` hints code blocks/tables) | \`ticketId\` (numeric e.g. \`12\` or compound e.g. \`Core-12\`), \`project\`, \`includePlan\`, \`includeRaw\` |
 | \`esedre_get_plan\` | Read active implementation plan markdown (preferred tool when inspecting a ticket plan) | \`ticketId\` (numeric or compound), \`project\` |
 | \`esedre_save_plan\` | Save implementation plan markdown with OCC | \`ticketId\`, \`planMarkdown\`/\`plan\`/\`content\`, \`lastHash\` |
-| \`esedre_create_ticket\` | Mint a new ticket with auto sequential ID (returns \`hasPlan\`; omits \`planMarkdown\` echo unless \`includePlan\`/\`includeContent: true\`) | \`title\` (max 48 chars), \`type\`, \`project\`, \`priority\`, \`milestone\`, \`featureFlag\`, \`effort\`, \`summary\`, \`detail\`, \`plan\`, \`links\` (\`[{ relation, targetTicketId }]\`), \`includePlan\`, \`includeContent\`, \`includeRaw\` |
-| \`esedre_update_ticket\` | Update ticket attributes with OCC (supports inline \`comment\`/\`notes\` & \`links\`; omits \`planMarkdown\` and unchanged \`detail\`/\`comments\` by default unless \`includeContent: true\`) | \`ticketId\`, \`status\`, \`type\`, \`priority\`, \`milestone\`, \`title\`, \`summary\`, \`detail\`, \`detailMarkdown\`, \`plan\`, \`comment\`, \`links\`, \`complexity\`, \`effort\`, \`inDevelopment\`, \`featureFlag\`, \`lastHash\`, \`includePlan\`, \`includeDetails\`, \`includeContent\`, \`includeRaw\` |
+| \`esedre_create_ticket\` | Mint a new ticket with auto sequential ID (returns \`hasPlan\`; omits \`planMarkdown\` echo unless \`includePlan\`/\`includeContent: true\`) | \`title\` (max 48 chars), \`type\`, \`project\`, \`priority\`, \`milestone\`, \`featureFlag\`, \`effort\`, \`summary\`, \`detail\`, \`plan\`, \`branch\`, \`commit\`/\`commits\`, \`pr\`/\`prs\`, \`links\` (\`[{ relation, targetTicketId }]\`), \`includePlan\`, \`includeContent\`, \`includeRaw\` |
+| \`esedre_update_ticket\` | Update ticket attributes & Git provenance with OCC (supports inline \`comment\`/\`notes\` & \`links\`; omits \`planMarkdown\` and unchanged \`detail\`/\`comments\` by default unless \`includeContent: true\`) | \`ticketId\`, \`status\`, \`type\`, \`priority\`, \`milestone\`, \`title\`, \`summary\`, \`detail\`, \`detailMarkdown\`, \`plan\`, \`branch\`, \`commit\`/\`commits\`, \`unlinkCommit\`, \`pr\`/\`prs\`, \`unlinkPr\`, \`comment\`, \`links\`, \`complexity\`, \`effort\`, \`inDevelopment\`, \`featureFlag\`, \`lastHash\`, \`includePlan\`, \`includeDetails\`, \`includeContent\`, \`includeRaw\` |
 | \`esedre_claim_ticket\` | Claim an ephemeral TTL lease on a ticket (\`In Development\`, returns updated \`sha1\` & \`revision\` and preserves OCC \`lastHash\` continuity) | \`ticketId\`, \`holder\`/\`workerId\`, \`agentType\`/\`system\`, \`ttlMinutes\`, \`branch\`, \`force\` |
 | \`esedre_renew_lease\` | Extend an active ticket lease TTL | \`ticketId\`, \`holder\`/\`workerId\`, \`system\`, \`ttlMinutes\` |
-| \`esedre_release_ticket\` | Release a ticket lease and optionally transition status | \`ticketId\`, \`holder\`/\`workerId\`, \`system\`, \`finalStatus\`, \`notes\`, \`force\` |
+| \`esedre_release_ticket\` | Release a ticket lease, retain lease \`branch\` on \`Completed\`, and optionally record commits/PRs | \`ticketId\`, \`holder\`/\`workerId\`, \`system\`, \`finalStatus\`, \`branch\`, \`commit\`/\`commits\`, \`pr\`/\`prs\`, \`notes\`, \`force\` |
 | \`esedre_list_leases\` | List all active unexpired ticket leases | \`project\` |
 | \`esedre_link_ticket\` | Establish bi-directional ticket relationship(s) | \`sourceTicketId\`/\`id\`, \`relation\` (\`relates-to\` \\| \`blocks\` \\| \`parent-of\` \\| \`duplicates\`), \`targetTicketId\`/\`targetTicketIds\`, \`author\` |
 | \`esedre_unlink_ticket\` | Remove bi-directional ticket relationship(s) | \`sourceTicketId\`/\`id\`, \`targetTicketId\`/\`targetTicketIds\`, \`relation\` |
@@ -348,7 +349,8 @@ Both \`esedre\` and \`ese\` work interchangeably. On POSIX shells use \`.esedre/
 .esedre/ese update <ticketId> --summary "Concise summary"   # Updates ticket summary section
 .esedre/ese update <ticketId> --detail "<markdownContent>"  # Updates specification markdown
 .esedre/ese update <ticketId> --file <detailFilePath>       # Overwrites specification from file
-.esedre/ese update <ticketId> --status "Completed" --comment "Verified." --link relates-to:Core-1 [--json]
+.esedre/ese update <ticketId> --status "Completed" --commit HEAD --pr 42 --comment "Verified." [--json]
+.esedre/ese update <ticketId> --branch feature/my-work --unlink-commit <sha|all> --unlink-pr <n|all> [--json]
 \`\`\`
 
 ### Ticket Specification (\`detail.md\`) Sections
@@ -362,7 +364,7 @@ When authoring or updating a ticket's \`detail.md\` (via \`--detail\`, \`--file\
 \`\`\`bash
 .esedre/ese lease claim <ticketId> [--worker-id <id>] [--system <name>] [--ttl <minutes>] [--branch <branch>] [--force] [--json]
 .esedre/ese lease renew <ticketId> [--worker-id <id>] [--system <name>] [--ttl <minutes>] [--json]
-.esedre/ese lease release <ticketId> [--worker-id <id>] [--system <name>] [--status <Completed|Planned>] [--notes "..."] [--force] [--json]
+.esedre/ese lease release <ticketId> [--worker-id <id>] [--system <name>] [--status <Completed|Planned>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
 .esedre/ese lease list [-p|--project <code|all>] [--json]
 # Top-level aliases: ese claim, ese renew, ese release, ese leases
 \`\`\`

@@ -50,6 +50,7 @@ export interface ProjectDescriptor {
   code: string;
   name: string;
   description: string;
+  repoUrl?: string;
   colors?: {
     name?: string;
     badge?: string;
@@ -68,6 +69,7 @@ export interface UpdateProjectInput {
   code: string;
   name?: string;
   description?: string;
+  repoUrl?: string | null;
   colors?: {
     name?: string;
     badge?: string;
@@ -166,6 +168,28 @@ export interface EnrichedTicketLink extends TicketLink {
   isBlockedByUncompleted?: boolean;
 }
 
+export interface TicketCommitRef {
+  sha: string;
+  shortSha?: string;
+  url?: string;
+  message?: string;
+  branch?: string;
+  repo?: string;
+  addedAt?: string;
+  addedBy?: string;
+}
+
+export interface TicketPullRequestRef {
+  id: string;
+  number?: number;
+  url?: string;
+  title?: string;
+  repo?: string;
+  state?: 'open' | 'merged' | 'closed';
+  addedAt?: string;
+  addedBy?: string;
+}
+
 export interface TicketMeta {
   id: number;
   title: string;
@@ -185,6 +209,9 @@ export interface TicketMeta {
   featureFlag?: string;
   milestone?: string;
   inheritedFeatureFlag?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
   links?: TicketLink[];
   lease?: TicketLease | null;
   projectId?: number;
@@ -195,10 +222,16 @@ export interface TicketMeta {
   sha1?: string;
 }
 
-export interface TicketUpdatePayload extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone'> {
+export interface TicketUpdatePayload
+  extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone' | 'branch' | 'commits' | 'prs'> {
   priority?: TicketPriority | 'none' | null | string;
   featureFlag?: string | null;
   milestone?: string | null;
+  branch?: string | null;
+  commits?: Array<string | Partial<TicketCommitRef>> | null;
+  removeCommits?: string[];
+  prs?: Array<string | number | Partial<TicketPullRequestRef>> | null;
+  removePrs?: Array<string | number>;
   detail?: string;
   detailMarkdown?: string;
   plan?: string | null;

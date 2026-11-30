@@ -7,3 +7,4 @@ export * from './upgrade.js';
 export * from './config.js';
 export * from './mcp/server.js';
 export * from './utils/formatter.js';
+export * from './utils/gitRefs.js';
