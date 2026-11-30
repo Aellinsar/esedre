@@ -14,7 +14,7 @@ All ticket discovery, inspection, and state management strictly follow this posi
 1. **Step 1 (Default for Read-Only Inspection) - Local Snapshot Projection**:
    Always read `.esedre/snapshot.json` in the workspace root first. It provides an immediate, zero-latency local index containing all active and completed tickets, summaries (for non-terminal tickets), links, plan presence (`hasPlan: boolean`), revision numbers, hashes (`sha1`), completion dates (`completedAt`), and staleness metrics (`daysSinceUpdate`). Full plan markdown (`planMarkdown`) and parsed specification arrays (`breakdown`, `technicalDetails`, `openQuestions`, `comments`) are intentionally omitted from the default snapshot to keep it compact; fetch them via `esedre_get_ticket` / `esedre_get_plan` (or pass `includePlans: true` / `--include-plans` when embedding plans).
 2. **Step 2 (Dynamic Queries & State Mutations) - Esedre MCP Tools**:
-   Use first-class MCP tools when active in the session (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_update_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_add_comment`, `esedre_snapshot`). Mutating MCP tools automatically refresh `.esedre/snapshot.json` in the active workspace and canonical registered repository, returning `snapshotRefreshed: boolean`.
+   Use first-class MCP tools when active in the session (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_update_ticket`, `esedre_move_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_add_comment`, `esedre_snapshot`). Mutating MCP tools automatically refresh `.esedre/snapshot.json` in the active workspace and canonical registered repository, returning `snapshotRefreshed: boolean`.
 3. **Step 3 (Terminal & Script Fallback) - In-Repo CLI Wrapper**:
    - **POSIX (macOS, Linux, Git Bash, WSL)**: `.esedre/ese <command>` (e.g. `.esedre/ese get`, `.esedre/ese plan`, `.esedre/ese update`, `.esedre/ese lease`, `.esedre/ese snapshot [--include-plans]`).
    - **Windows (PowerShell / CMD)**: `.\.esedre\ese.cmd <command>` or `.\.esedre\ese.ps1 <command>` (do not invoke the extensionless POSIX script `.esedre/ese` directly in PowerShell or `cmd.exe`, as Windows will fail or prompt to select an application to open the file).
@@ -39,6 +39,7 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 | `esedre_list_leases` | List all active unexpired ticket leases | `project` |
 | `esedre_link_ticket` | Establish bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `relation` (`relates-to` \| `blocks` \| `parent-of` \| `duplicates`), `targetTicketId`/`targetTicketIds`, `author` |
 | `esedre_unlink_ticket` | Remove bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `targetTicketId`/`targetTicketIds`, `relation` |
+| `esedre_move_ticket` | Move ticket(s) to another project (clones spec/plan/notes/attachments & migrates links; marks original `Rejected` & unlinks source milestone) | `ticketId`/`ticketIds`, `targetProject`/`to`, `linkOriginal` (default `true`), `milestoneMode` (`clone` \| `select` \| `keep` \| `clear`), `milestone`, `force` |
 | `esedre_list_milestones` | List project milestones and deliverables progress | `project` |
 | `esedre_get_milestone` | Get milestone specs, umbrella flag, and compact member tickets | `milestoneId` (numeric or title), `project`, `includeDetails`, `includePlan`, `includeRaw` |
 | `esedre_create_milestone` | Create a project milestone with optional umbrella flag | `title`, `project`, `featureFlag`, `status`, `targetDate`, `description` |
@@ -109,10 +110,11 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 .esedre/ese comment <ticketId> --content "Verified implementation." --author "Agent" [--json]
 ```
 
-### Link or Unlink Tickets
+### Link, Unlink, or Move Tickets
 ```bash
 .esedre/ese link <sourceId> <relation> <targetId...> [--author "..."] [--json]
 .esedre/ese unlink <sourceId> <targetId...> [--relation <relation>] [--json]
+.esedre/ese move <ticketId...> --to <project> [--link | --no-link] [--milestone-mode <clone|select|keep|clear>] [-m <milestone|none>] [--json]
 # Supported relations: relates-to, blocks, parent-of, duplicates
 # Inverse reciprocal links are automatically synchronized.
 ```

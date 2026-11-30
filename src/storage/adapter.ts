@@ -21,7 +21,13 @@ import {
   ClaimLeaseResult,
   GitSyncStatusReport,
   GitSyncResult,
+  MoveMilestoneMode,
+  MoveTicketsInput,
+  MovedTicketEntry,
+  MoveTicketsResult,
 } from '../types.js';
+
+export type { MoveMilestoneMode, MoveTicketsInput, MovedTicketEntry, MoveTicketsResult };
 
 export interface SyncDataHubCallOptions {
   hubDir?: string;
@@ -113,6 +119,7 @@ export interface StorageAdapter {
     updates: UpdateTicketInput,
     lastHash?: string
   ): Promise<EsedreTicket>;
+  moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResult>;
   getPlan(id: number | string): Promise<string | null>;
   savePlan(id: number | string, planMarkdown: string, lastHash?: string): Promise<void>;
   addComment(id: number | string, comment: { author: string; text: string }): Promise<TicketComment>;

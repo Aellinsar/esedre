@@ -32,6 +32,8 @@ import {
   RegisterProjectInput,
   DuplicateProjectWarning,
   SyncDataHubCallOptions,
+  MoveTicketsInput,
+  MoveTicketsResult,
 } from './adapter.js';
 import {
   EsedreConfig,
@@ -492,6 +494,29 @@ export class HttpStorageAdapter implements StorageAdapter {
       'POST',
       '/api/planning/rename-project',
       input
+    );
+    return data;
+  }
+
+  public async moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResult> {
+    const effectiveSource = input.sourceProject || this.config.projectCode;
+    const qualifiedIds = (input.ticketIds || []).map((id) =>
+      this.qualifyTicketId(id, effectiveSource)
+    );
+    const identity = this.resolveClientIdentity({
+      holder: input.holder || input.author,
+      project: effectiveSource,
+    });
+    const { data } = await this.request<MoveTicketsResult>(
+      'POST',
+      '/api/planning/tickets/move',
+      {
+        ...input,
+        ticketIds: qualifiedIds,
+        sourceProject: effectiveSource,
+        holder: input.holder || identity.holder,
+        author: input.author || identity.holder,
+      }
     );
     return data;
   }

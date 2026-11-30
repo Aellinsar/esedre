@@ -11,6 +11,7 @@ import { TicketHelpModal } from './TicketHelpModal';
 import { MilestonesView } from './MilestonesView';
 import { MilestoneModal } from './MilestoneModal';
 import { LinkTicketModal } from './LinkTicketModal';
+import { MoveTicketModal } from './MoveTicketModal';
 import { EsedreIcon } from './EsedreIcon';
 
 export interface PlannedWorkViewProps {
@@ -911,6 +912,10 @@ export function PlannedWorkView({
   const [selectedSettingsProjectCode, setSelectedSettingsProjectCode] = useState<string | null>(null);
   const [isGlobalSettingsOpen, setIsGlobalSettingsOpen] = useState(false);
   const [syncReport, setSyncReport] = useState<GitSyncStatusReport | null>(null);
+  const [movingTicketState, setMovingTicketState] = useState<{
+    ticket: PlannedFeature;
+    initialTargetProject?: string;
+  } | null>(null);
 
   const currentProject = useMemo(() => {
     if (projectFilter === 'all') return null;
@@ -3828,16 +3833,32 @@ export function PlannedWorkView({
                                       </button>
                                     </div>
 
-                                    {isOwner && currentCardTab === 'spec' && editingDetailTicketId !== feat.ticketId && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleStartEditingDetail(feat)}
-                                        className="px-2.5 py-1 rounded-lg bg-[var(--accent-bg-subtle)] hover:bg-[var(--accent-bg-subtle)] text-[var(--accent-primary)] border border-[var(--accent-border-subtle)] text-[10px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-                                        title="Edit ticket summary and breakdown"
-                                      >
-                                        <Edit3 size={11} /> Edit Spec
-                                      </button>
-                                    )}
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {isOwner && availableProjects.length > 1 && !isFeatureRejected(feat) && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setMovingTicketState({
+                                              ticket: feat,
+                                            })
+                                          }
+                                          className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--accent-bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[10px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                                          title="Move ticket to another project (clone and mark original Rejected)"
+                                        >
+                                          <FolderKanban size={11} /> Move Project
+                                        </button>
+                                      )}
+                                      {isOwner && currentCardTab === 'spec' && editingDetailTicketId !== feat.ticketId && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleStartEditingDetail(feat)}
+                                          className="px-2.5 py-1 rounded-lg bg-[var(--accent-bg-subtle)] hover:bg-[var(--accent-bg-subtle)] text-[var(--accent-primary)] border border-[var(--accent-border-subtle)] text-[10px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                                          title="Edit ticket summary and breakdown"
+                                        >
+                                          <Edit3 size={11} /> Edit Spec
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
 
                                   {/* SUB-TAB 1: SPECIFICATION & SCOPE */}
@@ -5175,47 +5196,50 @@ export function PlannedWorkView({
             </div>
           )}
 
-          {/* Popover: Project Picker */}
+          {/* Popover: Project Picker (Move Ticket) */}
           {headerPopover.type === 'project' && (
             <div className="space-y-1 w-56">
               <div className="text-[10px] font-mono font-bold text-[var(--text-muted)] uppercase tracking-wider px-2 py-0.5 sticky top-0 bg-[var(--bg-surface)] z-10">
-                Set Project
+                Move to Project
               </div>
               <div className="max-h-60 overflow-y-auto space-y-0.5 pr-0.5 scrollbar-thin">
                 {availableProjects.map((proj) => {
                   const currentMeta = metasMap[headerPopover.ticketId];
-                  const currentDesc = getProjectDescriptor(currentMeta?.projectId ?? currentMeta?.project);
-                  const isSelected = currentDesc ? currentDesc.id === proj.id : false;
+                  const matchedFeature = parsedData.plannedFeatures.find(
+                    (f) => f.ticketId === headerPopover.ticketId
+                  );
+                  const currentDesc = getProjectDescriptor(
+                    currentMeta?.projectId ?? currentMeta?.project ?? matchedFeature?.projectId ?? matchedFeature?.project
+                  );
+                  const isSelected = currentDesc
+                    ? currentDesc.code.toLowerCase() === proj.code.toLowerCase()
+                    : false;
                   return (
                     <button
                       key={proj.id}
                       type="button"
-                      onClick={async () => {
-                        const ticketId = headerPopover.ticketId;
+                      onClick={() => {
                         setHeaderPopover(null);
-                        try {
-                          const updatedMeta = await activePlanningProvider.updateMeta(ticketId, {
-                            projectId: proj.id,
-                            project: proj.code,
-                          });
-                          setMetasMap((prev) => ({
-                            ...prev,
-                            [ticketId]: updatedMeta || { ...prev[ticketId], projectId: proj.id, project: proj.code },
-                          }));
-                        } catch (err) {
-                          console.error('Failed to update project:', err);
-                        }
+                        if (isSelected || !matchedFeature) return;
+                        setMovingTicketState({
+                          ticket: matchedFeature,
+                          initialTargetProject: proj.code,
+                        });
                       }}
                       className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-[var(--accent-bg-subtle)] flex items-center justify-between font-mono transition-colors cursor-pointer ${
                         isSelected ? 'bg-[var(--accent-bg-subtle)] text-[var(--accent-primary)] font-bold' : 'text-[var(--text-secondary)]'
                       }`}
-                      title={`Assign to ${proj.name} (${proj.code})`}
+                      title={isSelected ? `Current project: ${proj.name}` : `Move ticket to ${proj.name} (${proj.code})...`}
                     >
                       <div className="flex items-center gap-2 min-w-0 pr-1">
                         <span className={`w-2 h-2 rounded-full ${proj.colors.dot} shrink-0`} />
                         <span className="truncate">{proj.name}</span>
                       </div>
-                      {isSelected && <Check size={12} className="text-sky-600 dark:text-indigo-400 shrink-0" />}
+                      {isSelected ? (
+                        <Check size={12} className="text-sky-600 dark:text-indigo-400 shrink-0" />
+                      ) : (
+                        <ArrowRight size={11} className="text-[var(--text-muted)] shrink-0" />
+                      )}
                     </button>
                   );
                 })}
@@ -5525,6 +5549,34 @@ export function PlannedWorkView({
           availableTickets={parsedData.plannedFeatures}
           onLinked={() => {
             handleRefresh();
+          }}
+        />
+      )}
+
+      {/* Move Ticket Modal */}
+      {movingTicketState && (
+        <MoveTicketModal
+          isOpen={Boolean(movingTicketState)}
+          onClose={() => setMovingTicketState(null)}
+          sourceTicket={movingTicketState.ticket}
+          sourceMeta={metasMap[movingTicketState.ticket.ticketId]}
+          initialTargetProject={movingTicketState.initialTargetProject}
+          availableProjects={availableProjects}
+          milestones={milestones}
+          defaultAuthor={researcherUsername || 'Developer'}
+          onMoved={(res) => {
+            loadMilestones();
+            handleRefresh();
+            const firstMoved = res.moved?.[0];
+            if (firstMoved) {
+              if (
+                projectFilter !== 'all' &&
+                projectFilter.toLowerCase() !== firstMoved.toProject.toLowerCase()
+              ) {
+                setProjectFilter(firstMoved.toProject);
+              }
+              setExpandedFeatureId(`feature-${firstMoved.toKey}`);
+            }
           }}
         />
       )}

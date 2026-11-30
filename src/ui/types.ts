@@ -467,3 +467,43 @@ export interface GitSyncStatusReport {
   projectModes?: ProjectSyncMode[];
 }
 
+export type MoveMilestoneMode = 'clone' | 'select' | 'keep' | 'clear';
+
+export interface MoveTicketsInput {
+  ticketIds: Array<number | string>;
+  targetProject: string;
+  sourceProject?: string;
+  linkOriginal?: boolean;
+  milestoneMode?: MoveMilestoneMode;
+  milestone?: string | null;
+  author?: string;
+  holder?: string;
+  force?: boolean;
+  lastHash?: string;
+}
+
+export interface MovedTicketEntryUI {
+  fromKey: string;
+  fromProject: string;
+  fromId: number;
+  toKey: string;
+  toProject: string;
+  toId: number;
+  title: string;
+  linkedOriginal: boolean;
+  milestone?: string;
+  clonedMilestone?: Milestone;
+  migratedLinksCount: number;
+  sourceTicket?: any;
+  targetTicket?: any;
+}
+
+export interface MoveTicketsResultUI {
+  success: boolean;
+  targetProject: string;
+  moved: MovedTicketEntryUI[];
+  clonedMilestones: Milestone[];
+  affectedProjects: string[];
+  warnings: string[];
+}
+

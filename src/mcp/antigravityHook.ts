@@ -254,17 +254,25 @@ export function evaluateAntigravityPreToolHook(
   if (activeContext) {
     const allowed = activeContext.allowedProjects;
     if (allowed && allowed.length > 0 && !allowed.includes('*')) {
-      const explicitProject = invocation.args.project ?? invocation.args.projectCode;
-      if (
-        typeof explicitProject === 'string' &&
-        explicitProject.trim() &&
-        explicitProject.trim().toLowerCase() !== 'all'
-      ) {
-        if (!isProjectAuthorized(explicitProject.trim(), allowed)) {
-          return {
-            decision: 'deny',
-            reason: `Access Denied: Project '${explicitProject.trim()}' is outside this workspace's authorized scope.`,
-          };
+      const explicitProjectCandidates = [
+        invocation.args.project,
+        invocation.args.projectCode,
+        invocation.args.targetProject,
+        invocation.args.to,
+        invocation.args.sourceProject,
+      ];
+      for (const explicitProject of explicitProjectCandidates) {
+        if (
+          typeof explicitProject === 'string' &&
+          explicitProject.trim() &&
+          explicitProject.trim().toLowerCase() !== 'all'
+        ) {
+          if (!isProjectAuthorized(explicitProject.trim(), allowed)) {
+            return {
+              decision: 'deny',
+              reason: `Access Denied: Project '${explicitProject.trim()}' is outside this workspace's authorized scope.`,
+            };
+          }
         }
       }
 
@@ -273,6 +281,7 @@ export function evaluateAntigravityPreToolHook(
         invocation.args.id,
         invocation.args.sourceTicketId,
         invocation.args.sourceId,
+        ...(Array.isArray(invocation.args.ticketIds) ? invocation.args.ticketIds : []),
       ];
       for (const rawId of idFields) {
         if (typeof rawId === 'string' && rawId.trim()) {
@@ -442,17 +451,31 @@ try {
   if (activeContext) {
     const allowed = activeContext.allowedProjects;
     if (allowed && allowed.length > 0 && !allowed.includes('*')) {
-      const explicitProject = invocation.args.project ?? invocation.args.projectCode;
-      if (typeof explicitProject === 'string' && explicitProject.trim() && explicitProject.trim().toLowerCase() !== 'all') {
-        if (!isProjectAuthorized(explicitProject.trim(), allowed)) {
-          process.stdout.write(JSON.stringify({
-            decision: 'deny',
-            reason: "Access Denied: Project '" + explicitProject.trim() + "' is outside this workspace's authorized scope."
-          }) + '\\n');
-          process.exit(0);
+      const explicitProjectCandidates = [
+        invocation.args.project,
+        invocation.args.projectCode,
+        invocation.args.targetProject,
+        invocation.args.to,
+        invocation.args.sourceProject,
+      ];
+      for (const explicitProject of explicitProjectCandidates) {
+        if (typeof explicitProject === 'string' && explicitProject.trim() && explicitProject.trim().toLowerCase() !== 'all') {
+          if (!isProjectAuthorized(explicitProject.trim(), allowed)) {
+            process.stdout.write(JSON.stringify({
+              decision: 'deny',
+              reason: "Access Denied: Project '" + explicitProject.trim() + "' is outside this workspace's authorized scope."
+            }) + '\\n');
+            process.exit(0);
+          }
         }
       }
-      const idFields = [invocation.args.ticketId, invocation.args.id, invocation.args.sourceTicketId, invocation.args.sourceId];
+      const idFields = [
+        invocation.args.ticketId,
+        invocation.args.id,
+        invocation.args.sourceTicketId,
+        invocation.args.sourceId,
+        ...(Array.isArray(invocation.args.ticketIds) ? invocation.args.ticketIds : []),
+      ];
       for (const rawId of idFields) {
         if (typeof rawId === 'string' && rawId.trim()) {
           const match = rawId.trim().match(/^#?([a-zA-Z0-9]{1,8})[-_:](\\d+)$/);

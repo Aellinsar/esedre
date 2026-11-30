@@ -980,6 +980,56 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           return true;
         }
 
+        if (pathname === '/api/planning/tickets/move') {
+          invalidateApiCache();
+          const {
+            ticketId,
+            ticketIds,
+            targetProject,
+            to,
+            sourceProject,
+            project,
+            linkOriginal,
+            link,
+            milestoneMode,
+            milestone,
+            author,
+            holder,
+            force,
+            lastHash,
+          } = body || {};
+          const effectiveIds =
+            Array.isArray(ticketIds) && ticketIds.length > 0
+              ? ticketIds
+              : ticketId !== undefined && ticketId !== null && String(ticketId).trim() !== ''
+                ? [ticketId]
+                : [];
+          const effectiveTarget = String(targetProject || to || '').trim();
+          if (effectiveIds.length === 0 || !effectiveTarget) {
+            sendJson(res, 400, { error: 'ticketId (or ticketIds) and targetProject are required.' });
+            return true;
+          }
+          const result = await reqStorage.moveTickets({
+            ticketIds: effectiveIds,
+            targetProject: effectiveTarget,
+            sourceProject: sourceProject || project,
+            linkOriginal:
+              linkOriginal !== undefined
+                ? Boolean(linkOriginal)
+                : link !== undefined
+                  ? Boolean(link)
+                  : true,
+            milestoneMode,
+            milestone,
+            author,
+            holder,
+            force: Boolean(force),
+            lastHash,
+          });
+          sendJson(res, 200, result);
+          return true;
+        }
+
         if (pathname === '/api/planning/link') {
           invalidateApiCache();
           const { sourceId, relation, targetId, targetIds, author, project } = body;

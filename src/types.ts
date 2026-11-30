@@ -367,11 +367,52 @@ export interface ResolvedGitSyncConfig {
   intervalMinutes: number;
 }
 
+export type MoveMilestoneMode = 'clone' | 'select' | 'keep' | 'clear';
+
+export interface MoveTicketsInput {
+  ticketIds: Array<number | string>;
+  targetProject: string;
+  sourceProject?: string;
+  linkOriginal?: boolean;
+  milestoneMode?: MoveMilestoneMode;
+  milestone?: string | null;
+  author?: string;
+  holder?: string;
+  force?: boolean;
+  lastHash?: string;
+}
+
+export interface MovedTicketEntry {
+  fromKey: string;
+  fromProject: string;
+  fromId: number;
+  toKey: string;
+  toProject: string;
+  toId: number;
+  title: string;
+  linkedOriginal: boolean;
+  milestone?: string;
+  clonedMilestone?: Milestone;
+  migratedLinksCount: number;
+  sourceTicket: EsedreTicket;
+  targetTicket: EsedreTicket;
+}
+
+export interface MoveTicketsResult {
+  success: boolean;
+  targetProject: string;
+  moved: MovedTicketEntry[];
+  clonedMilestones: Milestone[];
+  affectedProjects: string[];
+  warnings: string[];
+}
+
 export type SyncMutationAction =
   | 'create-ticket'
   | 'update-ticket'
   | 'complete-ticket'
   | 'reject-ticket'
+  | 'move-ticket'
   | 'save-plan'
   | 'add-comment'
   | 'link-ticket'

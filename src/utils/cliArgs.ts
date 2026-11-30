@@ -49,6 +49,12 @@ const BOOLEAN_OPTIONS: Record<string, { short?: string }> = {
   'no-commit': {},
   'commit-only': {},
   commitOnly: {},
+  'no-link': {},
+  'link-original': {},
+  linkOriginal: {},
+  'no-link-original': {},
+  'clone-milestone': {},
+  cloneMilestone: {},
 };
 
 const STRING_OPTIONS: Record<string, { short?: string }> = {
@@ -113,6 +119,12 @@ const STRING_OPTIONS: Record<string, { short?: string }> = {
   lines: {},
   'final-status': {},
   finalStatus: {},
+  'milestone-mode': {},
+  milestoneMode: {},
+  'target-project': {},
+  targetProject: {},
+  'source-project': {},
+  sourceProject: {},
 };
 
 const SHORT_TO_LONG: Record<string, string> = {};
@@ -297,6 +309,7 @@ function preprocessCliArgs(rawArgs: string[]): string[] {
         if (tok.includes('=')) return false;
         const name = tok.startsWith('--') ? tok.slice(2) : SHORT_TO_LONG[tok.slice(1)];
         if (command.toLowerCase() === 'sync' && name === 'status') return false;
+        if ((command.toLowerCase() === 'move' || command.toLowerCase() === 'mv') && name === 'link') return false;
         return Boolean(name && name in STRING_OPTIONS);
       })();
       if (isStringFlag && i + 1 < sanitized.length && !isKnownFlagToken(sanitized[i + 1])) {
@@ -344,8 +357,14 @@ export function parseCliArgs(rawArgs: string[]): ParsedCliArgs {
 
   const firstNonFlag = normalizedArgs.find((a) => !a.startsWith('-') && a !== '');
   const isSyncCommand = Boolean(firstNonFlag && firstNonFlag.toLowerCase() === 'sync');
+  const isMoveCommand = Boolean(
+    firstNonFlag && (firstNonFlag.toLowerCase() === 'move' || firstNonFlag.toLowerCase() === 'mv')
+  );
   if (isSyncCommand) {
     optionsConfig['status'] = { type: 'boolean', short: 's' };
+  }
+  if (isMoveCommand) {
+    optionsConfig['link'] = { type: 'boolean' };
   }
 
   const parsed = nodeParseArgs({
@@ -429,6 +448,23 @@ export function parseCliArgs(rawArgs: string[]): ParsedCliArgs {
       flags['includeCompleted'] = !value;
       return;
     }
+    if (name === 'no-link' || name === 'no-link-original') {
+      flags['no-link'] = value;
+      flags['link'] = !value;
+      flags['linkOriginal'] = !value;
+      return;
+    }
+    if (name === 'link-original' || name === 'linkOriginal') {
+      flags['link-original'] = value;
+      flags['linkOriginal'] = value;
+      flags['link'] = value;
+      return;
+    }
+    if (name === 'clone-milestone' || name === 'cloneMilestone') {
+      flags['clone-milestone'] = value;
+      flags['cloneMilestone'] = value;
+      return;
+    }
     flags[name] = value;
     const shortKey = BOOLEAN_OPTIONS[name]?.short;
     if (shortKey) {
@@ -498,7 +534,11 @@ export function parseCliArgs(rawArgs: string[]): ParsedCliArgs {
         continue;
       }
 
-      if (name in BOOLEAN_OPTIONS || (isSyncCommand && name === 'status')) {
+      if (
+        name in BOOLEAN_OPTIONS ||
+        (isSyncCommand && name === 'status') ||
+        (isMoveCommand && name === 'link')
+      ) {
         if (token.inlineValue && token.value !== undefined) {
           const parsedBool = parseExplicitBooleanLiteral(String(token.value));
           if (parsedBool === undefined) {

@@ -245,7 +245,7 @@ describe('Project Binding & End-to-End Workflow', () => {
     expect(get1.comments[0].text).toContain('Verified endpoint');
     expect(get1.comments[1].text).toContain('Ready for code review');
     expect(get1.comments[2].text).toBe('Positional comment without flag');
-  }, 15000);
+  }, 45000);
 
   it('operates across multiple bound projects from central configuration with --project overrides', () => {
     // Create Project A

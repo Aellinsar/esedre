@@ -2,8 +2,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { FilesystemStorageAdapter } from '../src/storage/filesystem.js';
-import { StorageAdapter } from '../src/storage/adapter.js';
+import { StorageAdapter, MoveMilestoneMode } from '../src/storage/adapter.js';
 import { createStorageAdapter } from '../src/storage/index.js';
 import { SecurityFilter } from '../src/securityFilter.js';
 import { formatTicketListTable, formatTicketDetail, formatMilestoneListTable, formatLeaseListTable, colors, normalizeDashesAndMojibake, normalizePriority, isClearSentinel, validateTicketType } from '../src/utils/formatter.js';
@@ -104,6 +105,10 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
 
   ${colors.bold}unlink${colors.reset}      <sourceId> <targetId> [--json]
                Remove a link between two tickets and its reciprocal link.
+
+  ${colors.bold}move${colors.reset}        <id...> --to <project> [--link | --no-link] [--milestone-mode <clone|select|keep|clear>] [--clone-milestone] [-m <milestone|none>] [--force] [-y] [--json]
+               Move one or more tickets to another project (clones ticket artifacts & links into target project and marks original Rejected).
+               • Shorthand: ese move <id...> <targetProject>
 
   ${colors.bold}lease${colors.reset}       [claim <id> | release <id> | renew <id> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--notes "..."] [--force] [--json]
                Coordinate multi-agent / multi-machine ticket ownership via TTL-backed advisory leases.
@@ -2354,6 +2359,188 @@ async function main(): Promise<void> {
           console.log(JSON.stringify(comment, null, 2));
         } else {
           console.log(`${colors.green}✔ Added comment to Ticket #${lookupKey} by ${comment.author}${colors.reset}`);
+        }
+        return;
+      }
+
+      case 'move':
+      case 'mv': {
+        const rawTargetFlag = (flags['to'] ?? flags['target-project'] ?? flags['targetProject']) as
+          | string
+          | undefined;
+        let targetProject = rawTargetFlag ? String(rawTargetFlag).trim() : '';
+        let rawTicketArgs = [...positionals];
+
+        if (!targetProject && rawTicketArgs.length >= 2) {
+          const lastPos = rawTicketArgs[rawTicketArgs.length - 1].trim();
+          const looksLikeTicketId =
+            /^#?\d+$/.test(lastPos) || /^#?[a-zA-Z0-9]{1,8}[-_:]\d+$/.test(lastPos);
+          if (!looksLikeTicketId && /^[a-zA-Z][a-zA-Z0-9]{0,7}$/.test(lastPos)) {
+            targetProject = lastPos;
+            rawTicketArgs = rawTicketArgs.slice(0, -1);
+          }
+        }
+
+        if (rawTicketArgs.length === 0 || !targetProject) {
+          console.error(
+            `${colors.red}Error: Source ticket ID(s) and target project are required.${colors.reset}`
+          );
+          console.error(
+            `${colors.dim}Usage: ese move <id...> --to <project> [--link | --no-link] [--milestone-mode <clone|select|keep|clear>]${colors.reset}`
+          );
+          console.error(
+            `${colors.dim}   or: ese move <id...> <targetProject>${colors.reset}`
+          );
+          process.exit(1);
+        }
+
+        const sourceProject =
+          ((flags['source-project'] ?? flags['sourceProject'] ?? flags['project']) as string | undefined) ||
+          discovered.config?.projectCode;
+
+        let linkOriginal = true;
+        if (flags['no-link'] === true) {
+          linkOriginal = false;
+        } else if (typeof flags['linkOriginal'] === 'boolean') {
+          linkOriginal = flags['linkOriginal'];
+        } else if (typeof flags['link'] === 'boolean') {
+          linkOriginal = flags['link'];
+        }
+
+        const rawMilestoneFlag = flags['milestone'] as string | undefined;
+        let milestoneMode = (flags['milestone-mode'] ?? flags['milestoneMode']) as
+          | MoveMilestoneMode
+          | undefined;
+        if (!milestoneMode && flags['clone-milestone']) {
+          milestoneMode = 'clone';
+        }
+        if (milestoneMode) {
+          milestoneMode = String(milestoneMode).trim().toLowerCase() as MoveMilestoneMode;
+        }
+
+        // Interactive milestone warning prompt when TTY and milestone handling was not specified
+        if (
+          !isJson &&
+          !flags['yes'] &&
+          process.stdin.isTTY &&
+          process.stdout.isTTY &&
+          rawMilestoneFlag === undefined &&
+          !milestoneMode
+        ) {
+          const milestonesFound: string[] = [];
+          for (const rawId of rawTicketArgs) {
+            const lookup =
+              sourceProject && /^\d+$/.test(rawId.replace(/^#/, ''))
+                ? `${sourceProject}-${rawId.replace(/^#/, '')}`
+                : rawId;
+            try {
+              const t = await storage.getTicket(lookup);
+              if (t?.meta?.milestone) {
+                milestonesFound.push(`${t.meta.project || sourceProject || 'Ticket'}-${t.meta.id} ("${t.meta.milestone}")`);
+              }
+            } catch {}
+          }
+
+          if (milestonesFound.length > 0) {
+            console.error(
+              `${colors.yellow}Warning: ${milestonesFound.join(', ')} is assigned to a milestone. Originals are unlinked from their source milestone when marked Rejected.${colors.reset}`
+            );
+            const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+            try {
+              const answer = (
+                await rl.question(
+                  `Milestone handling in ${targetProject} ([1] Clone milestone into ${targetProject} [default], [2] Clear milestone, [3] Keep cross-project): `
+                )
+              )
+                .trim()
+                .toLowerCase();
+              if (answer === '2' || answer === 'clear' || answer === 'none') {
+                milestoneMode = 'clear';
+              } else if (answer === '3' || answer === 'keep') {
+                milestoneMode = 'keep';
+              } else {
+                milestoneMode = 'clone';
+              }
+            } finally {
+              rl.close();
+            }
+          }
+        }
+
+        const holder =
+          ((flags['holder'] ?? flags['worker-id'] ?? flags['workerId'] ?? flags['by']) as
+            | string
+            | undefined) || undefined;
+        const author =
+          ((flags['author'] ?? holder) as string | undefined) ||
+          discovered.config?.defaultAuthor ||
+          'Developer';
+        const isForce = Boolean(flags['force']);
+        const lastHash = isForce
+          ? undefined
+          : ((flags['last-hash'] ?? flags['hash']) as string | undefined);
+
+        const moveRes = await storage.moveTickets({
+          ticketIds: rawTicketArgs,
+          targetProject,
+          sourceProject,
+          linkOriginal,
+          milestoneMode,
+          milestone: rawMilestoneFlag,
+          author,
+          holder,
+          force: isForce,
+          lastHash,
+        });
+
+        await refreshCliSnapshotAfterMutation(storage, discovered, moveRes.affectedProjects);
+
+        if (isJson) {
+          console.log(
+            JSON.stringify(
+              {
+                success: true,
+                targetProject: moveRes.targetProject,
+                moved: moveRes.moved.map((m) => ({
+                  fromKey: m.fromKey,
+                  fromProject: m.fromProject,
+                  fromId: m.fromId,
+                  toKey: m.toKey,
+                  toProject: m.toProject,
+                  toId: m.toId,
+                  title: m.title,
+                  linkedOriginal: m.linkedOriginal,
+                  milestone: m.milestone ?? null,
+                  clonedMilestone: m.clonedMilestone ?? null,
+                  migratedLinksCount: m.migratedLinksCount,
+                  sourceSha1: m.sourceTicket.sha1,
+                  targetSha1: m.targetTicket.sha1,
+                  targetRevision: m.targetTicket.meta.revision,
+                })),
+                clonedMilestones: moveRes.clonedMilestones,
+                affectedProjects: moveRes.affectedProjects,
+                warnings: moveRes.warnings,
+              },
+              null,
+              2
+            )
+          );
+        } else {
+          for (const warn of moveRes.warnings) {
+            console.error(`${colors.yellow}Warning: ${warn}${colors.reset}`);
+          }
+          for (const cm of moveRes.clonedMilestones) {
+            console.log(
+              `${colors.cyan}• Cloned milestone "${cm.title}" into ${cm.project} (#${cm.id})${colors.reset}`
+            );
+          }
+          for (const m of moveRes.moved) {
+            const linkNote = m.linkedOriginal ? 'linked via relates-to' : 'unlinked (--no-link)';
+            const msNote = m.milestone ? `, milestone: ${m.milestone}` : '';
+            console.log(
+              `${colors.green}✔ Moved ${m.fromKey} -> ${m.toKey}: ${m.title} (${m.fromKey} marked Rejected, ${linkNote}${msNote})${colors.reset}`
+            );
+          }
         }
         return;
       }
