@@ -205,7 +205,7 @@ async function buildPlanningAllPayload(
   revHash.update(isSummary ? 'mode:summary\n' : 'mode:full\n');
   for (const p of projects) {
     revHash.update(
-      `proj:${p.id}:${p.code}:${p.name}:${p.description || ''}:${p.colors?.badge || ''}:${p.guidelinesRef || ''}\n`
+      `proj:${p.id}:${p.code}:${p.name}:${p.description || ''}:${p.colors?.badge || ''}:${p.guidelinesRef || ''}:${p.repoUrl || ''}\n`
     );
   }
 
@@ -222,7 +222,21 @@ async function buildPlanningAllPayload(
     const breakdownList = t.detail?.breakdown || [];
     const techList = t.detail?.technicalDetails || [];
     const openQuestionsList = t.detail?.openQuestions || [];
-    const searchText = [t.meta.title || '', summaryText, ...breakdownList, ...techList]
+    const commitSearchTokens = (t.meta.commits || []).map(
+      (c) => `${c.sha} ${c.shortSha || ''} ${c.message || ''} ${c.repo || ''}`
+    );
+    const prSearchTokens = (t.meta.prs || []).map(
+      (p) => `${p.id} ${p.number !== undefined ? p.number : ''} ${p.title || ''} ${p.repo || ''}`
+    );
+    const searchText = [
+      t.meta.title || '',
+      summaryText,
+      t.meta.branch || '',
+      ...commitSearchTokens,
+      ...prSearchTokens,
+      ...breakdownList,
+      ...techList,
+    ]
       .filter(Boolean)
       .join(' ')
       .toLowerCase();
@@ -758,7 +772,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
         }
 
         if (pathname === '/api/planning/create-project') {
-          const { code, name, description, colors, hub } = body;
+          const { code, name, description, repoUrl, colors, hub } = body;
           if (!code || !name) {
             sendJson(res, 400, { error: 'Both code and name are required to register a project.' });
             return true;
@@ -778,6 +792,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             code,
             name,
             description,
+            repoUrl,
             colors,
             hub,
           });
@@ -786,7 +801,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
         }
 
         if (pathname === '/api/planning/update-project') {
-          const { code, name, description, colors, techStack, groundingRules, guidelinesRef } = body;
+          const { code, name, description, repoUrl, colors, techStack, groundingRules, guidelinesRef } = body;
           if (!code) {
             sendJson(res, 400, { error: 'Project code is required.' });
             return true;
@@ -803,6 +818,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             code,
             name,
             description,
+            repoUrl,
             colors,
             techStack,
             groundingRules,
@@ -1168,7 +1184,25 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
 
         if (pathname === '/api/planning/leases/release') {
           invalidateApiCache();
-          const { ticketId, holder, force, project, finalStatus, status, notes } = body;
+          const {
+            ticketId,
+            holder,
+            force,
+            project,
+            finalStatus,
+            status,
+            notes,
+            branch,
+            commit,
+            commits,
+            unlinkCommit,
+            removeCommits,
+            pr,
+            prs,
+            pullRequest,
+            unlinkPr,
+            removePrs,
+          } = body || {};
           if (!ticketId) {
             sendJson(res, 400, { error: 'ticketId is required.' });
             return true;
@@ -1180,12 +1214,64 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             project,
           });
           const targetStatus = (finalStatus || status) as any;
+          const commitsList =
+            commits === null
+              ? null
+              : [
+                  ...(Array.isArray(commits) ? commits : commits !== undefined ? [commits] : []),
+                  ...(Array.isArray(commit) ? commit : commit !== undefined ? [commit] : []),
+                ];
+          const removeCommitsList = [
+            ...(Array.isArray(removeCommits) ? removeCommits : []),
+            ...(Array.isArray(unlinkCommit) ? unlinkCommit : unlinkCommit !== undefined ? [unlinkCommit] : []),
+          ];
+          const prsList =
+            prs === null
+              ? null
+              : [
+                  ...(Array.isArray(prs) ? prs : prs !== undefined ? [prs] : []),
+                  ...(Array.isArray(pr) ? pr : pr !== undefined ? [pr] : []),
+                  ...(Array.isArray(pullRequest)
+                    ? pullRequest
+                    : pullRequest !== undefined
+                      ? [pullRequest]
+                      : []),
+                ];
+          const removePrsList = [
+            ...(Array.isArray(removePrs) ? removePrs : []),
+            ...(Array.isArray(unlinkPr) ? unlinkPr : unlinkPr !== undefined ? [unlinkPr] : []),
+          ];
+
+          const hasProvenanceUpdates =
+            branch !== undefined ||
+            commitsList === null ||
+            (Array.isArray(commitsList) && commitsList.length > 0) ||
+            removeCommitsList.length > 0 ||
+            prsList === null ||
+            (Array.isArray(prsList) && prsList.length > 0) ||
+            removePrsList.length > 0;
+
           let updatedTicket;
-          if (targetStatus) {
+          if (targetStatus || hasProvenanceUpdates) {
             const isTerminalStatus = targetStatus === 'Completed' || targetStatus === 'Rejected';
             updatedTicket = await reqStorage.updateTicket(result.ticketKey || ticketId, {
-              status: targetStatus,
+              ...(targetStatus ? { status: targetStatus } : {}),
               ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+              ...(targetStatus === 'Completed' && result.previousLease?.branch
+                ? { defaultBranch: result.previousLease.branch }
+                : {}),
+              ...(branch !== undefined ? { branch } : {}),
+              ...(commitsList === null || (Array.isArray(commitsList) && commitsList.length > 0)
+                ? { commits: commitsList }
+                : {}),
+              ...(removeCommitsList.length > 0 ? { removeCommits: removeCommitsList } : {}),
+              ...(prsList === null || (Array.isArray(prsList) && prsList.length > 0)
+                ? { prs: prsList }
+                : {}),
+              ...(removePrsList.length > 0 ? { removePrs: removePrsList } : {}),
+              ...(holder || result.previousLease?.holder
+                ? { author: holder || result.previousLease?.holder }
+                : {}),
             });
           }
           if (notes) {
@@ -1202,7 +1288,11 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
                   status: updatedTicket.meta.status,
                   isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
                   ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                  ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
+                  ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
+                  ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
                   sha1: updatedTicket.sha1,
+                  ticket: updatedTicket,
                 }
               : {}),
           });

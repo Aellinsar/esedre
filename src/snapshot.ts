@@ -11,6 +11,8 @@ import {
   MilestoneStatus,
   CURRENT_ESEDRE_VERSION,
   TicketLink,
+  TicketCommitRef,
+  TicketPullRequestRef,
   TicketLease,
   isTerminalTicketStatus,
 } from './types.js';
@@ -63,6 +65,9 @@ export interface TicketSnapshotEntry {
   milestone?: string;
   featureFlag?: string;
   inheritedFeatureFlag?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
   links?: TicketLink[];
   isBlocked?: boolean;
   lease?: TicketLease | null;
@@ -121,6 +126,9 @@ export function computeTicketHash(ticket: {
   planMarkdown?: string;
 }): string {
   const hash = crypto.createHash('sha1');
+  const metaBranch = (ticket.meta as any).branch;
+  const metaCommits = (ticket.meta as any).commits;
+  const metaPrs = (ticket.meta as any).prs;
   const payload = JSON.stringify({
     id: ticket.meta.id,
     title: (ticket.meta.title || '').trim(),
@@ -132,6 +140,9 @@ export function computeTicketHash(ticket: {
     project: ticket.meta.project || '',
     milestone: (ticket.meta as any).milestone || '',
     featureFlag: (ticket.meta as any).featureFlag || '',
+    ...(metaBranch ? { branch: metaBranch } : {}),
+    ...(Array.isArray(metaCommits) && metaCommits.length > 0 ? { commits: metaCommits } : {}),
+    ...(Array.isArray(metaPrs) && metaPrs.length > 0 ? { prs: metaPrs } : {}),
     links: (ticket.meta as any).links || [],
     revision: ticket.meta.revision || 1,
     completedAt: ticket.meta.completedAt || '',
@@ -225,6 +236,13 @@ export async function generateProjectSnapshot(
         ...(ticketObj.meta.inheritedFeatureFlag
           ? { inheritedFeatureFlag: ticketObj.meta.inheritedFeatureFlag }
           : {}),
+        ...(ticketObj.meta.branch ? { branch: ticketObj.meta.branch } : {}),
+        ...(Array.isArray(ticketObj.meta.commits) && ticketObj.meta.commits.length > 0
+          ? { commits: ticketObj.meta.commits }
+          : {}),
+        ...(Array.isArray(ticketObj.meta.prs) && ticketObj.meta.prs.length > 0
+          ? { prs: ticketObj.meta.prs }
+          : {}),
         ...(sanitizedLease ? { lease: sanitizedLease } : {}),
         hasPlan,
         ...(normalizedPlan ? { planMarkdown: normalizedPlan } : {}),
@@ -248,6 +266,13 @@ export async function generateProjectSnapshot(
         milestone: ticketObj.meta.milestone,
         featureFlag: ticketObj.meta.featureFlag,
         inheritedFeatureFlag: ticketObj.meta.inheritedFeatureFlag,
+        ...(ticketObj.meta.branch ? { branch: ticketObj.meta.branch } : {}),
+        ...(Array.isArray(ticketObj.meta.commits) && ticketObj.meta.commits.length > 0
+          ? { commits: ticketObj.meta.commits }
+          : {}),
+        ...(Array.isArray(ticketObj.meta.prs) && ticketObj.meta.prs.length > 0
+          ? { prs: ticketObj.meta.prs }
+          : {}),
         links: ticketObj.meta.links || [],
         isBlocked: ticketObj.isBlocked || false,
         ...(sanitizedLease ? { lease: sanitizedLease } : {}),

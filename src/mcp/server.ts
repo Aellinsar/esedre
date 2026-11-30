@@ -933,6 +933,25 @@ export class EsedreMcpServer {
             planMarkdown: { type: 'string', description: 'Initial implementation plan markdown content (alias for plan)' },
             milestone: { type: 'string', description: 'Assign ticket to milestone' },
             featureFlag: { type: 'string', description: 'Optional feature flag name' },
+            branch: { type: 'string', description: 'Optional Git branch name associated with this ticket' },
+            commit: {
+              type: ['string', 'object'],
+              description: 'Optional Git commit SHA (e.g. "c2c8014"), "HEAD", "owner/repo@sha", or full commit URL to attach',
+            },
+            commits: {
+              type: 'array',
+              items: { type: ['string', 'object'] },
+              description: 'Optional list of Git commits (SHAs, "HEAD", or commit URLs) to attach at creation',
+            },
+            pr: {
+              type: ['number', 'integer', 'string', 'object'],
+              description: 'Optional pull request / merge request number (e.g. 42 or "#42"), "owner/repo#42", or PR URL to attach',
+            },
+            prs: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string', 'object'] },
+              description: 'Optional list of pull requests / merge requests to attach at creation',
+            },
             author: { type: 'string', description: 'Submitting author name' },
             links: {
               type: 'array',
@@ -976,6 +995,37 @@ export class EsedreMcpServer {
             inDevelopment: { type: 'boolean', description: 'Active development toggle' },
             featureFlag: { type: 'string', description: 'Feature flag name' },
             milestone: { type: 'string', description: 'Update ticket milestone ("none" to clear)' },
+            branch: { type: ['string', 'null'], description: 'Durable Git branch name where the ticket was worked ("none" or null to clear)' },
+            commit: {
+              type: ['string', 'object'],
+              description: 'Attach a Git commit SHA (e.g. "c2c8014"), "HEAD" (resolves active repo HEAD), "owner/repo@sha", or full commit URL',
+            },
+            commits: {
+              type: ['array', 'null'],
+              items: { type: ['string', 'object'] },
+              description: 'Attach multiple Git commits (or pass null / ["none"] to clear all attached commits)',
+            },
+            unlinkCommit: {
+              type: ['string', 'array'],
+              description: 'Remove an attached commit by SHA prefix, URL, or "all"',
+            },
+            pr: {
+              type: ['number', 'integer', 'string', 'object'],
+              description: 'Attach a pull request / merge request by number (e.g. 42 or "#42"), "owner/repo#42", or full PR URL',
+            },
+            pullRequest: {
+              type: ['number', 'integer', 'string', 'object'],
+              description: 'Alias for pr: attach a pull request / merge request',
+            },
+            prs: {
+              type: ['array', 'null'],
+              items: { type: ['number', 'integer', 'string', 'object'] },
+              description: 'Attach multiple pull requests (or pass null / ["none"] to clear all attached PRs)',
+            },
+            unlinkPr: {
+              type: ['number', 'integer', 'string', 'array'],
+              description: 'Remove an attached pull request by number (e.g. 42 or "#42"), URL, or "all"',
+            },
             summary: { type: 'string', description: 'Updated concise feature or bug summary (if detail/detailMarkdown also includes an explicit ### Summary section, the ### Summary section in detail takes precedence)' },
             detail: { type: 'string', description: 'Updated specification markdown for ticket detail' },
             detailMarkdown: { type: 'string', description: 'Updated specification markdown for ticket detail' },
@@ -1216,8 +1266,27 @@ export class EsedreMcpServer {
             holder: { type: 'string', description: 'Holder identity verifying lease ownership' },
             workerId: { type: 'string', description: 'Alias for holder: worker identity verifying lease ownership' },
             system: { type: 'string', description: 'Optional system or agent runtime identifier' },
-            finalStatus: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Optional status to transition the ticket to upon release (automatically clears isActivePlanning when Completed or Rejected)' },
+            finalStatus: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Optional status to transition the ticket to upon release (automatically clears isActivePlanning when Completed or Rejected and retains the lease branch on meta.branch when Completed)' },
             status: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Alias for finalStatus: optional status to transition the ticket to upon release' },
+            branch: { type: ['string', 'null'], description: 'Optional durable Git branch override upon release ("none" to clear; defaults to retaining the active lease branch when finalStatus is Completed)' },
+            commit: {
+              type: ['string', 'object'],
+              description: 'Optional Git commit SHA, "HEAD", or commit URL to attach upon release',
+            },
+            commits: {
+              type: 'array',
+              items: { type: ['string', 'object'] },
+              description: 'Optional list of Git commits to attach upon release',
+            },
+            pr: {
+              type: ['number', 'integer', 'string', 'object'],
+              description: 'Optional pull request number (e.g. 42 or "#42") or PR URL to attach upon release',
+            },
+            prs: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string', 'object'] },
+              description: 'Optional list of pull requests to attach upon release',
+            },
             notes: { type: 'string', description: 'Optional verification or handoff comment to append upon release' },
             force: { type: 'boolean', description: 'Force release even if held by another identity' },
             project: { type: 'string', description: 'Optional project code' },
@@ -1499,6 +1568,9 @@ export class EsedreMcpServer {
       ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
       ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
       ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
+      ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+      ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0 ? { commits: t.meta.commits } : {}),
+      ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
       project: projectCode,
       ...(t.meta.revision !== undefined ? { revision: t.meta.revision } : {}),
       ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
@@ -1555,6 +1627,9 @@ export class EsedreMcpServer {
       ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
       ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
       ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
+      ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+      ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0 ? { commits: t.meta.commits } : {}),
+      ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
       project: projectCode,
       ...(t.detail?.summary ? { summary: t.detail.summary } : {}),
       hasPlan,
@@ -1796,6 +1871,11 @@ export class EsedreMcpServer {
                 ...(t.meta.inheritedFeatureFlag
                   ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag }
                   : {}),
+                ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+                ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0
+                  ? { commits: t.meta.commits }
+                  : {}),
+                ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
                 project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
                 hasPlan,
                 ...(includePlan ? { planMarkdown: planMarkdown || null } : {}),
@@ -1819,6 +1899,11 @@ export class EsedreMcpServer {
                 ...(t.meta.inheritedFeatureFlag
                   ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag }
                   : {}),
+                ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+                ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0
+                  ? { commits: t.meta.commits }
+                  : {}),
+                ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
                 project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
                 hasPlan,
                 ...(includePlan ? { planMarkdown: planMarkdown || null } : {}),
@@ -1841,6 +1926,11 @@ export class EsedreMcpServer {
               milestone: t.meta.milestone,
               featureFlag: t.meta.featureFlag,
               inheritedFeatureFlag: t.meta.inheritedFeatureFlag,
+              ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+              ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0
+                ? { commits: t.meta.commits }
+                : {}),
+              ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
               project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
               summary: t.detail?.summary,
               hasPlan,
@@ -1906,6 +1996,19 @@ export class EsedreMcpServer {
               targetId: l.targetId ?? l.targetTicketId,
             }))
           : undefined;
+        const createCommits = [
+          ...(Array.isArray(args.commits) ? args.commits : args.commits !== undefined && args.commits !== null ? [args.commits] : []),
+          ...(Array.isArray(args.commit) ? args.commit : args.commit !== undefined && args.commit !== null ? [args.commit] : []),
+        ];
+        const createPrs = [
+          ...(Array.isArray(args.prs) ? args.prs : args.prs !== undefined && args.prs !== null ? [args.prs] : []),
+          ...(Array.isArray(args.pr) ? args.pr : args.pr !== undefined && args.pr !== null ? [args.pr] : []),
+          ...(Array.isArray(args.pullRequest)
+            ? args.pullRequest
+            : args.pullRequest !== undefined && args.pullRequest !== null
+              ? [args.pullRequest]
+              : []),
+        ];
         const type = (args.type || args.category || 'Feature') as TicketType;
         const created = await this.storage.createTicket({
           title: args.title,
@@ -1922,6 +2025,9 @@ export class EsedreMcpServer {
           planMarkdown: args.planMarkdown || args.plan,
           milestone: args.milestone,
           featureFlag: args.featureFlag,
+          ...(args.branch !== undefined ? { branch: args.branch } : {}),
+          ...(createCommits.length > 0 ? { commits: createCommits } : {}),
+          ...(createPrs.length > 0 ? { prs: createPrs } : {}),
           submittedBy: args.author || 'Agent',
           links: initialLinks,
         });
@@ -1962,6 +2068,58 @@ export class EsedreMcpServer {
         if (args.plan !== undefined || args.planMarkdown !== undefined) {
           updates.plan = args.plan ?? args.planMarkdown;
           updates.planMarkdown = args.planMarkdown ?? args.plan;
+        }
+        if (args.branch !== undefined) {
+          updates.branch = args.branch;
+        }
+        if (args.commits === null) {
+          updates.commits = null;
+        } else {
+          const updateCommits = [
+            ...(Array.isArray(args.commits) ? args.commits : args.commits !== undefined ? [args.commits] : []),
+            ...(Array.isArray(args.commit) ? args.commit : args.commit !== undefined ? [args.commit] : []),
+          ];
+          if (updateCommits.length > 0) updates.commits = updateCommits;
+        }
+        const rawUnlinkCommits = [
+          ...(Array.isArray(args.removeCommits) ? args.removeCommits : []),
+          ...(Array.isArray(args.unlinkCommit)
+            ? args.unlinkCommit
+            : args.unlinkCommit !== undefined
+              ? [args.unlinkCommit]
+              : []),
+        ];
+        if (rawUnlinkCommits.length > 0) {
+          updates.removeCommits = rawUnlinkCommits.map((v) => String(v));
+        }
+
+        if (args.prs === null) {
+          updates.prs = null;
+        } else {
+          const updatePrs = [
+            ...(Array.isArray(args.prs) ? args.prs : args.prs !== undefined ? [args.prs] : []),
+            ...(Array.isArray(args.pr) ? args.pr : args.pr !== undefined ? [args.pr] : []),
+            ...(Array.isArray(args.pullRequest)
+              ? args.pullRequest
+              : args.pullRequest !== undefined
+                ? [args.pullRequest]
+                : []),
+          ];
+          if (updatePrs.length > 0) updates.prs = updatePrs;
+        }
+        const rawUnlinkPrs = [
+          ...(Array.isArray(args.removePrs) ? args.removePrs : []),
+          ...(Array.isArray(args.unlinkPr)
+            ? args.unlinkPr
+            : args.unlinkPr !== undefined
+              ? [args.unlinkPr]
+              : []),
+        ];
+        if (rawUnlinkPrs.length > 0) {
+          updates.removePrs = rawUnlinkPrs;
+        }
+        if (args.author && (updates.commits !== undefined || updates.prs !== undefined)) {
+          updates.author = args.author;
         }
 
         const inlineCommentText = args.comment ?? args.notes;
@@ -2407,12 +2565,71 @@ export class EsedreMcpServer {
         });
 
         const finalStatus = (args.finalStatus || args.status) as TicketStatus | undefined;
+        const releaseCommits =
+          args.commits === null
+            ? null
+            : [
+                ...(Array.isArray(args.commits) ? args.commits : args.commits !== undefined ? [args.commits] : []),
+                ...(Array.isArray(args.commit) ? args.commit : args.commit !== undefined ? [args.commit] : []),
+              ];
+        const releaseRemoveCommits = [
+          ...(Array.isArray(args.removeCommits) ? args.removeCommits : []),
+          ...(Array.isArray(args.unlinkCommit)
+            ? args.unlinkCommit
+            : args.unlinkCommit !== undefined
+              ? [args.unlinkCommit]
+              : []),
+        ];
+        const releasePrs =
+          args.prs === null
+            ? null
+            : [
+                ...(Array.isArray(args.prs) ? args.prs : args.prs !== undefined ? [args.prs] : []),
+                ...(Array.isArray(args.pr) ? args.pr : args.pr !== undefined ? [args.pr] : []),
+                ...(Array.isArray(args.pullRequest)
+                  ? args.pullRequest
+                  : args.pullRequest !== undefined
+                    ? [args.pullRequest]
+                    : []),
+              ];
+        const releaseRemovePrs = [
+          ...(Array.isArray(args.removePrs) ? args.removePrs : []),
+          ...(Array.isArray(args.unlinkPr)
+            ? args.unlinkPr
+            : args.unlinkPr !== undefined
+              ? [args.unlinkPr]
+              : []),
+        ];
+        const hasReleaseProvenance =
+          args.branch !== undefined ||
+          releaseCommits === null ||
+          (Array.isArray(releaseCommits) && releaseCommits.length > 0) ||
+          releaseRemoveCommits.length > 0 ||
+          releasePrs === null ||
+          (Array.isArray(releasePrs) && releasePrs.length > 0) ||
+          releaseRemovePrs.length > 0;
+
         let updatedTicket: EsedreTicket | undefined;
-        if (finalStatus) {
+        if (finalStatus || hasReleaseProvenance) {
           const isTerminalStatus = finalStatus === 'Completed' || finalStatus === 'Rejected';
           updatedTicket = await this.storage.updateTicket(res.ticketKey || parsedId, {
-            status: finalStatus,
+            ...(finalStatus ? { status: finalStatus } : {}),
             ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+            ...(finalStatus === 'Completed' && res.previousLease?.branch
+              ? { defaultBranch: res.previousLease.branch }
+              : {}),
+            ...(args.branch !== undefined ? { branch: args.branch } : {}),
+            ...(releaseCommits === null || (Array.isArray(releaseCommits) && releaseCommits.length > 0)
+              ? { commits: releaseCommits }
+              : {}),
+            ...(releaseRemoveCommits.length > 0
+              ? { removeCommits: releaseRemoveCommits.map((v) => String(v)) }
+              : {}),
+            ...(releasePrs === null || (Array.isArray(releasePrs) && releasePrs.length > 0)
+              ? { prs: releasePrs }
+              : {}),
+            ...(releaseRemovePrs.length > 0 ? { removePrs: releaseRemovePrs } : {}),
+            author: holder || res.previousLease?.holder || 'mcp-agent',
           });
         }
         if (args.notes) {
@@ -2444,6 +2661,9 @@ export class EsedreMcpServer {
                 status: updatedTicket.meta.status,
                 isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
                 ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
+                ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
+                ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
                 sha1: updatedTicket.sha1,
               }
             : {}),

@@ -49,7 +49,7 @@ export interface PlanningServiceProvider {
     project?: ProjectName | string | number;
   }): Promise<{ ticketId: string; meta: TicketMeta }>;
   toggleFlag(ticketId: string | number, flagged?: boolean): Promise<TicketMeta>;
-  updateMeta(ticketId: string | number, updates: Partial<TicketMeta>): Promise<TicketMeta>;
+  updateMeta(ticketId: string | number, updates: Partial<TicketMeta> & Record<string, unknown>): Promise<TicketMeta>;
   saveInlineComment(ticketId: string | number, selectedText: string, comment: string, author?: string): Promise<InlineComment[]>;
   listMilestones?(project?: string): Promise<Milestone[]>;
   createMilestone?(data: CreateMilestoneInput): Promise<Milestone>;
@@ -253,7 +253,7 @@ export class EsedreHttpPlanningProvider implements PlanningServiceProvider {
     return res?.meta;
   }
 
-  async updateMeta(ticketId: string | number, updates: Partial<TicketMeta>): Promise<TicketMeta> {
+  async updateMeta(ticketId: string | number, updates: Partial<TicketMeta> & Record<string, unknown>): Promise<TicketMeta> {
     const res = await this.request<{ meta: TicketMeta }>('/planning/update-meta', {
       method: 'POST',
       body: JSON.stringify({ ticketId: String(ticketId), updates }),

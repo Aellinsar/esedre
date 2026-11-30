@@ -64,6 +64,7 @@ export interface ProjectDescriptor {
   code: string;
   name: string;
   description: string;
+  repoUrl?: string;
   colors: ProjectColors;
   techStack?: Record<string, string> | string[];
   groundingRules?: string[];
@@ -254,6 +255,28 @@ export interface EnrichedTicketLink extends TicketLink {
   isTargetCompleted?: boolean;
 }
 
+export interface TicketCommitRef {
+  sha: string;
+  shortSha?: string;
+  url?: string;
+  message?: string;
+  branch?: string;
+  repo?: string;
+  addedAt?: string;
+  addedBy?: string;
+}
+
+export interface TicketPullRequestRef {
+  id: string;
+  number?: number;
+  url?: string;
+  title?: string;
+  repo?: string;
+  state?: 'open' | 'merged' | 'closed';
+  addedAt?: string;
+  addedBy?: string;
+}
+
 export interface TicketMeta {
   id: number;
   title: string;
@@ -273,6 +296,9 @@ export interface TicketMeta {
   featureFlag?: string;
   milestone?: string;
   inheritedFeatureFlag?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
   projectId?: number;
   project?: string;
   lastHash?: string;
@@ -365,6 +391,9 @@ export interface PlannedFeature {
   historySnapshots?: TicketHistorySnapshot[];
   rawMarkdown?: string;
   sha1?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
   links?: EnrichedTicketLink[];
   isBlocked?: boolean;
   lease?: TicketLease | null;

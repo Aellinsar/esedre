@@ -49,7 +49,6 @@ const BOOLEAN_OPTIONS: Record<string, { short?: string }> = {
   'no-pull': {},
   push: {},
   'no-push': {},
-  commit: {},
   'no-commit': {},
   'commit-only': {},
   commitOnly: {},
@@ -131,6 +130,23 @@ const STRING_OPTIONS: Record<string, { short?: string }> = {
   targetProject: {},
   'source-project': {},
   sourceProject: {},
+  commit: {},
+  commits: {},
+  'unlink-commit': {},
+  unlinkCommit: {},
+  'remove-commit': {},
+  removeCommit: {},
+  pr: {},
+  prs: {},
+  'pull-request': {},
+  pullRequest: {},
+  'unlink-pr': {},
+  unlinkPr: {},
+  'remove-pr': {},
+  removePr: {},
+  repo: {},
+  'repo-url': {},
+  repoUrl: {},
 };
 
 const SHORT_TO_LONG: Record<string, string> = {};
@@ -327,7 +343,7 @@ function preprocessCliArgs(rawArgs: string[]): string[] {
       const isStringFlag = (() => {
         if (tok.includes('=')) return false;
         const name = tok.startsWith('--') ? tok.slice(2) : SHORT_TO_LONG[tok.slice(1)];
-        if (command.toLowerCase() === 'sync' && name === 'status') return false;
+        if (command.toLowerCase() === 'sync' && (name === 'status' || name === 'commit')) return false;
         if ((command.toLowerCase() === 'move' || command.toLowerCase() === 'mv') && name === 'link') return false;
         return Boolean(name && name in STRING_OPTIONS);
       })();
@@ -381,6 +397,7 @@ export function parseCliArgs(rawArgs: string[]): ParsedCliArgs {
   );
   if (isSyncCommand) {
     optionsConfig['status'] = { type: 'boolean', short: 's' };
+    optionsConfig['commit'] = { type: 'boolean' };
   }
   if (isMoveCommand) {
     optionsConfig['link'] = { type: 'boolean' };
@@ -555,7 +572,7 @@ export function parseCliArgs(rawArgs: string[]): ParsedCliArgs {
 
       if (
         name in BOOLEAN_OPTIONS ||
-        (isSyncCommand && name === 'status') ||
+        (isSyncCommand && (name === 'status' || name === 'commit')) ||
         (isMoveCommand && name === 'link')
       ) {
         if (token.inlineValue && token.value !== undefined) {

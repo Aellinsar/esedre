@@ -444,6 +444,9 @@ export function formatTicketDetail(ticket: EsedreTicket): string {
     const isInherited = meta.inheritedFeatureFlag && meta.inheritedFeatureFlag === meta.featureFlag;
     lines.push(`${colors.bold}Feature Flag:${colors.reset} ${colors.yellow}${meta.featureFlag}${colors.reset}${isInherited ? ` ${colors.dim}(inherited from Milestone)${colors.reset}` : ''}`);
   }
+  if (meta.branch) {
+    lines.push(`${colors.bold}Branch:${colors.reset}       ${colors.cyan}${normalizeDashesAndMojibake(meta.branch)}${colors.reset}`);
+  }
   if (ticket.isBlocked) {
     lines.push(`${colors.bold}Dependency:${colors.reset}   ${colors.red}${colors.bold}Blocked by uncompleted ticket${colors.reset}`);
   }
@@ -512,6 +515,30 @@ export function formatTicketDetail(ticket: EsedreTicket): string {
       const titleSnippet = l.targetTitle ? ` : ${normalizeDashesAndMojibake(l.targetTitle)}` : '';
       const statusSnippet = l.targetStatus ? ` [${l.targetStatus}]` : '';
       lines.push(`  • ${relFormatted} ${colors.bold}${l.targetKey}${colors.reset}${statusSnippet}${titleSnippet}${blockedTag}`);
+    }
+  }
+
+  if (meta.prs && meta.prs.length > 0) {
+    lines.push('');
+    lines.push(`${colors.bold}Pull Requests (${meta.prs.length}):${colors.reset}`);
+    for (const pr of meta.prs) {
+      const prLabel = pr.id.startsWith('#') || pr.id.startsWith('!') ? `PR ${pr.id}` : pr.id;
+      const titleSnippet = pr.title ? ` : ${normalizeDashesAndMojibake(pr.title)}` : '';
+      const repoSnippet = pr.repo ? ` [${pr.repo}]` : '';
+      const urlSnippet = pr.url ? ` ${colors.dim}(${pr.url})${colors.reset}` : '';
+      lines.push(`  • ${colors.magenta}${colors.bold}${prLabel}${colors.reset}${repoSnippet}${titleSnippet}${urlSnippet}`);
+    }
+  }
+
+  if (meta.commits && meta.commits.length > 0) {
+    lines.push('');
+    lines.push(`${colors.bold}Commits (${meta.commits.length}):${colors.reset}`);
+    for (const c of meta.commits) {
+      const short = c.shortSha || c.sha.slice(0, 7);
+      const repoSnippet = c.repo ? ` [${c.repo}]` : '';
+      const msgSnippet = c.message ? ` : ${normalizeDashesAndMojibake(c.message)}` : '';
+      const urlSnippet = c.url ? ` ${colors.dim}(${c.url})${colors.reset}` : '';
+      lines.push(`  • ${colors.cyan}${colors.bold}${short}${colors.reset}${repoSnippet}${msgSnippet}${urlSnippet}`);
     }
   }
 

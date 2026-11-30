@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { X, Lightbulb, ShieldAlert, FileText, Search, ChevronRight, ChevronLeft, CheckCircle2, HelpCircle, Clock, Zap, List, Save, Edit3, Check, MessageSquare, Flag, Tag, User, Plus, Quote, Highlighter, Paperclip, GripHorizontal, ArrowRight, ArrowUp, ArrowDown, Trash2, Image as ImageIcon, RotateCcw, Columns, FileCode, Sliders, Split, History, Eye, XCircle, FolderKanban, Settings, Sun, Moon, ExternalLink, Milestone as MilestoneIcon, Link2, Loader2 } from 'lucide-react';
+import { X, Lightbulb, ShieldAlert, FileText, Search, ChevronRight, ChevronLeft, CheckCircle2, HelpCircle, Clock, Zap, List, Save, Edit3, Check, MessageSquare, Flag, Tag, User, Plus, Quote, Highlighter, Paperclip, GripHorizontal, ArrowRight, ArrowUp, ArrowDown, Trash2, Image as ImageIcon, RotateCcw, Columns, FileCode, Sliders, Split, History, Eye, XCircle, FolderKanban, Settings, Sun, Moon, ExternalLink, Milestone as MilestoneIcon, Link2, Loader2, GitCommitHorizontal, GitPullRequest, GitBranch } from 'lucide-react';
 import { TicketComment, TicketMeta, InlineComment, PlannedFeature, TicketHistorySnapshot, KNOWN_FEATURE_FLAGS, ProjectName, ALL_PROJECTS, ALL_PROJECT_NAMES, UNASSIGNED_PROJECT_COLORS, getProjectDescriptor, getProjectById, ProjectDescriptor, setRuntimeProjects, getRuntimeProjects, DEFAULT_ESEDRE_PORT, TicketPriority, PRIORITIES, PRIORITY_CONFIG, Milestone, LINK_RELATION_LABELS, GitSyncStatusReport } from './types';
 import { activePlanningProvider, loadPlanningClientCache, savePlanningClientCache, PlanningClientCache } from './planningClient';
 import { parsePlannedWorkMarkdown } from './planParser';
@@ -12,6 +12,7 @@ import { MilestonesView } from './MilestonesView';
 import { MilestoneModal } from './MilestoneModal';
 import { LinkTicketModal } from './LinkTicketModal';
 import { MoveTicketModal } from './MoveTicketModal';
+import { TicketGitProvenancePanel } from './TicketGitProvenancePanel';
 import { EsedreIcon } from './EsedreIcon';
 
 export interface PlannedWorkViewProps {
@@ -1254,6 +1255,7 @@ export function PlannedWorkView({
                 p.code === b[i].code &&
                 p.name === b[i].name &&
                 p.description === b[i].description &&
+                p.repoUrl === b[i].repoUrl &&
                 p.guidelinesRef === b[i].guidelinesRef &&
                 JSON.stringify(p.techStack) === JSON.stringify(b[i].techStack) &&
                 JSON.stringify(p.groundingRules) === JSON.stringify(b[i].groundingRules) &&
@@ -1323,6 +1325,7 @@ export function PlannedWorkView({
                 p.code === b[i].code &&
                 p.name === b[i].name &&
                 p.description === b[i].description &&
+                p.repoUrl === b[i].repoUrl &&
                 p.guidelinesRef === b[i].guidelinesRef &&
                 JSON.stringify(p.techStack) === JSON.stringify(b[i].techStack) &&
                 JSON.stringify(p.groundingRules) === JSON.stringify(b[i].groundingRules) &&
@@ -3710,6 +3713,113 @@ export function PlannedWorkView({
                                     </button>
                                   );
                                 })()}
+
+                                {/* Git Provenance Pills: PRs, Commits & Durable Branch */}
+                                {(() => {
+                                  const metaEntry = metasMap[feat.ticketId];
+                                  const prRefs = metaEntry?.prs || feat.prs || [];
+                                  const commitRefs = metaEntry?.commits || feat.commits || [];
+                                  const activeLease = metaEntry?.lease || feat.lease;
+                                  const durableBranch = metaEntry?.branch || feat.branch;
+                                  const openLinksSubTab = (e: React.MouseEvent) => {
+                                    e.stopPropagation();
+                                    setExpandedFeatureId(feat.id);
+                                    setCardSubTabs((prev) => ({ ...prev, [feat.ticketId]: 'links' }));
+                                  };
+
+                                  return (
+                                    <>
+                                      {prRefs.slice(0, 2).map((pr, pIdx) =>
+                                        pr.url ? (
+                                          <a
+                                            key={`pr-${pr.id}-${pIdx}`}
+                                            href={pr.url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="max-w-[110px] truncate inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-fuchsia-100 dark:bg-fuchsia-500/15 text-fuchsia-950 dark:text-fuchsia-300 border border-fuchsia-300 dark:border-fuchsia-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                            title={`Pull Request ${pr.id}${pr.title ? `: ${pr.title}` : ''}`}
+                                          >
+                                            <GitPullRequest size={10} className="text-fuchsia-700 dark:text-fuchsia-400 shrink-0" />
+                                            <span className="truncate">PR {pr.id}</span>
+                                          </a>
+                                        ) : (
+                                          <button
+                                            key={`pr-${pr.id}-${pIdx}`}
+                                            type="button"
+                                            onClick={openLinksSubTab}
+                                            className="max-w-[110px] truncate inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-fuchsia-100 dark:bg-fuchsia-500/15 text-fuchsia-950 dark:text-fuchsia-300 border border-fuchsia-300 dark:border-fuchsia-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                            title={`Pull Request ${pr.id}${pr.title ? `: ${pr.title}` : ''}`}
+                                          >
+                                            <GitPullRequest size={10} className="text-fuchsia-700 dark:text-fuchsia-400 shrink-0" />
+                                            <span className="truncate">PR {pr.id}</span>
+                                          </button>
+                                        )
+                                      )}
+                                      {prRefs.length > 2 && (
+                                        <button
+                                          type="button"
+                                          onClick={openLinksSubTab}
+                                          className="px-1.5 py-0.5 rounded-full bg-fuchsia-500/10 border border-fuchsia-500/30 text-fuchsia-700 dark:text-fuchsia-300 text-[10px] font-mono font-semibold cursor-pointer"
+                                          title={`${prRefs.length} pull requests attached`}
+                                        >
+                                          +{prRefs.length - 2} PR
+                                        </button>
+                                      )}
+
+                                      {commitRefs.slice(0, 2).map((c, cIdx) => {
+                                        const short = c.shortSha || c.sha.slice(0, 7);
+                                        return c.url ? (
+                                          <a
+                                            key={`commit-${c.sha}-${cIdx}`}
+                                            href={c.url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/15 text-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                            title={`Commit ${short}${c.message ? `: ${c.message}` : ''}`}
+                                          >
+                                            <GitCommitHorizontal size={10} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                                            <span>{short}</span>
+                                          </a>
+                                        ) : (
+                                          <button
+                                            key={`commit-${c.sha}-${cIdx}`}
+                                            type="button"
+                                            onClick={openLinksSubTab}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/15 text-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                            title={`Commit ${short}${c.message ? `: ${c.message}` : ''}`}
+                                          >
+                                            <GitCommitHorizontal size={10} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                                            <span>{short}</span>
+                                          </button>
+                                        );
+                                      })}
+                                      {commitRefs.length > 2 && (
+                                        <button
+                                          type="button"
+                                          onClick={openLinksSubTab}
+                                          className="px-1.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold cursor-pointer"
+                                          title={`${commitRefs.length} commits attached`}
+                                        >
+                                          +{commitRefs.length - 2}
+                                        </button>
+                                      )}
+
+                                      {durableBranch && !activeLease?.branch && (
+                                        <button
+                                          type="button"
+                                          onClick={openLinksSubTab}
+                                          className="max-w-[150px] truncate inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-teal-100 dark:bg-teal-500/15 text-teal-950 dark:text-teal-300 border border-teal-300 dark:border-teal-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                          title={`Branch: ${durableBranch}`}
+                                        >
+                                          <GitBranch size={10} className="text-teal-700 dark:text-teal-400 shrink-0" />
+                                          <span className="truncate">{durableBranch}</span>
+                                        </button>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </div>
                             </div>
                             <ChevronRight
@@ -3817,26 +3927,34 @@ export function PlannedWorkView({
                                         </span>
                                       </button>
 
-                                      {/* Tab 5: Linked Issues */}
-                                      <button
-                                        type="button"
-                                        onClick={() => setCardSubTabs((prev) => ({ ...prev, [feat.ticketId]: 'links' }))}
-                                        className={`px-3 py-1 rounded-lg font-semibold flex items-center gap-1.5 transition-colors cursor-pointer text-[11px] ${
-                                          currentCardTab === 'links'
-                                            ? 'bg-[var(--bg-surface-elevated)] text-cyan-400 border border-cyan-500/40 font-bold shadow-xs'
-                                            : 'text-[var(--text-muted)] hover:text-cyan-400 hover:bg-cyan-500/10'
-                                        }`}
-                                      >
-                                        <Link2 size={12} />
-                                        <span>Links</span>
-                                        {((feat.links || metasMap[feat.ticketId]?.links || []).length > 0) && (
-                                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-mono ${
-                                            currentCardTab === 'links' ? 'bg-cyan-100 text-cyan-800 dark:bg-cyan-700 dark:text-cyan-100' : 'bg-cyan-50 text-cyan-800 border border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-300 dark:border-cyan-500/30'
-                                          }`}>
-                                            {(feat.links || metasMap[feat.ticketId]?.links || []).length}
-                                          </span>
-                                        )}
-                                      </button>
+                                        {/* Tab 5: Linked Issues & Git Provenance */}
+                                        {(() => {
+                                          const totalLinksAndRefsCount =
+                                            (feat.links || metasMap[feat.ticketId]?.links || []).length +
+                                            (metasMap[feat.ticketId]?.prs || feat.prs || []).length +
+                                            (metasMap[feat.ticketId]?.commits || feat.commits || []).length;
+                                          return (
+                                            <button
+                                              type="button"
+                                              onClick={() => setCardSubTabs((prev) => ({ ...prev, [feat.ticketId]: 'links' }))}
+                                              className={`px-3 py-1 rounded-lg font-semibold flex items-center gap-1.5 transition-colors cursor-pointer text-[11px] ${
+                                                currentCardTab === 'links'
+                                                  ? 'bg-[var(--bg-surface-elevated)] text-cyan-400 border border-cyan-500/40 font-bold shadow-xs'
+                                                  : 'text-[var(--text-muted)] hover:text-cyan-400 hover:bg-cyan-500/10'
+                                              }`}
+                                            >
+                                              <Link2 size={12} />
+                                              <span>Links</span>
+                                              {totalLinksAndRefsCount > 0 && (
+                                                <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-mono ${
+                                                  currentCardTab === 'links' ? 'bg-cyan-100 text-cyan-800 dark:bg-cyan-700 dark:text-cyan-100' : 'bg-cyan-50 text-cyan-800 border border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-300 dark:border-cyan-500/30'
+                                                }`}>
+                                                  {totalLinksAndRefsCount}
+                                                </span>
+                                              )}
+                                            </button>
+                                          );
+                                        })()}
                                     </div>
 
                                     <div className="flex flex-wrap items-center gap-1.5">
@@ -4747,9 +4865,25 @@ export function PlannedWorkView({
                                     );
                                   })()}
 
-                                  {/* SUB-TAB 5: LINKED ISSUES */}
+                                  {/* SUB-TAB 5: LINKED ISSUES & GIT PROVENANCE */}
                                   {currentCardTab === 'links' && (
                                     <div className="space-y-3 animate-fade-in">
+                                      <TicketGitProvenancePanel
+                                        ticketKey={feat.ticketId || feat.id}
+                                        branch={metasMap[feat.ticketId]?.branch || feat.branch}
+                                        commits={metasMap[feat.ticketId]?.commits || feat.commits}
+                                        prs={metasMap[feat.ticketId]?.prs || feat.prs}
+                                        repoUrl={
+                                          getProjectDescriptor(
+                                            metasMap[feat.ticketId]?.projectId ??
+                                              metasMap[feat.ticketId]?.project ??
+                                              feat.projectId ??
+                                              feat.project
+                                          )?.repoUrl
+                                        }
+                                        isOwner={isOwner}
+                                        onUpdated={handleRefresh}
+                                      />
                                       <div className="p-3.5 bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded-2xl space-y-3">
                                         <div className="flex items-center justify-between">
                                           <div className="flex items-center gap-2">
