@@ -376,6 +376,46 @@ export class HttpStorageAdapter implements StorageAdapter {
     );
   }
 
+  public async updateComment(
+    id: number | string,
+    commentId: string,
+    text: string,
+    options?: { author?: string }
+  ): Promise<TicketComment> {
+    const qualified = this.qualifyTicketId(id);
+    const { data } = await this.request<{ comment: TicketComment; comments?: TicketComment[] }>(
+      'POST',
+      '/api/planning/update-comment',
+      {
+        ticketId: qualified,
+        commentId,
+        text,
+        ...(options?.author ? { author: options.author } : {}),
+      }
+    );
+    return data.comment;
+  }
+
+  public async deleteComment(
+    id: number | string,
+    commentId: string
+  ): Promise<{ deleted: boolean; commentId: string; removedComment?: TicketComment }> {
+    const qualified = this.qualifyTicketId(id);
+    const { data } = await this.request<{
+      deleted: boolean;
+      commentId: string;
+      removedComment?: TicketComment;
+    }>('POST', '/api/planning/delete-comment', {
+      ticketId: qualified,
+      commentId,
+    });
+    return {
+      deleted: Boolean(data?.deleted),
+      commentId: data?.commentId || commentId,
+      ...(data?.removedComment ? { removedComment: data.removedComment } : {}),
+    };
+  }
+
   public async addTicketLink(
     sourceId: number | string,
     relation: TicketLinkRelation,

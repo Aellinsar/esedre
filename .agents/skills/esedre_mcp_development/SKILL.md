@@ -37,7 +37,7 @@ The server registers the following tools in `tools/list`:
    - Parameters: `{ title: string, type?: string, priority?: string, milestone?: string, featureFlag?: string, project?: string, complexity?: string, effort?: string, summary?: string, detail?: string, plan?: string, planMarkdown?: string, links?: Array<{ relation: string, targetTicketId: number | string }>, author?: string, includePlan?: boolean, includeContent?: boolean, includeRaw?: boolean }`
    - Creates a new ticket with optional priority, milestone, specification markdown, and implementation plan in a single atomic call. Returns `hasPlan: boolean` while omitting `planMarkdown` (unless `includePlan: true` or `includeContent: true`) and omitting `detail.raw` (unless `includeRaw: true`).
 6. `esedre_update_ticket`:
-   - Parameters: `{ ticketId: number | string, status?: string, type?: string, priority?: string | null, milestone?: string, title?: string, summary?: string, detail?: string, detailMarkdown?: string, plan?: string, planMarkdown?: string, complexity?: string, effort?: string, inDevelopment?: boolean, featureFlag?: string, lastHash?: string, includePlan?: boolean, includeDetails?: boolean, includeContent?: boolean, includeRaw?: boolean }`
+   - Parameters: `{ ticketId: number | string, status?: string, type?: string, priority?: string | null, milestone?: string, title?: string, summary?: string, detail?: string, detailMarkdown?: string, plan?: string, planMarkdown?: string, comment?: string, notes?: string, links?: Array<{ relation: string, targetTicketId: number | string }>, complexity?: string, effort?: string, inDevelopment?: boolean, featureFlag?: string, lastHash?: string, includePlan?: boolean, includeDetails?: boolean, includeContent?: boolean, includeRaw?: boolean }`
    - Modifies ticket attributes, specification detail, and implementation plan with optimistic concurrency control and automatic `detail.md` header reconciliation. Returns `hasPlan: boolean` and updated `meta` (`sha1`, `revision`, `status`, `updatedAt`, `completedAt`, `links`), omitting `planMarkdown` by default (unless `includePlan` or `includeContent` is `true`) and omitting unchanged `detail` and `comments` when `summary` / `detail` / `detailMarkdown` were not modified in the call (unless `includeDetails` / `includeContent` / `includeRaw` is `true`).
 7. `esedre_claim_ticket`:
    - Parameters: `{ ticketId: number | string, holder?: string, workerId?: string, agentType?: string, system?: string, sessionId?: string, branch?: string, worktree?: string, workspace?: string, ttlMinutes?: number, force?: boolean, project?: string }`
@@ -61,7 +61,10 @@ The server registers the following tools in `tools/list`:
 
 13. `esedre_add_comment`:
     - Parameters: `{ ticketId: number | string, text?: string, content?: string, comment?: string, message?: string, file?: string, author?: string }`
-    - Appends a developer or LLM agent verification note to the ticket (accepts `text`, `content`, `comment`, or `message` symmetrically).
+    - Appends a developer or LLM agent verification note to the ticket (accepts `text`, `content`, `comment`, or `message` symmetrically, and normalizes single-line double-escaped `\\n` sequences via `normalizeEscapedMultiline`).
+13b. `esedre_update_comment` & `esedre_delete_comment`:
+    - `esedre_update_comment`: `{ ticketId: number | string, commentId: string, text?: string, content?: string, comment?: string, message?: string, file?: string, author?: string, project?: string }` (updates comment text and stamps `editedAt`).
+    - `esedre_delete_comment`: `{ ticketId: number | string, commentId: string, project?: string }` (removes comment from `comments.json`).
 14. `esedre_list_milestones`:
     - Parameters: `{ project?: string }`
     - Returns project milestones with status, umbrella feature flag, target date, and deliverables progress metrics.

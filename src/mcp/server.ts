@@ -981,6 +981,25 @@ export class EsedreMcpServer {
             detailMarkdown: { type: 'string', description: 'Updated specification markdown for ticket detail' },
             plan: { type: 'string', description: 'Updated implementation plan markdown content' },
             planMarkdown: { type: 'string', description: 'Updated implementation plan markdown content (alias for plan)' },
+            comment: { type: 'string', description: 'Optional comment or verification note to append in the same call' },
+            notes: { type: 'string', description: 'Alias for comment: optional note to append in the same call' },
+            author: { type: 'string', description: 'Optional author name when appending comment or creating links' },
+            links: {
+              type: 'array',
+              description: 'Optional bi-directional links to add during the update',
+              items: {
+                type: 'object',
+                properties: {
+                  relation: {
+                    type: 'string',
+                    enum: ['relates-to', 'blocks', 'blocked-by', 'parent-of', 'child-of', 'duplicates', 'duplicated-by'],
+                  },
+                  targetTicketId: { type: ['number', 'integer', 'string'] },
+                  targetId: { type: ['number', 'integer', 'string'] },
+                },
+                required: ['relation'],
+              },
+            },
             includePlan: { type: 'boolean', description: 'When true, includes implementation plan markdown (planMarkdown) in the response (default: false; hasPlan is always returned)' },
             includeDetails: { type: 'boolean', description: 'When true, includes parsed detail and comments even when detail was not modified in this update (default: false)' },
             includeContent: { type: 'boolean', description: 'When true, includes both parsed detail/comments and planMarkdown in the response (default: false)' },
@@ -1005,6 +1024,40 @@ export class EsedreMcpServer {
             file: { type: 'string', description: 'Path to local file containing comment message markdown' },
             author: { type: 'string', description: 'Author name (e.g. Antigravity, Developer)' },
           },
+        },
+      },
+      {
+        name: 'esedre_update_comment',
+        description: 'Edit an existing comment on a ticket by commentId, updating its text and stamping editedAt.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ticketId: { type: ['number', 'integer', 'string'], description: 'Numeric ticket ID or compound key' },
+            id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: numeric ticket ID or compound key' },
+            project: { type: 'string', description: 'Optional project code when numeric ticketId is used' },
+            commentId: { type: 'string', description: 'ID of the comment to edit (from ticket.comments[].id)' },
+            text: { type: 'string', description: 'Updated comment markdown text' },
+            content: { type: 'string', description: 'Alias for text: Updated comment markdown text' },
+            comment: { type: 'string', description: 'Alias for text: Updated comment markdown text' },
+            message: { type: 'string', description: 'Alias for text: Updated comment markdown text' },
+            file: { type: 'string', description: 'Optional path to local file containing updated comment markdown' },
+            author: { type: 'string', description: 'Optional updated author attribution' },
+          },
+          required: ['commentId'],
+        },
+      },
+      {
+        name: 'esedre_delete_comment',
+        description: 'Delete an existing comment from a ticket by commentId.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ticketId: { type: ['number', 'integer', 'string'], description: 'Numeric ticket ID or compound key' },
+            id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: numeric ticket ID or compound key' },
+            project: { type: 'string', description: 'Optional project code when numeric ticketId is used' },
+            commentId: { type: 'string', description: 'ID of the comment to delete (from ticket.comments[].id)' },
+          },
+          required: ['commentId'],
         },
       },
       {
@@ -1911,12 +1964,51 @@ export class EsedreMcpServer {
           updates.planMarkdown = args.planMarkdown ?? args.plan;
         }
 
-        if (Object.keys(updates).length === 0) {
+        const inlineCommentText = args.comment ?? args.notes;
+        const requestedLinks = Array.isArray(args.links) ? args.links : [];
+
+        if (Object.keys(updates).length === 0 && !inlineCommentText && requestedLinks.length === 0) {
           throw new Error('No update fields specified for ticket update');
         }
-        const updated = await this.storage.updateTicket(id, updates, args.lastHash);
-        const pCode = updated.projectDescriptor?.code || updated.meta.project || args.project;
-        const snapStatus = await this.refreshProjectSnapshots([pCode]);
+        let updated: EsedreTicket | null = null;
+        if (Object.keys(updates).length > 0) {
+          updated = await this.storage.updateTicket(id, updates, args.lastHash);
+        } else {
+          updated = await this.storage.getTicket(id);
+          if (!updated) {
+            throw new Error(`Ticket #${id} not found`);
+          }
+        }
+
+        const affectedProjSet = new Set<string>();
+        const baseProj = updated.projectDescriptor?.code || updated.meta.project || args.project;
+        if (baseProj) affectedProjSet.add(baseProj);
+
+        if (inlineCommentText && String(inlineCommentText).trim()) {
+          await this.storage.addComment(id, {
+            author: args.author || 'Agent',
+            text: String(inlineCommentText),
+          });
+        }
+
+        for (const linkSpec of requestedLinks) {
+          const rel = String(linkSpec.relation || 'relates-to').toLowerCase().replace(/_/g, '-') as any;
+          const targetRaw = linkSpec.targetTicketId ?? linkSpec.targetId;
+          if (targetRaw !== undefined && targetRaw !== null && String(targetRaw).trim() !== '') {
+            const linkRes = await this.storage.addTicketLink(id, rel, targetRaw, {
+              author: args.author || 'Agent',
+              project: baseProj,
+            });
+            const tProj = linkRes.target?.projectDescriptor?.code || linkRes.target?.meta.project;
+            if (tProj) affectedProjSet.add(tProj);
+          }
+        }
+
+        if (inlineCommentText || requestedLinks.length > 0) {
+          updated = (await this.storage.getTicket(id)) || updated;
+        }
+
+        const snapStatus = await this.refreshProjectSnapshots(Array.from(affectedProjSet));
         const detailModified =
           args.summary !== undefined ||
           args.detail !== undefined ||
@@ -1965,6 +2057,78 @@ export class EsedreMcpServer {
         const snapStatus = await this.refreshProjectSnapshots([pCode]);
         return {
           ...comment,
+          ticketRevision: ticket?.meta?.revision,
+          sha1: ticket?.sha1 || ticket?.meta?.sha1,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
+        };
+      }
+
+      case 'update_comment': {
+        const id = this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project);
+        const rawCommentId = String(args.commentId ?? '').trim();
+        if (!rawCommentId) {
+          const err: any = new Error('Missing required parameter: commentId');
+          err.code = -32602;
+          throw err;
+        }
+        let text = args.text ?? args.content ?? args.comment ?? args.message ?? args.body;
+        if (!text && args.file) {
+          const baseDir = this.activeWorkspaceRoot || this.options.workspaceRoot || process.cwd();
+          const expandedFile = expandHome(String(args.file).trim());
+          const resolvedPath = path.resolve(
+            baseDir,
+            process.platform === 'win32' ? expandedFile : expandedFile.replace(/\\/g, '/')
+          );
+          if (!fs.existsSync(resolvedPath)) {
+            throw new Error(`File not found: ${args.file}`);
+          }
+          if (!fs.statSync(resolvedPath).isFile()) {
+            throw new Error(`Path is not a file: ${args.file}`);
+          }
+          const fileContent = fs.readFileSync(resolvedPath, 'utf-8');
+          if (!fileContent.trim()) {
+            throw new Error(`Comment file is empty: ${args.file}`);
+          }
+          text = fileContent;
+        }
+        if (!text || !String(text).trim()) {
+          const err: any = new Error('Comment text or file is required');
+          err.code = -32602;
+          throw err;
+        }
+        const updatedComment = await this.storage.updateComment(
+          id,
+          rawCommentId,
+          String(text),
+          args.author ? { author: String(args.author) } : undefined
+        );
+        const ticket = await this.storage.getTicket(id);
+        const pCode = ticket?.projectDescriptor?.code || ticket?.meta.project || args.project;
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
+        return {
+          success: true,
+          ...updatedComment,
+          ticketRevision: ticket?.meta?.revision,
+          sha1: ticket?.sha1 || ticket?.meta?.sha1,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
+        };
+      }
+
+      case 'delete_comment': {
+        const id = this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project);
+        const rawCommentId = String(args.commentId ?? '').trim();
+        if (!rawCommentId) {
+          const err: any = new Error('Missing required parameter: commentId');
+          err.code = -32602;
+          throw err;
+        }
+        const deletedRes = await this.storage.deleteComment(id, rawCommentId);
+        const ticket = await this.storage.getTicket(id);
+        const pCode = ticket?.projectDescriptor?.code || ticket?.meta.project || args.project;
+        const snapStatus = await this.refreshProjectSnapshots([pCode]);
+        return {
+          success: true,
+          ...deletedRes,
           ticketRevision: ticket?.meta?.revision,
           sha1: ticket?.sha1 || ticket?.meta?.sha1,
           snapshotRefreshed: snapStatus.snapshotRefreshed,

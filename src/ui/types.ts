@@ -303,6 +303,7 @@ export interface TicketComment {
   timestamp: string;
   author: string;
   text: string;
+  editedAt?: string;
 }
 
 export interface InlineComment {

@@ -27,6 +27,10 @@ const BOOLEAN_OPTIONS: Record<string, { short?: string }> = {
   includePlan: {},
   'include-raw': {},
   includeRaw: {},
+  'include-details': {},
+  includeDetails: {},
+  'include-content': {},
+  includeContent: {},
   'include-completed': {},
   'no-include-completed': {},
   includeCompleted: {},
@@ -105,6 +109,8 @@ const STRING_OPTIONS: Record<string, { short?: string }> = {
   content: {},
   comment: {},
   message: {},
+  'comment-id': {},
+  commentId: {},
   to: {},
   'linked-to': {},
   linkedTo: {},
@@ -171,6 +177,9 @@ const MULTI_WORD_STRING_FLAGS = new Set<string>([
   '--notes',
   '--note',
   '--text',
+  '--comment',
+  '--content',
+  '--message',
   '--description',
   '-d',
   '--desc',
@@ -240,6 +249,16 @@ function getRequiredPositionalsBeforeMultiWordFlags(
   }
   if (cmd === 'link') {
     return 3;
+  }
+  if (cmd === 'comment') {
+    const sub = (positionalsSoFar[0] || '').toLowerCase();
+    if (sub === 'edit' || sub === 'update') {
+      return 3;
+    }
+    if (sub === 'delete' || sub === 'rm' || sub === 'remove') {
+      return 3;
+    }
+    return 1;
   }
   return 1;
 }

@@ -256,6 +256,7 @@ export const HISTORIC_SKILL_HASHES: string[] = [
   'dc489ccd6abfe648981bb51b4eb4629a8b709960',
   '0911ec35ebca3d14be9f1b6c8b14a4fe730ae7db',
   'c218071f65eeacd7e1359e763b914cef5f37c34e',
+  'b7fea0b4eda9615e307608237900425bd7c4b179',
 ];
 
 
@@ -275,7 +276,7 @@ All ticket discovery, inspection, and state management strictly follow this posi
 1. **Step 1 (Default for Read-Only Inspection) - Local Snapshot Projection**:
    Always read \`.esedre/snapshot.json\` in the workspace root first. It provides an immediate, zero-latency local index containing all active and completed tickets, summaries (for non-terminal tickets), links, plan presence (\`hasPlan: boolean\`), revision numbers, hashes (\`sha1\`), completion dates (\`completedAt\`), and staleness metrics (\`daysSinceUpdate\`). Full plan markdown (\`planMarkdown\`) and parsed specification arrays (\`breakdown\`, \`technicalDetails\`, \`openQuestions\`, \`comments\`) are intentionally omitted from the default snapshot to keep it compact; fetch them via \`esedre_get_ticket\` / \`esedre_get_plan\` (or pass \`includePlans: true\` / \`--include-plans\` when embedding plans).
 2. **Step 2 (Dynamic Queries & State Mutations) - Esedre MCP Tools**:
-   Use first-class MCP tools when active in the session (\`esedre_list_tickets\`, \`esedre_get_ticket\`, \`esedre_get_plan\`, \`esedre_save_plan\`, \`esedre_update_ticket\`, \`esedre_move_ticket\`, \`esedre_claim_ticket\`, \`esedre_renew_lease\`, \`esedre_release_ticket\`, \`esedre_list_leases\`, \`esedre_add_comment\`, \`esedre_snapshot\`). Mutating MCP tools automatically refresh \`.esedre/snapshot.json\` in the active workspace and canonical registered repository, returning \`snapshotRefreshed: boolean\`.
+   Use first-class MCP tools when active in the session (\`esedre_list_tickets\`, \`esedre_get_ticket\`, \`esedre_get_plan\`, \`esedre_save_plan\`, \`esedre_update_ticket\`, \`esedre_move_ticket\`, \`esedre_claim_ticket\`, \`esedre_renew_lease\`, \`esedre_release_ticket\`, \`esedre_list_leases\`, \`esedre_add_comment\`, \`esedre_update_comment\`, \`esedre_delete_comment\`, \`esedre_snapshot\`). Mutating MCP tools automatically refresh \`.esedre/snapshot.json\` in the active workspace and canonical registered repository, returning \`snapshotRefreshed: boolean\`.
 3. **Step 3 (Terminal & Script Fallback) - In-Repo CLI Wrapper**:
    - **POSIX (macOS, Linux, Git Bash, WSL)**: \`.esedre/ese <command>\` (e.g. \`.esedre/ese get\`, \`.esedre/ese plan\`, \`.esedre/ese update\`, \`.esedre/ese lease\`, \`.esedre/ese snapshot [--include-plans]\`).
    - **Windows (PowerShell / CMD)**: \`.\\.esedre\\ese.cmd <command>\` or \`.\\.esedre\\ese.ps1 <command>\` (do not invoke the extensionless POSIX script \`.esedre/ese\` directly in PowerShell or \`cmd.exe\`, as Windows will fail or prompt to select an application to open the file).
@@ -293,7 +294,7 @@ When Esedre MCP is active in your agent session (\`.agents/mcp.json\` or \`.agen
 | \`esedre_get_plan\` | Read active implementation plan markdown (preferred tool when inspecting a ticket plan) | \`ticketId\` (numeric or compound), \`project\` |
 | \`esedre_save_plan\` | Save implementation plan markdown with OCC | \`ticketId\`, \`planMarkdown\`/\`plan\`/\`content\`, \`lastHash\` |
 | \`esedre_create_ticket\` | Mint a new ticket with auto sequential ID (returns \`hasPlan\`; omits \`planMarkdown\` echo unless \`includePlan\`/\`includeContent: true\`) | \`title\` (max 48 chars), \`type\`, \`project\`, \`priority\`, \`milestone\`, \`featureFlag\`, \`effort\`, \`summary\`, \`detail\`, \`plan\`, \`links\` (\`[{ relation, targetTicketId }]\`), \`includePlan\`, \`includeContent\`, \`includeRaw\` |
-| \`esedre_update_ticket\` | Update ticket attributes with OCC (omits \`planMarkdown\` and unchanged \`detail\`/\`comments\` by default unless \`includeContent: true\`) | \`ticketId\`, \`status\`, \`type\`, \`priority\`, \`milestone\`, \`title\`, \`summary\`, \`detail\`, \`detailMarkdown\`, \`plan\`, \`complexity\`, \`effort\`, \`inDevelopment\`, \`featureFlag\`, \`lastHash\`, \`includePlan\`, \`includeDetails\`, \`includeContent\`, \`includeRaw\` |
+| \`esedre_update_ticket\` | Update ticket attributes with OCC (supports inline \`comment\`/\`notes\` & \`links\`; omits \`planMarkdown\` and unchanged \`detail\`/\`comments\` by default unless \`includeContent: true\`) | \`ticketId\`, \`status\`, \`type\`, \`priority\`, \`milestone\`, \`title\`, \`summary\`, \`detail\`, \`detailMarkdown\`, \`plan\`, \`comment\`, \`links\`, \`complexity\`, \`effort\`, \`inDevelopment\`, \`featureFlag\`, \`lastHash\`, \`includePlan\`, \`includeDetails\`, \`includeContent\`, \`includeRaw\` |
 | \`esedre_claim_ticket\` | Claim an ephemeral TTL lease on a ticket (\`In Development\`, returns updated \`sha1\` & \`revision\` and preserves OCC \`lastHash\` continuity) | \`ticketId\`, \`holder\`/\`workerId\`, \`agentType\`/\`system\`, \`ttlMinutes\`, \`branch\`, \`force\` |
 | \`esedre_renew_lease\` | Extend an active ticket lease TTL | \`ticketId\`, \`holder\`/\`workerId\`, \`system\`, \`ttlMinutes\` |
 | \`esedre_release_ticket\` | Release a ticket lease and optionally transition status | \`ticketId\`, \`holder\`/\`workerId\`, \`system\`, \`finalStatus\`, \`notes\`, \`force\` |
@@ -305,7 +306,9 @@ When Esedre MCP is active in your agent session (\`.agents/mcp.json\` or \`.agen
 | \`esedre_get_milestone\` | Get milestone specs, umbrella flag, and compact member tickets | \`milestoneId\` (numeric or title), \`project\`, \`includeDetails\`, \`includePlan\`, \`includeRaw\` |
 | \`esedre_create_milestone\` | Create a project milestone with optional umbrella flag | \`title\`, \`project\`, \`featureFlag\`, \`status\`, \`targetDate\`, \`description\` |
 | \`esedre_update_milestone\` | Update milestone status, umbrella flag, or title | \`milestoneId\`, \`project\`, \`title\`, \`featureFlag\`, \`status\`, \`targetDate\`, \`description\` |
-| \`esedre_add_comment\` | Append developer or agent comment | \`ticketId\`, \`text\`/\`content\`/\`comment\`, \`file\`, \`author\` |
+| \`esedre_add_comment\` | Append developer or agent comment (auto-normalizes single-line escaped \`\\\\n\` line breaks) | \`ticketId\`, \`text\`/\`content\`/\`comment\`, \`file\`, \`author\` |
+| \`esedre_update_comment\` | Edit an existing ticket comment by \`commentId\` | \`ticketId\`, \`commentId\`, \`text\`/\`content\`/\`comment\`, \`file\`, \`author\` |
+| \`esedre_delete_comment\` | Delete an existing ticket comment by \`commentId\` | \`ticketId\`, \`commentId\` |
 | \`esedre_snapshot\` | Regenerate \`.esedre/snapshot.json\` on disk (e.g. in secondary Git worktrees, after external hub pulls, or with plans) and return compact confirmation summary | \`project\` (optional, or \`all\`), \`includePlans\` |
 
 ## 2. Core CLI Commands (Fallback via \`run_command\`)
@@ -345,6 +348,7 @@ Both \`esedre\` and \`ese\` work interchangeably. On POSIX shells use \`.esedre/
 .esedre/ese update <ticketId> --summary "Concise summary"   # Updates ticket summary section
 .esedre/ese update <ticketId> --detail "<markdownContent>"  # Updates specification markdown
 .esedre/ese update <ticketId> --file <detailFilePath>       # Overwrites specification from file
+.esedre/ese update <ticketId> --status "Completed" --comment "Verified." --link relates-to:Core-1 [--json]
 \`\`\`
 
 ### Ticket Specification (\`detail.md\`) Sections
@@ -363,12 +367,13 @@ When authoring or updating a ticket's \`detail.md\` (via \`--detail\`, \`--file\
 # Top-level aliases: ese claim, ese renew, ese release, ese leases
 \`\`\`
 
-### Append Comments or Notes
+### Append, Edit, or Delete Comments
 \`\`\`bash
 .esedre/ese comment <ticketId> "Verified implementation." --author "Agent" [--json]
 .esedre/ese comment <ticketId> --file <commentFilePath> --author "Agent" [--json]
 .esedre/ese comment <ticketId> --text "Verified implementation." --author "Agent" [--json]
-.esedre/ese comment <ticketId> --content "Verified implementation." --author "Agent" [--json]
+.esedre/ese comment edit <ticketId> <commentId> "Updated verification note." [--json]
+.esedre/ese comment delete <ticketId> <commentId> [--json]
 \`\`\`
 
 ### Link, Unlink, or Move Tickets

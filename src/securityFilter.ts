@@ -302,6 +302,36 @@ export class SecurityFilter implements StorageAdapter {
     return this.target.addComment(lookupId, comment);
   }
 
+  public async updateComment(
+    id: number | string,
+    commentId: string,
+    text: string,
+    options?: { author?: string }
+  ): Promise<TicketComment> {
+    const { lookupId, ticket } = await this.resolveTicketLookup(id);
+    if (ticket) {
+      const code = ticket.projectDescriptor?.code || ticket.meta.project;
+      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(code);
+      }
+    }
+    return this.target.updateComment(lookupId, commentId, text, options);
+  }
+
+  public async deleteComment(
+    id: number | string,
+    commentId: string
+  ): Promise<{ deleted: boolean; commentId: string; removedComment?: TicketComment }> {
+    const { lookupId, ticket } = await this.resolveTicketLookup(id);
+    if (ticket) {
+      const code = ticket.projectDescriptor?.code || ticket.meta.project;
+      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(code);
+      }
+    }
+    return this.target.deleteComment(lookupId, commentId);
+  }
+
   public async listMilestones(projectCode?: string): Promise<Milestone[]> {
     if (
       projectCode &&

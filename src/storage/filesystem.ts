@@ -75,6 +75,7 @@ import { EsedreConfig, findEsedreConfig, readGlobalConfig, expandHome, validateP
 import { computeTicketHash, verifyTicketHash } from '../snapshot.js';
 import {
   normalizeDashesAndMojibake,
+  normalizeEscapedMultiline,
   normalizeTicketFields,
   normalizePriority,
   normalizeComplexity,
@@ -2094,6 +2095,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
       'comments.json',
       'answers.json',
       'inline-comments.json',
+      'inline_comments.json',
       'lease.json',
     ];
 
@@ -2229,11 +2231,11 @@ export class FilesystemStorageAdapter implements StorageAdapter {
         }
 
         let inlineComments: any[] | undefined;
-        const inlinesPath = path.join(ticketDir, 'inline-comments.json');
-        if (currentStats['inline-comments.json']) {
-          try {
-            inlineComments = JSON.parse(fs.readFileSync(inlinesPath, 'utf-8'));
-          } catch {}
+        if (currentStats['inline-comments.json'] || currentStats['inline_comments.json']) {
+          const merged = this.readInlineCommentsFromDir(ticketDir);
+          if (merged.length > 0 || currentStats['inline-comments.json'] || currentStats['inline_comments.json']) {
+            inlineComments = merged;
+          }
         }
 
         let lease: TicketLease | null = null;
@@ -3404,8 +3406,8 @@ ${body.trim()}\n`;
     const now = new Date().toISOString();
     void effectiveType;
     void cleanTitle;
-    const cleanSummary = input.summary ? normalizeDashesAndMojibake(input.summary) : undefined;
-    const cleanDetailRaw = (input.detailMarkdown || input.detail) ? normalizeDashesAndMojibake(input.detailMarkdown || input.detail) : undefined;
+    const cleanSummary = input.summary ? normalizeEscapedMultiline(input.summary) : undefined;
+    const cleanDetailRaw = (input.detailMarkdown || input.detail) ? normalizeEscapedMultiline(String(input.detailMarkdown || input.detail)) : undefined;
     const cleanEffort = normalizeDashesAndMojibake(input.estimatedEffort || input.effort || '2.0 - 4.0 hours');
     const cleanComplexity = normalizeComplexity(input.complexity || 'Medium');
     void cleanPriority;
@@ -3501,7 +3503,7 @@ ${cleanSummary || 'Summary to be defined.'}
 
     const initialPlan = input.planMarkdown || input.plan;
     if (initialPlan) {
-      writeSafeFile(path.join(ticketDir, 'implementation_plan.md'), normalizeDashesAndMojibake(initialPlan));
+      writeSafeFile(path.join(ticketDir, 'implementation_plan.md'), normalizeEscapedMultiline(String(initialPlan)));
     }
 
     this.invalidateTicketCache(ticketDir);
@@ -3782,8 +3784,8 @@ ${cleanSummary || 'Summary to be defined.'}
 
     const rawDetailArg = updates.detailMarkdown !== undefined ? updates.detailMarkdown : updates.detail;
     if (rawDetailArg !== undefined) {
-      const cleanDetail = normalizeDashesAndMojibake(rawDetailArg);
-      const cleanSummary = updates.summary !== undefined ? normalizeDashesAndMojibake(updates.summary) : undefined;
+      const cleanDetail = normalizeEscapedMultiline(rawDetailArg);
+      const cleanSummary = updates.summary !== undefined ? normalizeEscapedMultiline(updates.summary) : undefined;
       let content = this.formatTicketDetailMarkdown(cleanDetail, updatedMeta, existing.detail?.summary, cleanSummary);
       content = this.reconcileDetailMetadataHeaders(content, updatedMeta, updates, true);
       writeSafeFile(path.join(locInfo.ticketDir, 'detail.md'), content);
@@ -3801,7 +3803,7 @@ ${cleanSummary || 'Summary to be defined.'}
     ) {
       const content = this.reconcileDetailMetadataHeaders(
         updates.summary !== undefined
-          ? this.updateDetailSummarySection(existing.detail.raw, updates.summary)
+          ? this.updateDetailSummarySection(existing.detail.raw, normalizeEscapedMultiline(updates.summary))
           : existing.detail.raw,
         updatedMeta,
         updates,
@@ -3818,7 +3820,7 @@ ${cleanSummary || 'Summary to be defined.'}
           try { fs.unlinkSync(planPath); } catch {}
         }
       } else {
-        writeSafeFile(planPath, normalizeDashesAndMojibake(String(updatedPlan)));
+        writeSafeFile(planPath, normalizeEscapedMultiline(String(updatedPlan)));
       }
     }
 
@@ -3905,7 +3907,7 @@ ${cleanSummary || 'Summary to be defined.'}
           try { fs.unlinkSync(planPath); } catch {}
         }
       } else {
-        writeSafeFile(planPath, normalizeDashesAndMojibake(planMarkdown));
+        writeSafeFile(planPath, normalizeEscapedMultiline(planMarkdown));
       }
 
       const metaPath = path.join(locInfo.ticketDir, 'meta.json');
@@ -3958,7 +3960,7 @@ ${cleanSummary || 'Summary to be defined.'}
         id: `${locInfo.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         timestamp: new Date().toISOString(),
         author: normalizeDashesAndMojibake(comment.author || 'User'),
-        text: normalizeDashesAndMojibake(comment.text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()),
+        text: normalizeEscapedMultiline(comment.text).trim(),
       };
 
       comments.push(newComment);
@@ -3971,6 +3973,122 @@ ${cleanSummary || 'Summary to be defined.'}
         ticketKey: `${locInfo.loc.project.code}-${locInfo.id}`,
       });
       return newComment;
+    });
+  }
+
+  public async updateComment(
+    id: number | string,
+    commentId: string,
+    text: string,
+    options?: { author?: string }
+  ): Promise<TicketComment> {
+    const cleanCommentId = String(commentId || '').trim();
+    if (!cleanCommentId) {
+      throw new Error('Comment ID is required to update a comment.');
+    }
+    const cleanText = normalizeEscapedMultiline(String(text ?? '')).trim();
+    if (!cleanText) {
+      throw new Error('Comment text cannot be empty.');
+    }
+
+    const prelimLoc = this.findTicketLocation(id);
+    if (!prelimLoc) {
+      throw new Error(`Ticket #${id} does not exist`);
+    }
+    assertProjectCompatible(prelimLoc.loc.project, { operation: 'write' });
+
+    return this.withLocationsLock([prelimLoc.loc], async () => {
+      const locInfo = this.findTicketLocation(id);
+      if (!locInfo) {
+        throw new Error(`Ticket #${id} could not be located on disk`);
+      }
+
+      const commentsPath = path.join(locInfo.ticketDir, 'comments.json');
+      let comments: TicketComment[] = [];
+      if (fs.existsSync(commentsPath)) {
+        try {
+          comments = JSON.parse(fs.readFileSync(commentsPath, 'utf-8'));
+        } catch {}
+      }
+
+      const idx = comments.findIndex((c) => String(c.id) === cleanCommentId);
+      if (idx < 0) {
+        throw new Error(
+          `Comment "${cleanCommentId}" not found on Ticket ${locInfo.loc.project.code}-${locInfo.id}`
+        );
+      }
+
+      const now = new Date().toISOString();
+      const updatedComment: TicketComment = {
+        ...comments[idx],
+        ...(options?.author ? { author: normalizeDashesAndMojibake(options.author) } : {}),
+        text: cleanText,
+        editedAt: now,
+      };
+      comments[idx] = updatedComment;
+
+      writeSafeFile(commentsPath, JSON.stringify(comments, null, 2) + '\n');
+      this.invalidateTicketCache(locInfo.ticketDir);
+      this.recordHubSyncMutation(locInfo.loc, {
+        action: 'update-comment',
+        project: locInfo.loc.project.code,
+        ticketId: locInfo.id,
+        ticketKey: `${locInfo.loc.project.code}-${locInfo.id}`,
+      });
+      return updatedComment;
+    });
+  }
+
+  public async deleteComment(
+    id: number | string,
+    commentId: string
+  ): Promise<{ deleted: boolean; commentId: string; removedComment?: TicketComment }> {
+    const cleanCommentId = String(commentId || '').trim();
+    if (!cleanCommentId) {
+      throw new Error('Comment ID is required to delete a comment.');
+    }
+
+    const prelimLoc = this.findTicketLocation(id);
+    if (!prelimLoc) {
+      throw new Error(`Ticket #${id} does not exist`);
+    }
+    assertProjectCompatible(prelimLoc.loc.project, { operation: 'write' });
+
+    return this.withLocationsLock([prelimLoc.loc], async () => {
+      const locInfo = this.findTicketLocation(id);
+      if (!locInfo) {
+        throw new Error(`Ticket #${id} could not be located on disk`);
+      }
+
+      const commentsPath = path.join(locInfo.ticketDir, 'comments.json');
+      let comments: TicketComment[] = [];
+      if (fs.existsSync(commentsPath)) {
+        try {
+          comments = JSON.parse(fs.readFileSync(commentsPath, 'utf-8'));
+        } catch {}
+      }
+
+      const idx = comments.findIndex((c) => String(c.id) === cleanCommentId);
+      if (idx < 0) {
+        throw new Error(
+          `Comment "${cleanCommentId}" not found on Ticket ${locInfo.loc.project.code}-${locInfo.id}`
+        );
+      }
+
+      const [removedComment] = comments.splice(idx, 1);
+      writeSafeFile(commentsPath, JSON.stringify(comments, null, 2) + '\n');
+      this.invalidateTicketCache(locInfo.ticketDir);
+      this.recordHubSyncMutation(locInfo.loc, {
+        action: 'delete-comment',
+        project: locInfo.loc.project.code,
+        ticketId: locInfo.id,
+        ticketKey: `${locInfo.loc.project.code}-${locInfo.id}`,
+      });
+      return {
+        deleted: true,
+        commentId: cleanCommentId,
+        removedComment,
+      };
     });
   }
 
@@ -4066,17 +4184,38 @@ ${cleanSummary || 'Summary to be defined.'}
     });
   }
 
+  private readInlineCommentsFromDir(ticketDir: string): any[] {
+    const canonicalPath = path.join(ticketDir, 'inline-comments.json');
+    const legacyPath = path.join(ticketDir, 'inline_comments.json');
+    const merged: any[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const candidate of [canonicalPath, legacyPath]) {
+      if (!fs.existsSync(candidate)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (!item || typeof item !== 'object') continue;
+            const dedupeKey = item.id
+              ? `id:${String(item.id)}`
+              : `${item.timestamp || ''}|${item.selectedText || ''}|${item.comment || ''}`;
+            if (!seenKeys.has(dedupeKey)) {
+              seenKeys.add(dedupeKey);
+              merged.push(item);
+            }
+          }
+        }
+      } catch {}
+    }
+
+    return merged;
+  }
+
   public async getInlineComments(id: number | string): Promise<any[]> {
     const locInfo = this.findTicketLocation(id);
     if (!locInfo) return [];
-
-    const inlinesPath = path.join(locInfo.ticketDir, 'inline-comments.json');
-    if (!fs.existsSync(inlinesPath)) return [];
-    try {
-      return JSON.parse(fs.readFileSync(inlinesPath, 'utf-8'));
-    } catch {
-      return [];
-    }
+    return this.readInlineCommentsFromDir(locInfo.ticketDir);
   }
 
   public async saveInlineComment(
@@ -4092,22 +4231,23 @@ ${cleanSummary || 'Summary to be defined.'}
 
     return this.withLocationsLock([locInfo.loc], async () => {
       const inlinesPath = path.join(locInfo.ticketDir, 'inline-comments.json');
-      let currentInlines: any[] = [];
-      if (fs.existsSync(inlinesPath)) {
-        try {
-          currentInlines = JSON.parse(fs.readFileSync(inlinesPath, 'utf-8'));
-        } catch {}
-      }
+      const legacyInlinesPath = path.join(locInfo.ticketDir, 'inline_comments.json');
+      const currentInlines = this.readInlineCommentsFromDir(locInfo.ticketDir);
 
       const newEntry = {
         id: `${locInfo.id}-ic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         selectedText: normalizeDashesAndMojibake(selectedText),
-        comment: normalizeDashesAndMojibake(comment.trim()),
+        comment: normalizeEscapedMultiline(comment).trim(),
         author: normalizeDashesAndMojibake(author || 'Developer'),
         timestamp: new Date().toISOString(),
       };
       currentInlines.push(newEntry);
       writeSafeFile(inlinesPath, JSON.stringify(currentInlines, null, 2) + '\n');
+      if (fs.existsSync(legacyInlinesPath)) {
+        try {
+          fs.unlinkSync(legacyInlinesPath);
+        } catch {}
+      }
       this.invalidateTicketCache(locInfo.ticketDir);
       this.recordHubSyncMutation(locInfo.loc, {
         action: 'add-comment',
@@ -5414,11 +5554,11 @@ ${cleanSummary || 'Summary to be defined.'}
           writeSafeFile(path.join(targetTicketDir, 'answers.json'), fs.readFileSync(srcAnswersPath, 'utf-8'));
         }
 
-        const srcInlinesPath = path.join(src.ticketDir, 'inline-comments.json');
-        if (fs.existsSync(srcInlinesPath)) {
+        const existingInlines = this.readInlineCommentsFromDir(src.ticketDir);
+        if (existingInlines.length > 0) {
           writeSafeFile(
             path.join(targetTicketDir, 'inline-comments.json'),
-            fs.readFileSync(srcInlinesPath, 'utf-8')
+            JSON.stringify(existingInlines, null, 2) + '\n'
           );
         }
 

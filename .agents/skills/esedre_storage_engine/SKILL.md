@@ -32,6 +32,8 @@ All storage engines implement the `StorageAdapter` contract defined in `src/stor
 - `getPlan(id: number | string): Promise<string | null>`
 - `savePlan(id: number | string, planMarkdown: string, lastHash?: string): Promise<void>`
 - `addComment(id: number | string, comment: { author: string; text: string }): Promise<TicketComment>`
+- `updateComment(id: number | string, commentId: string, text: string, options?: { author?: string }): Promise<TicketComment>`
+- `deleteComment(id: number | string, commentId: string): Promise<{ deleted: boolean; commentId: string; removedComment?: TicketComment }>`
 - `listMilestones(project?: string): Promise<Milestone[]>`
 - `getMilestone(id: number | string, project?: string): Promise<Milestone | null>`
 - `createMilestone(input: CreateMilestoneInput): Promise<Milestone>`
@@ -81,7 +83,7 @@ Methods accept both numeric IDs (`96`) and compound project keys (`Profe-96`, `E
             │   ├── comments.json         # Historical developer and agent comments
             │   ├── implementation_plan.md# Active implementation plan
             │   ├── answers.json          # Developer answers to Open Decisions & Questions
-            │   ├── inline-comments.json  # Highlighted text annotations & inline commentary
+            │   ├── inline-comments.json  # Highlighted text annotations (also reads legacy inline_comments.json)
             │   └── attachments/          # Discussion media attachments (images/video)
             ├── 2/
             └── ...
