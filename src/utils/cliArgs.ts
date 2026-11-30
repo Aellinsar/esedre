@@ -62,6 +62,7 @@ const BOOLEAN_OPTIONS: Record<string, { short?: string }> = {
 
 const STRING_OPTIONS: Record<string, { short?: string }> = {
   project: { short: 'p' },
+  projects: {},
   priority: { short: 'P' },
   type: { short: 't' },
   category: { short: 'c' },

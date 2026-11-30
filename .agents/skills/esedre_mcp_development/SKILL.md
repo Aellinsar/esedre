@@ -62,27 +62,30 @@ The server registers the following tools in `tools/list`:
 13. `esedre_add_comment`:
     - Parameters: `{ ticketId: number | string, text?: string, content?: string, comment?: string, message?: string, file?: string, author?: string }`
     - Appends a developer or LLM agent verification note to the ticket (accepts `text`, `content`, `comment`, or `message` symmetrically, and normalizes single-line double-escaped `\\n` sequences via `normalizeEscapedMultiline`).
-13b. `esedre_update_comment` & `esedre_delete_comment`:
-    - `esedre_update_comment`: `{ ticketId: number | string, commentId: string, text?: string, content?: string, comment?: string, message?: string, file?: string, author?: string, project?: string }` (updates comment text and stamps `editedAt`).
-    - `esedre_delete_comment`: `{ ticketId: number | string, commentId: string, project?: string }` (removes comment from `comments.json`).
-14. `esedre_list_milestones`:
+14. `esedre_update_comment`:
+    - Parameters: `{ ticketId: number | string, commentId: string, text?: string, content?: string, comment?: string, message?: string, file?: string, author?: string, project?: string }`
+    - Updates comment text in `comments.json` and stamps `editedAt`.
+15. `esedre_delete_comment`:
+    - Parameters: `{ ticketId: number | string, commentId: string, project?: string }`
+    - Removes a comment by `commentId` from `comments.json`.
+16. `esedre_list_milestones`:
     - Parameters: `{ project?: string }`
     - Returns project milestones with status, umbrella feature flag, target date, and deliverables progress metrics.
-15. `esedre_get_milestone`:
+17. `esedre_get_milestone`:
     - Parameters: `{ id?: number | string, milestoneId?: number | string, project?: string, includeDetails?: boolean, includePlan?: boolean, includeRaw?: boolean }`
     - Returns milestone specifications, umbrella feature flag, progress metrics (`totalTickets`, `completedTickets`, `progressPercent`), and member tickets. Defaults to compact member ticket summaries (omitting `detail.raw`, `planMarkdown`, `comments`, `projectDescriptor`, and full breakdown arrays while preserving top-level summary fields and `meta`); pass `includeDetails: true`, `includePlan: true`, or `includeRaw: true` to expand.
-16. `esedre_create_milestone`:
+18. `esedre_create_milestone`:
     - Parameters: `{ title: string, project?: string, featureFlag?: string, status?: string, targetDate?: string, description?: string }`
     - Creates a new milestone with optional umbrella feature flag and target date.
-17. `esedre_update_milestone`:
+19. `esedre_update_milestone`:
     - Parameters: `{ milestoneId: number | string, project?: string, title?: string, featureFlag?: string, status?: string, targetDate?: string, description?: string }`
     - Updates milestone attributes or unlinks umbrella flag.
-18. `esedre_move_ticket`:
+20. `esedre_move_ticket`:
     - Parameters: `{ ticketId?: number | string, id?: number | string, ticketIds?: Array<number | string>, targetProject: string, to?: string, project?: string, sourceProject?: string, linkOriginal?: boolean, link?: boolean, milestoneMode?: 'clone' | 'select' | 'keep' | 'clear', milestone?: string | null, author?: string, holder?: string, workerId?: string, force?: boolean, lastHash?: string }`
-    - Moves one or more tickets to `targetProject` (clone and close original): clones specification, implementation plan, comments, answers, inline comments, and binary attachments into sequential IDs in `targetProject`, migrates intra-batch and third-party blocker links, and marks the original `Rejected` (releasing any active lease after verifying `holder`/`force` and auto-unlinking it from its source milestone). Enforces `allowedProjects` on both source and destination projects (`-32603` when unauthorized) and refreshes snapshots across all `affectedProjects`.
-19. `esedre_snapshot`:
-    - Parameters: `{ project?: string, includePlans?: boolean, includePlan?: boolean }`
-    - Regenerates `.esedre/snapshot.json` on disk for the target project (defaults to active workspace `projectCode`, or pass `project: "all"` across all authorized projects) and returns a compact, host-path-redacted confirmation summary (`{ success: true, version, projectCode, path, writtenToDisk, refreshedCount, totalTickets, lastTicketId, activeLeasesCount, milestonesCount, includePlans, generatedAt }`) without dumping the full ticket array. Enforces `allowedProjects` (`-32603` when unauthorized).
+    - Moves one or more tickets to `targetProject` (clone and close original): clones specification, implementation plan, comments, answers, inline comments, binary attachments, and Git provenance into sequential IDs in `targetProject`, migrates intra-batch and third-party blocker links, and marks the original `Rejected` (releasing any active lease after verifying `holder`/`force` and auto-unlinking it from its source milestone). Enforces `allowedProjects` on both source and destination projects (`-32603` when unauthorized) and refreshes snapshots across all `affectedProjects`.
+21. `esedre_snapshot`:
+    - Parameters: `{ project?: string, projects?: string[], includePlans?: boolean, includePlan?: boolean }`
+    - Regenerates `.esedre/snapshot.json` on disk for the target project(s) (defaults to active workspace `projectCode`, accepts `projects: string[]` or comma-separated `project`, or `"all"` across all authorized projects) and returns a compact, host-path-redacted confirmation summary (`{ success: true, version, projectCode, path, writtenToDisk, refreshedCount, refreshedProjects, ... }`) without dumping the full ticket array. Validates every requested project in `projects[]` against `allowedProjects` atomically up front (`-32603` when unauthorized).
 
 ## 3. Resource Endpoints
 
@@ -105,9 +108,9 @@ The server exposes read-only markdown resources for dynamic agent context inject
 
 ## 5. Automatic Snapshot Projection Refresh on Mutations & Lazy Read Hydration
 
-Whenever any mutating MCP tool completes (`create_ticket`, `update_ticket`, `move_ticket`, `save_plan`, `add_comment`, `claim_ticket`, `renew_lease`, `release_ticket`, `link_ticket`, `unlink_ticket`, `create_milestone`, `update_milestone`):
+Whenever any mutating MCP tool completes (`create_ticket`, `update_ticket`, `move_ticket`, `save_plan`, `add_comment`, `update_comment`, `delete_comment`, `claim_ticket`, `renew_lease`, `release_ticket`, `link_ticket`, `unlink_ticket`, `create_milestone`, `update_milestone`):
 - **Workspace Resolution**: The server identifies target repository directories for the affected project code(s) by inspecting the active workspace root (`options.workspaceRoot`, `storage.getWorkspaceRoot()`, or `discovered.workspaceRoot`), local project configuration (`esedre.json` `projectCode` strictly takes precedence over existing `snapshot.json` so workspace-less hub projects never clobber another workspace's `.esedre/snapshot.json`), and any registered project repositories in central `~/.esedre/config.json` (including on remote client machines operating over `HttpStorageAdapter`).
-- **Zero-Latency Ingress Parity**: The server automatically regenerates `.esedre/snapshot.json` in the consuming project repository so that local snapshot projections stay 100% synchronized with zero manual CLI intervention, and returns `snapshotRefreshed: boolean` on every mutating MCP tool response.
+- **Zero-Latency Ingress Parity & Allow-List Scoping**: The server automatically regenerates `.esedre/snapshot.json` across affected authorized project repositories and returns `snapshotRefreshed: boolean` plus `refreshedProjects: string[]` (canonical project codes strictly intersected with the active session's `allowedProjects` scope, with zero host directory paths and zero `stderr` disclosure of unauthorized cross-project links) on every mutating MCP tool response.
 - **Lazy Fresh-Machine Read Hydration (`ensureProjectSnapshotsIfMissing`)**: Because `.esedre/snapshot.json` is `.gitignored`, read-only MCP tools (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_list_milestones`, `esedre_get_milestone`) check whether `.esedre/snapshot.json` exists on disk in the target project workspace and lazily build and deposit it when missing.
 - **Per-Checkout Git Worktree Boundary**: Because `.esedre/snapshot.json` is `.gitignored` per checkout, MCP mutations refresh the active caller workspace and the canonical repository registered in `~/.esedre/config.json` without probing `.git/worktrees/*` internals or fanning out writes into idle secondary worktrees. Newly created worktrees lazily hydrate `.esedre/snapshot.json` on their first read-only MCP call (`ensureProjectSnapshotsIfMissing`), while pre-existing secondary worktrees refresh on demand via `esedre_snapshot` (or `ese snapshot`).
 - **Resilient Stdio Diagnostics**: Snapshot regeneration is wrapped in safe error handling: any write or filesystem issues are reported to `stderr` (`process.stderr.write`), strictly preventing `stdout` JSON-RPC stream corruption and ensuring the tool response succeeds.

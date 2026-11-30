@@ -260,17 +260,23 @@ export function evaluateAntigravityPreToolHook(
         invocation.args.targetProject,
         invocation.args.to,
         invocation.args.sourceProject,
+        ...(Array.isArray(invocation.args.projects) ? invocation.args.projects : []),
       ];
       for (const explicitProject of explicitProjectCandidates) {
-        if (
-          typeof explicitProject === 'string' &&
-          explicitProject.trim() &&
-          explicitProject.trim().toLowerCase() !== 'all'
-        ) {
-          if (!isProjectAuthorized(explicitProject.trim(), allowed)) {
+        if (typeof explicitProject !== 'string' || !explicitProject.trim()) {
+          continue;
+        }
+        for (const rawPart of explicitProject.split(',')) {
+          const trimmedPart = rawPart.trim();
+          if (!trimmedPart || trimmedPart.toLowerCase() === 'all') {
+            continue;
+          }
+          const ticketPrefixMatch = trimmedPart.match(/^#?([a-zA-Z0-9]{1,8})[-_:](\d+)$/);
+          const candidateCode = ticketPrefixMatch ? ticketPrefixMatch[1] : trimmedPart;
+          if (!isProjectAuthorized(candidateCode, allowed)) {
             return {
               decision: 'deny',
-              reason: `Access Denied: Project '${explicitProject.trim()}' is outside this workspace's authorized scope.`,
+              reason: `Access Denied: Project '${candidateCode}' is outside this workspace's authorized scope.`,
             };
           }
         }
@@ -281,7 +287,11 @@ export function evaluateAntigravityPreToolHook(
         invocation.args.id,
         invocation.args.sourceTicketId,
         invocation.args.sourceId,
+        invocation.args.targetTicketId,
+        invocation.args.targetId,
         ...(Array.isArray(invocation.args.ticketIds) ? invocation.args.ticketIds : []),
+        ...(Array.isArray(invocation.args.targetTicketIds) ? invocation.args.targetTicketIds : []),
+        ...(Array.isArray(invocation.args.targetIds) ? invocation.args.targetIds : []),
       ];
       for (const rawId of idFields) {
         if (typeof rawId === 'string' && rawId.trim()) {
@@ -457,13 +467,19 @@ try {
         invocation.args.targetProject,
         invocation.args.to,
         invocation.args.sourceProject,
+        ...(Array.isArray(invocation.args.projects) ? invocation.args.projects : []),
       ];
       for (const explicitProject of explicitProjectCandidates) {
-        if (typeof explicitProject === 'string' && explicitProject.trim() && explicitProject.trim().toLowerCase() !== 'all') {
-          if (!isProjectAuthorized(explicitProject.trim(), allowed)) {
+        if (typeof explicitProject !== 'string' || !explicitProject.trim()) continue;
+        for (const rawPart of explicitProject.split(',')) {
+          const trimmedPart = rawPart.trim();
+          if (!trimmedPart || trimmedPart.toLowerCase() === 'all') continue;
+          const ticketPrefixMatch = trimmedPart.match(/^#?([a-zA-Z0-9]{1,8})[-_:](\\d+)$/);
+          const candidateCode = ticketPrefixMatch ? ticketPrefixMatch[1] : trimmedPart;
+          if (!isProjectAuthorized(candidateCode, allowed)) {
             process.stdout.write(JSON.stringify({
               decision: 'deny',
-              reason: "Access Denied: Project '" + explicitProject.trim() + "' is outside this workspace's authorized scope."
+              reason: "Access Denied: Project '" + candidateCode + "' is outside this workspace's authorized scope."
             }) + '\\n');
             process.exit(0);
           }
@@ -474,7 +490,11 @@ try {
         invocation.args.id,
         invocation.args.sourceTicketId,
         invocation.args.sourceId,
+        invocation.args.targetTicketId,
+        invocation.args.targetId,
         ...(Array.isArray(invocation.args.ticketIds) ? invocation.args.ticketIds : []),
+        ...(Array.isArray(invocation.args.targetTicketIds) ? invocation.args.targetTicketIds : []),
+        ...(Array.isArray(invocation.args.targetIds) ? invocation.args.targetIds : []),
       ];
       for (const rawId of idFields) {
         if (typeof rawId === 'string' && rawId.trim()) {

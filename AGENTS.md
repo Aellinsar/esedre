@@ -139,7 +139,7 @@
 > - MCP Server & JSON-RPC Tools: [esedre_mcp_development](.agents/skills/esedre_mcp_development/SKILL.md)
 
 1. **Daemon & Gateway (`ese start | stop | status | logs`)**:
-   - Unified gateway on port `5674` routes `/app` to Web UI (`5675`) and `/api` to REST API (`5676`) with unconstrained portfolio storage and a 3s config reload TTL.
+   - Unified gateway on port `5674` routes `/app` to Web UI (`5675`) and `/api` to REST API (`5676`, automatically falling back to ephemeral `127.0.0.1` ports if unpinned `+1`/`+2` ports are busy or exceed `65535`) with unconstrained portfolio storage and a 3s config reload TTL.
    - On Windows, parent processes must call `fs.closeSync(outFd)` and `fs.closeSync(errFd)` immediately after `child.unref()`, and liveness checks must verify both `GET /api/ping` and PID liveness.
 2. **Schema, Milestones, Git Provenance & Cross-Project Linking**:
    - Always use `type` (`Feature`, `Platform`, `Tools`, `Idea`, `Bug`); legacy `category` is deprecated. Optional `priority` supports `Critical`, `High`, `Medium`, `Low` (or `none` to clear).

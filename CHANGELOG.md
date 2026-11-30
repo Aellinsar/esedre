@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Attach Git Commit, Pull Request & Branch Provenance Links to Tickets (Ticket #131)**:
+  - Added optional durable `branch` (`string`), `commits` (`TicketCommitRef[]`), and `prs` (`TicketPullRequestRef[]`) provenance metadata on ticket `meta.json` and project-level `repoUrl` (`ese project set <code> --repo <url|none>` and Project Settings modal in the Web UI).
+  - Added `src/utils/gitRefs.ts` to normalize full/short Git SHAs, `"HEAD"` (auto-resolving current SHA, commit subject, and branch from the target project repository), PR numbers (`42` or `#42`), and pasted GitHub/GitLab commit and PR URLs.
+  - Added `--branch`, `--commit`/`--commits`, `--unlink-commit`, `--pr`/`--prs`, and `--unlink-pr` flags across CLI `ese create`, `ese update`, and `ese lease release`, with full parity on `esedre_create_ticket`, `esedre_update_ticket`, and `esedre_release_ticket` MCP tools and REST endpoints.
+  - Automatically retains an active `lease.branch` onto durable `meta.branch` when a ticket is released as `Completed`, projects provenance onto both active and completed entries in `.esedre/snapshot.json`, and adds an interactive Git Provenance editor under a renamed **Links & Git** tab in the Web UI (`TicketGitProvenancePanel.tsx`).
+- **Move Tickets Between Projects (`ese move` & `esedre_move_ticket`) (Ticket #123)**:
+  - Added single and batch cross-project ticket movement across CLI (`ese move <id...> --to <project>`, shorthand `ese move <id...> <project>`, alias `mv`), MCP (`esedre_move_ticket`), REST (`POST /api/planning/tickets/move`), `HttpStorageAdapter`, and Web UI (`MoveTicketModal`).
+  - Clones specification `detail.md`, `implementation_plan.md`, `comments.json`, `answers.json`, `inline-comments.json`, binary `attachments/`, and Git provenance into new sequential ticket IDs in the target project while closing source tickets as `Rejected` (auto-clearing source milestones and verifying active lease ownership).
+  - Migrates both intra-batch and external third-party bi-directional links automatically, supports optional `relates-to` audit links (`--no-link` / `linkOriginal: false`), and provides 4 milestone handling modes (`clone`, `select`, `keep`, `clear`).
+- **Comment Edit & Delete across Storage, CLI, REST & MCP (Ticket #129)**:
+  - Added `updateComment` and `deleteComment` across `StorageAdapter`, `FilesystemStorageAdapter`, `HttpStorageAdapter`, and `SecurityFilter` (stamping `editedAt` on edits).
+  - Added `esedre_update_comment` and `esedre_delete_comment` MCP tools, `ese comment edit|update <id> <commentId>` and `ese comment delete|rm <id> <commentId>` CLI subcommands, REST `PUT` / `DELETE /api/planning/comments`, and inline `--comment` / `--link` flags on `ese update` and `esedre_update_ticket`.
+- **Automatic Data Hub Git Sync Engine & Global Settings UI (Tickets #6, #109, #114, #117)**:
+  - Added `src/sync/` (`GitSyncCoordinator`, `syncDataHub`, `commitMessage.ts`) and `ese sync [--status] [--commit-only] [--pull | --no-pull] [--push | --no-push] [--commit | --no-commit] [--all] [--hub <path>]` for local auto-commit and remote Git synchronization of dedicated Esedre data hubs (`esedre-data`).
+  - Separated `sync.autoCommit`, `sync.autoPush`, and `sync.autoPull` stages with named `sync.mode` presets (`off`, `commit-only`, `pull-only`, `push-only`, `commit-and-pull`, `commit-and-push`) configurable via `ese configure set` or the **Global Esedre Settings** gear modal and header sync status badge in `<PlannedWorkView />`.
+  - Enforced hard data-hub boundary verification (`verifyDataHubGitRepo` refuses source code or workspace repositories), serialized local working-tree writes and Git index/rebase operations via cross-process `<gitDir>/esedre-worktree.lock`, excluded ephemeral `lease.json` / `*.tmp.*` / `*.bak` files, formatted clean `[#<ProjectCode>-<id>] <Imperative Summary>` commits, and invalidated in-memory storage and HTTP ETag caches immediately upon upstream pull.
+- **Scoped `refreshedProjects[]`, Dedicated `esedre_snapshot` MCP Tool & Multi-Project Snapshot Filter (Tickets #110, #111, #115, #118, #119, #121, #132)**:
+  - Added `esedre_snapshot` MCP tool (supporting `project`, `projects: string[]`, comma-separated project codes, `"all"`, and `includePlans`) and repeatable/comma-separated `-p|--project` / `--projects` on CLI `ese snapshot` / `ese refresh` with compact confirmation receipts (`--full` opt-in for full JSON dump).
+  - Returned allow-list-scoped `refreshedProjects: string[]` alongside `snapshotRefreshed: boolean` across all 14 mutating MCP tools (propagating status unblock refreshes across linked authorized projects with zero host paths and zero disclosure of restricted projects).
+  - Added lazy `.esedre/snapshot.json` hydration on `ese init` and first read-only MCP call (`ensureProjectSnapshotsIfMissing`), plus compact MCP ticket and milestone payloads (`includePlan`, `includeDetails`, `includeContent`, `includeRaw`, `compact`, `includeCompleted`) to minimize LLM context token usage.
 - **Remote Server Host & Client-Server Federation (`HttpStorageAdapter`) (Ticket #51)**:
   - Added `HttpStorageAdapter` (`src/storage/http.ts`) and `createStorageAdapter` (`src/storage/index.ts`), enabling secondary client machines (such as laptops) to execute all CLI commands (`ese`) and stdio MCP tools (`ese mcp`) over HTTP against a remote Esedre daemon (`0.0.0.0:5674`) without cloning `esedre-data` locally.
   - Added 5-tier remote/local host precedence resolution (`resolveRemoteHost` in `src/config.ts`):
@@ -25,14 +45,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Storage Migration & Multi-Version Compatibility Engine (Tickets #85, #97)**:
   - Added `schemaVersion`, `esedreVersion`, and optional `pinSchemaVersion` stamps across `project.json` and ticket `meta.json` (`src/migrations/`).
   - Enforced non-intrusive compatibility guards (`assertProjectCompatible` throwing `EsedreVersionError`) and explicit migrations via `ese upgrade [--project <Code> | --all]` with atomic pre-migration backups in `~/.esedre/backups/`.
-- **Multi-Repo Configuration Plumbing, Antigravity `PreToolUse` Isolation Hook & Host Path Redaction (Tickets #92, #93)**:
-  - Added scoped `globalConfig.projects` inheritance in `findEsedreConfig` and automatic workspace registration in `~/.esedre/config.json`.
-  - Added self-contained Antigravity `PreToolUse` isolation hook (`~/.esedre/agy-pre-tool-hook.mjs` and `~/.gemini/config/hooks.json`) and active context bridge (`~/.esedre/mcp-active-context.json`).
+- **Multi-Repo Configuration Plumbing, Antigravity `PreToolUse` Isolation Hook & Host Path Redaction (Tickets #92, #93, #108)**:
+  - Added scoped `globalConfig.projects` inheritance in `findEsedreConfig`, automatic workspace registration in `~/.esedre/config.json`, and cross-platform `node ~/.esedre/ese.mjs mcp` registration in `~/.gemini/config/mcp_config.json`.
+  - Added self-contained Antigravity `PreToolUse` isolation hook (`~/.esedre/agy-pre-tool-hook.mjs` and `~/.gemini/config/hooks.json`, covering `project`, `projects[]`, comma-separated codes, and compound ticket IDs) and active context bridge (`~/.esedre/mcp-active-context.json`).
   - Redacted host filesystem paths (`lease.worktree`) from all MCP responses, conflict errors, and `.esedre/snapshot.json` projections.
 - **Startup Cache Pre-Warming, Lazy Detail Hydration & Card Grid Windowing (Ticket #88)**:
   - Added chunked non-blocking startup cache pre-warming (`prewarmCache`), summary-mode `/api/planning/all?summary=true` initial load with on-demand ticket hydration, and paginated card rendering in `<PlannedWorkView />`.
 - **Cross-Platform CLI/MCP Parity, Lifecycle-Tiered Snapshots & Batch Linking (Tickets #78..#81, #86..#91, #94..#106)**:
-  - Added automatic `.esedre/snapshot.json` refresh across all mutating CLI and MCP operations, compact lifecycle-tiered snapshot projections (`completed` and `rejected` index arrays, `--include-plans` opt-in), batch ticket linking/unlinking (`targetTicketIds`), deduplicated MCP ticket payloads (`includeRaw`), cross-platform `.esedre/ese.mjs` Node launcher, and comprehensive cross-platform E2E test suites.
+  - Added automatic `.esedre/snapshot.json` refresh across all mutating CLI and MCP operations, compact lifecycle-tiered snapshot projections (`completed` and `rejected` index arrays, `--include-plans` opt-in), batch ticket linking/unlinking (`targetTicketIds`), deduplicated MCP ticket payloads (`includeRaw`), cross-platform `.esedre/ese.mjs` Node launcher (prioritizing registered Esedre engine builds ahead of `node_modules`, Ticket #120), and 6-distro Linux Docker + GitHub Actions E2E test suites.
+
+### Fixed
+- **Gateway Ephemeral Loopback Port Fallback & High-Port Clamp (Ticket #133)**:
+  - Clamped derived `ui` / `api` ports in `resolvePorts` against `> 65535` overflow and added automatic fallback to OS-assigned ephemeral `127.0.0.1:0` ports in `startGatewayCluster` (`uiServer.ts` and `apiServer.ts`) when unpinned `gatewayPort + 1` / `+ 2` ports hit `EADDRINUSE`, awaiting internal listener readiness before forwarding incoming gateway requests.
+- **Escaped Newline Normalization, CLI `--json` Compaction, Duplicate Error Prefix & Legacy Inline Comments (Tickets #112, #116, #129, #130)**:
+  - Normalized single-line double-escaped `\\n` / `\\r\\n` sequences in `esedre_add_comment` and `esedre_update_comment` (`normalizeEscapedMultiline`) without altering Windows drive paths (`C:\n...`).
+  - Preserved OCC `lastHash` continuity across `esedre_claim_ticket` (`preClaimSha1`), honored `### Summary` section precedence in `detail.md`, deduplicated `Access Denied:` prefixes on CLI `stderr`, compacted `ese update --json` and `ese link --json` outputs (`--include-content` / `--full` opt-in), and supported legacy `inline_comments.json` (underscore) alongside `inline-comments.json`.
+- **macOS `FSEvents` Watcher Race, Windows 8.3 Short Paths & Snapshot Workspace Guard (Tickets #6, #115, #122)**:
+  - Fixed macOS `FSEvents` recursive watcher initialization delay and dynamic subdirectory cache invalidation, normalized Windows 8.3 short paths (`RUNNER~1`) via `fs.realpathSync.native` in Git sync boundary checks, and prevented workspace-less hub project mutations from overwriting another repository's `.esedre/snapshot.json` (`getConflictingWorkspaceProjectCode`).
+
+### Security & Hardening
+- **Loopback Binding, Strict CORS Origin Validation & Scoped Snapshot Isolation (`[Infra]`, Ticket #132)**:
+  - Bound internal Vite dev (`127.0.0.1:5674`), UI (`127.0.0.1`), and REST API (`127.0.0.1`) listeners strictly to loopback, restricted CORS origins to localhost and configured tunnel hosts, enforced atomic up-front allow-list checks on multi-project `esedre_snapshot({ projects })` requests, and prevented `stderr` or JSON disclosure of restricted cross-project links during snapshot refreshes.
 
 ## [1.3.0] - 2026-10-15
 

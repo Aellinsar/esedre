@@ -106,19 +106,55 @@ export function startGatewayCluster(options: GatewayOptions): EsedreServerCluste
     apiPort: options.apiPort,
   });
   const gatewayPort = resolved.gateway;
-  const uiPort = options.uiPort !== undefined ? options.uiPort : (gatewayPort ? gatewayPort + 1 : 0);
-  const apiPort = options.apiPort !== undefined ? options.apiPort : (gatewayPort ? gatewayPort + 2 : 0);
+  const derivedUiPort = gatewayPort && gatewayPort + 1 <= 65535 ? gatewayPort + 1 : 0;
+  const derivedApiPort = gatewayPort && gatewayPort + 2 <= 65535 ? gatewayPort + 2 : 0;
+  const uiPort = options.uiPort !== undefined ? options.uiPort : derivedUiPort;
+  const apiPort = options.apiPort !== undefined ? options.apiPort : derivedApiPort;
   const webDir = resolveWebDir(options.webDir, options.workspaceRoot);
 
-  // Start internal services
-  const uiServer = startUiServer(uiPort, webDir);
-  const apiServer = startApiServer(apiPort, options.storage, options.workspaceRoot);
+  // Start internal services (falling back to ephemeral loopback ports if derived +1/+2 ports are busy)
+  const uiServer = startUiServer(uiPort, webDir, {
+    fallbackToEphemeral: options.uiPort === undefined,
+  });
+  const apiServer = startApiServer(apiPort, options.storage, options.workspaceRoot, {
+    fallbackToEphemeral: options.apiPort === undefined,
+  });
 
   const getUiPort = () => (uiServer.address() as any)?.port || uiPort;
   const getApiPort = () => (apiServer.address() as any)?.port || apiPort;
 
+  const waitInternalReady = (srv: http.Server, canFallback: boolean) =>
+    new Promise<void>((resolve) => {
+      if (srv.listening) {
+        resolve();
+        return;
+      }
+      let retried = false;
+      const onListening = () => {
+        srv.off('error', onError);
+        resolve();
+      };
+      const onError = (err: any) => {
+        if (err?.code === 'EADDRINUSE' && canFallback && !retried) {
+          retried = true;
+          return;
+        }
+        srv.off('listening', onListening);
+        srv.off('error', onError);
+        resolve();
+      };
+      srv.once('listening', onListening);
+      srv.on('error', onError);
+    });
+
+  const internalReady = Promise.all([
+    waitInternalReady(uiServer, options.uiPort === undefined && uiPort !== 0),
+    waitInternalReady(apiServer, options.apiPort === undefined && apiPort !== 0),
+  ]);
+
   // Start external reverse proxy gateway
-  const gatewayServer = http.createServer((req, res) => {
+  const gatewayServer = http.createServer(async (req, res) => {
+    await internalReady;
     const rawUrl = req.url || '/';
     const parsedPath = rawUrl.split('?')[0];
 
@@ -161,15 +197,18 @@ export function startGatewayCluster(options: GatewayOptions): EsedreServerCluste
     // Gateway listening
   });
 
+  const closeIfListening = (srv: http.Server) =>
+    srv.listening ? new Promise<void>((resolve) => srv.close(() => resolve())) : Promise.resolve();
+
   return {
     gatewayServer,
     uiServer,
     apiServer,
     close: async () => {
       await Promise.all([
-        new Promise((resolve) => gatewayServer.close(resolve)),
-        new Promise((resolve) => uiServer.close(resolve)),
-        new Promise((resolve) => apiServer.close(resolve)),
+        closeIfListening(gatewayServer),
+        closeIfListening(uiServer),
+        closeIfListening(apiServer),
       ]);
     },
   };

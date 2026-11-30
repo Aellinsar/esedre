@@ -14,7 +14,11 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
-export function startUiServer(port: number, webDir: string): http.Server {
+export function startUiServer(
+  port: number,
+  webDir: string,
+  options?: { fallbackToEphemeral?: boolean }
+): http.Server {
   const server = http.createServer((req, res) => {
     // Enable CORS for embedding
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -72,7 +76,13 @@ export function startUiServer(port: number, webDir: string): http.Server {
     }
   });
 
+  let retriedEphemeral = false;
   server.on('error', (err: any) => {
+    if (err.code === 'EADDRINUSE' && options?.fallbackToEphemeral && port !== 0 && !retriedEphemeral) {
+      retriedEphemeral = true;
+      server.listen(0, '127.0.0.1');
+      return;
+    }
     if (err.code === 'EADDRINUSE') {
       console.error(`\x1b[31mError: Internal UI port ${port} is already in use.\x1b[0m`);
     } else {
@@ -80,7 +90,8 @@ export function startUiServer(port: number, webDir: string): http.Server {
     }
   });
 
-  server.listen(port, '127.0.0.1', () => {
+  const initialPort = port >= 0 && port <= 65535 ? port : 0;
+  server.listen(initialPort, '127.0.0.1', () => {
     // Listening
   });
 

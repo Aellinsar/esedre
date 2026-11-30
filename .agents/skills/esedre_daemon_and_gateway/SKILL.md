@@ -39,8 +39,10 @@ The unified gateway at port `5674` coordinates two internal sub-services:
 | Service | Port | Path | Purpose |
 |---|---|---|---|
 | **Gateway Proxy** | `5674` | `/` $\rightarrow$ `/app/` | Single public entry point for web browsers, reverse proxies, and tunnels |
-| **Web UI Server** | `5675` | `/app` | Serves compiled React 19 UI bundle from `dist/web/` |
-| **REST API Server** | `5676` | `/api` | JSON endpoints for ticket inspection, bulk hydration (`/api/planning/all`), leases (`/api/planning/leases`), persistence (`/api/planning/answers`, `/api/planning/details`, `/api/planning/inline-comments`, `/api/planning/upload-attachment`, `/api/planning/attachment`), and health pings |
+| **Web UI Server** | `5675` (default) | `/app` | Serves compiled React 19 UI bundle from `dist/web/` |
+| **REST API Server** | `5676` (default) | `/api` | JSON endpoints for ticket inspection, bulk hydration (`/api/planning/all`), leases (`/api/planning/leases`), persistence (`/api/planning/answers`, `/api/planning/details`, `/api/planning/inline-comments`, `/api/planning/upload-attachment`, `/api/planning/attachment`), and health pings |
+
+- **Ephemeral Loopback Fallback (`#Esedre-133`)**: When `ports.ui` / `ports.api` are not explicitly pinned in `esedre.json` or `~/.esedre/config.json`, `startGatewayCluster` tries `gatewayPort + 1` and `gatewayPort + 2` on `127.0.0.1` first, and automatically falls back to OS-assigned ephemeral `127.0.0.1:0` ports if `+1`/`+2` are occupied (`EADDRINUSE`) or exceed `65535`. The external gateway socket waits until both internal listeners finish binding before accepting connections.
 
 ### Routing Logic
 - `GET /` $\rightarrow$ Redirects/rewrites to `/app/`.
