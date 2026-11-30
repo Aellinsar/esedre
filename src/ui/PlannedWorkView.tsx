@@ -916,6 +916,12 @@ export function PlannedWorkView({
     ticket: PlannedFeature;
     initialTargetProject?: string;
   } | null>(null);
+  const [editingCommentState, setEditingCommentState] = useState<{
+    ticketId: string;
+    commentId: string;
+    text: string;
+  } | null>(null);
+  const [confirmDeleteCommentKey, setConfirmDeleteCommentKey] = useState<string | null>(null);
 
   const currentProject = useMemo(() => {
     if (projectFilter === 'all') return null;
@@ -4278,15 +4284,144 @@ export function PlannedWorkView({
                                         {/* Comments List */}
                                         {(commentsMap[feat.ticketId] || []).length > 0 ? (
                                           <div className="space-y-2 max-h-72 overflow-y-auto pr-1 scrollbar-thin">
-                                            {(commentsMap[feat.ticketId] || []).map((cmt) => (
-                                              <div key={cmt.id} className="p-2.5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl space-y-1 shadow-2xs">
-                                                <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)] font-mono">
-                                                  <span className="font-bold text-sky-800 dark:text-indigo-300">{cmt.author || 'Developer'}</span>
-                                                  <span>{new Date(cmt.timestamp).toLocaleString()}</span>
+                                            {(commentsMap[feat.ticketId] || []).map((cmt) => {
+                                              const isEditingThisComment =
+                                                editingCommentState?.ticketId === feat.ticketId &&
+                                                editingCommentState?.commentId === cmt.id;
+                                              const deleteKey = `${feat.ticketId}:${cmt.id}`;
+                                              const isConfirmingDelete = confirmDeleteCommentKey === deleteKey;
+
+                                              return (
+                                                <div key={cmt.id} className="p-2.5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl space-y-1.5 shadow-2xs">
+                                                  <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)] font-mono">
+                                                    <div className="flex items-center gap-1.5 min-w-0">
+                                                      <span className="font-bold text-sky-800 dark:text-indigo-300 truncate">{cmt.author || 'Developer'}</span>
+                                                      {cmt.editedAt && (
+                                                        <span className="text-[9px] italic text-[var(--text-muted)]" title={`Edited ${new Date(cmt.editedAt).toLocaleString()}`}>
+                                                          (edited)
+                                                        </span>
+                                                      )}
+                                                    </div>
+                                                    <div className="flex items-center gap-1.5 shrink-0">
+                                                      <span>{new Date(cmt.timestamp).toLocaleString()}</span>
+                                                      {isOwner && !isEditingThisComment && !isConfirmingDelete && (
+                                                        <>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                              setConfirmDeleteCommentKey(null);
+                                                              setEditingCommentState({
+                                                                ticketId: feat.ticketId,
+                                                                commentId: cmt.id,
+                                                                text: cmt.text,
+                                                              });
+                                                            }}
+                                                            className="p-1 rounded hover:bg-[var(--accent-bg-subtle)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer"
+                                                            title="Edit comment"
+                                                          >
+                                                            <Edit3 size={11} />
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                              setEditingCommentState(null);
+                                                              setConfirmDeleteCommentKey(deleteKey);
+                                                            }}
+                                                            className="p-1 rounded hover:bg-rose-500/10 text-[var(--text-muted)] hover:text-rose-500 transition-colors cursor-pointer"
+                                                            title="Delete comment"
+                                                          >
+                                                            <Trash2 size={11} />
+                                                          </button>
+                                                        </>
+                                                      )}
+                                                      {isOwner && isConfirmingDelete && (
+                                                        <div className="flex items-center gap-1">
+                                                          <button
+                                                            type="button"
+                                                            onClick={async () => {
+                                                              if (!activePlanningProvider.deleteComment) return;
+                                                              try {
+                                                                const nextComments = await activePlanningProvider.deleteComment(
+                                                                  feat.ticketId,
+                                                                  cmt.id
+                                                                );
+                                                                setCommentsMap((prev) => ({
+                                                                  ...prev,
+                                                                  [feat.ticketId]: nextComments,
+                                                                }));
+                                                                setConfirmDeleteCommentKey(null);
+                                                              } catch (err) {
+                                                                console.error('Failed to delete comment:', err);
+                                                              }
+                                                            }}
+                                                            className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[9px] font-semibold cursor-pointer"
+                                                          >
+                                                            Confirm
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => setConfirmDeleteCommentKey(null)}
+                                                            className="px-1.5 py-0.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-[9px] cursor-pointer"
+                                                          >
+                                                            Cancel
+                                                          </button>
+                                                        </div>
+                                                      )}
+                                                    </div>
+                                                  </div>
+
+                                                  {isEditingThisComment ? (
+                                                    <div className="space-y-1.5 pt-1">
+                                                      <textarea
+                                                        value={editingCommentState.text}
+                                                        onChange={(e) =>
+                                                          setEditingCommentState((prev) =>
+                                                            prev ? { ...prev, text: e.target.value } : null
+                                                          )
+                                                        }
+                                                        rows={3}
+                                                        className="w-full p-2 bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--border-strong)] rounded-lg text-xs text-[var(--text-primary)] focus:outline-none resize-y"
+                                                      />
+                                                      <div className="flex items-center justify-end gap-1.5">
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => setEditingCommentState(null)}
+                                                          className="px-2.5 py-1 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[10px] font-semibold text-[var(--text-secondary)] cursor-pointer"
+                                                        >
+                                                          Cancel
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          disabled={!editingCommentState.text.trim()}
+                                                          onClick={async () => {
+                                                            if (!activePlanningProvider.updateComment || !editingCommentState.text.trim()) return;
+                                                            try {
+                                                              const nextComments = await activePlanningProvider.updateComment(
+                                                                feat.ticketId,
+                                                                cmt.id,
+                                                                editingCommentState.text
+                                                              );
+                                                              setCommentsMap((prev) => ({
+                                                                ...prev,
+                                                                [feat.ticketId]: nextComments,
+                                                              }));
+                                                              setEditingCommentState(null);
+                                                            } catch (err) {
+                                                              console.error('Failed to update comment:', err);
+                                                            }
+                                                          }}
+                                                          className="px-2.5 py-1 rounded-lg bg-[var(--accent-primary)] hover:brightness-110 disabled:opacity-50 text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
+                                                        >
+                                                          <Save size={11} /> Save
+                                                        </button>
+                                                      </div>
+                                                    </div>
+                                                  ) : (
+                                                    renderCommentWithMedia(cmt.text)
+                                                  )}
                                                 </div>
-                                                {renderCommentWithMedia(cmt.text)}
-                                              </div>
-                                            ))}
+                                              );
+                                            })}
                                           </div>
                                         ) : (
                                           <p className="text-[11px] text-[var(--text-muted)] italic">No developer comments or notes recorded for Ticket #{feat.ticketId} yet.</p>

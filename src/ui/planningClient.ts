@@ -30,6 +30,8 @@ export interface PlanningServiceProvider {
   savePlan(ticketId: string | number, planMarkdown: string): Promise<boolean>;
   saveDetail(ticketId: string | number, detailMarkdown: string, metaUpdates?: Partial<TicketMeta>): Promise<{ success: boolean; meta?: TicketMeta; detail?: string }>;
   saveComment(ticketId: string | number, text: string, author?: string): Promise<TicketComment[]>;
+  updateComment?(ticketId: string | number, commentId: string, text: string): Promise<TicketComment[]>;
+  deleteComment?(ticketId: string | number, commentId: string): Promise<TicketComment[]>;
   createTicket(data: {
     title: string;
     type?: TicketType;
@@ -216,6 +218,22 @@ export class EsedreHttpPlanningProvider implements PlanningServiceProvider {
     const res = await this.request<{ comments: TicketComment[] }>('/planning/comments', {
       method: 'POST',
       body: JSON.stringify({ ticketId: String(ticketId), text, author }),
+    });
+    return res?.comments || [];
+  }
+
+  async updateComment(ticketId: string | number, commentId: string, text: string): Promise<TicketComment[]> {
+    const res = await this.request<{ comments: TicketComment[] }>('/planning/update-comment', {
+      method: 'POST',
+      body: JSON.stringify({ ticketId: String(ticketId), commentId, text }),
+    });
+    return res?.comments || [];
+  }
+
+  async deleteComment(ticketId: string | number, commentId: string): Promise<TicketComment[]> {
+    const res = await this.request<{ comments: TicketComment[] }>('/planning/delete-comment', {
+      method: 'POST',
+      body: JSON.stringify({ ticketId: String(ticketId), commentId }),
     });
     return res?.comments || [];
   }

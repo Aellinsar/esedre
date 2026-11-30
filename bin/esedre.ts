@@ -59,7 +59,7 @@ import {
 import { startGatewayCluster } from '../src/server/gateway.js';
 import { startDaemon, stopDaemon, getDaemonStatus, getRemoteDaemonStatus, printDaemonLogs } from '../src/server/daemon.js';
 function resolveCliFilePath(rawPath: string): string { const expanded = expandHome(rawPath.trim()); return path.resolve(process.platform === 'win32' ? expanded : expanded.replace(/\\/g, '/')); }
-function normalizeCliMultiline(val: string): string { const cleaned = normalizeDashesAndMojibake(val).replace(/\r\n/g, '\n').replace(/\r/g, '\n'); const unescaped = cleaned.replace(/\\r\\n/g, '\n').replace(/\\n\\n/g, '\n\n').replace(/\\n(?=\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```))/g, '\n').replace(/([.!?;\)\]`"'])\s*\\n/g, '$1\n'); return /[A-Za-z]:\\|\.\\|\.\.\\/.test(unescaped) ? unescaped : unescaped.replace(/\\n/g, '\n'); }
+function normalizeCliMultiline(val: string): string { const cleaned = normalizeDashesAndMojibake(val).replace(/\r\n/g, '\n').replace(/\r/g, '\n'); const unescaped = cleaned.replace(/\\r\\n/g, '\n').replace(/\\n\\n/g, '\n\n').replace(/\\n(?=\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```))/g, '\n').replace(/(^|[^\s.\\])([.!?;\)\]`"'])\s*\\n/g, '$1$2\n'); return /[A-Za-z]:\\|\.\\|\.\.\\/.test(unescaped) ? unescaped : unescaped.replace(/\\n/g, '\n'); }
 
 function printHelp(config?: any): void {
   const port = config?.port || DEFAULT_ESEDRE_PORT;
@@ -93,11 +93,11 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--json]
                Mint a new roadmap ticket with sequential numeric ID.
 
-  ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--json]
-               Mutate ticket status, type, priority, title, complexity, effort, summary, detail, plan, active state, or feature flag with OCC protection.
+  ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--comment "..."] [--link <rel>:<targetId>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--include-content] [--json]
+               Mutate ticket status, type, priority, title, complexity, effort, summary, detail, plan, active state, feature flag, comment, or links with OCC protection.
 
-  ${colors.bold}comment${colors.reset}     <id> ["<text>"] [--file <path>] [--text|--content "..."] [--author "..."] [--json]
-               Append a research finding, test verification, or note to ticket history.
+  ${colors.bold}comment${colors.reset}     [<id> ["<text>"] | edit <id> <commentId> "<text>" | delete <id> <commentId>] [--file <path>] [--text|--content "..."] [--author "..."] [--json]
+               Append, edit, or delete a research finding, test verification, or note in ticket history.
 
   ${colors.bold}link${colors.reset}        <sourceId> <relation> <targetId> [--author "..."] [--json]
                Establish a bi-directional link between two tickets (within or across projects).
@@ -460,6 +460,57 @@ function parseCreateLinkSpecs(
     }
   }
   return specs.length > 0 ? specs : undefined;
+}
+
+function formatCompactCliMutationTicket(
+  ticket: any,
+  options: {
+    includePlan?: boolean;
+    includeDetails?: boolean;
+    includeContent?: boolean;
+    includeRaw?: boolean;
+  } = {}
+): Record<string, any> {
+  if (!ticket || typeof ticket !== 'object' || !ticket.meta) return ticket;
+  const includeContent = Boolean(options.includeContent);
+  const includePlan = Boolean(options.includePlan || includeContent);
+  const includeRaw = Boolean(options.includeRaw);
+  const includeDetails = Boolean(options.includeDetails || includeContent || includeRaw);
+
+  const hasPlan = Boolean(ticket.planMarkdown && String(ticket.planMarkdown).trim().length > 0);
+  const { links: _ml, lease: _mle, ...cleanMeta } = ticket.meta;
+  const cleanDescriptor = ticket.projectDescriptor
+    ? (() => {
+        const { colors: _c, ...rest } = ticket.projectDescriptor;
+        return rest;
+      })()
+    : undefined;
+
+  let detailOut: any;
+  if (includeDetails && ticket.detail) {
+    if (includeRaw) {
+      detailOut = ticket.detail;
+    } else {
+      const { raw: _r, ...rest } = ticket.detail;
+      detailOut = rest;
+    }
+  } else if (includeRaw && ticket.detail?.raw !== undefined) {
+    detailOut = { raw: ticket.detail.raw };
+  }
+
+  return {
+    meta: cleanMeta,
+    links: ticket.links || [],
+    isBlocked: Boolean(ticket.isBlocked),
+    sha1: ticket.sha1 || ticket.meta.sha1,
+    lastHash: ticket.lastHash || ticket.sha1 || ticket.meta.sha1,
+    hasPlan,
+    lease: ticket.lease ?? null,
+    ...(cleanDescriptor ? { projectDescriptor: cleanDescriptor } : {}),
+    ...(detailOut !== undefined ? { detail: detailOut } : {}),
+    ...(includePlan ? { planMarkdown: ticket.planMarkdown ?? null } : {}),
+    ...(includeDetails ? { comments: ticket.comments || [] } : {}),
+  };
 }
 
 async function main(): Promise<void> {
@@ -2078,16 +2129,115 @@ async function main(): Promise<void> {
           updates.plan = planMarkdown;
         }
 
-        if (Object.keys(updates).length === 0) {
+        const inlineCommentArg = (flags['comment'] ?? flags['notes'] ?? flags['note']) as
+          | string
+          | undefined;
+        const updateLinkSpecs = parseCreateLinkSpecs(multiFlags, flags);
+
+        if (Object.keys(updates).length === 0 && !inlineCommentArg && !updateLinkSpecs) {
           console.error(`${colors.red}Error: No update fields specified for Ticket #${lookupKey}${colors.reset}`);
           process.exit(1);
         }
-        const updated = await storage.updateTicket(lookupKey, updates, lastHash);
-        await refreshCliSnapshotAfterMutation(storage, discovered, [
-          updated.projectDescriptor?.code || updated.meta.project || projectFlag || discovered.config?.projectCode,
-        ]);
+
+        let updated =
+          Object.keys(updates).length > 0
+            ? await storage.updateTicket(lookupKey, updates, lastHash)
+            : await storage.getTicket(lookupKey);
+        if (!updated) {
+          console.error(`${colors.red}Error: Ticket #${lookupKey} not found.${colors.reset}`);
+          process.exit(1);
+        }
+
+        const affectedProjects = new Set<string>();
+        const primaryProj =
+          updated.projectDescriptor?.code ||
+          updated.meta.project ||
+          projectFlag ||
+          discovered.config?.projectCode;
+        if (primaryProj) affectedProjects.add(primaryProj);
+
+        if (inlineCommentArg && String(inlineCommentArg).trim()) {
+          const author =
+            (flags['author'] as string) ||
+            (flags['by'] as string) ||
+            discovered.config?.defaultAuthor ||
+            'User';
+          await storage.addComment(lookupKey, {
+            author,
+            text: normalizeCliMultiline(String(inlineCommentArg)),
+          });
+        }
+
+        if (updateLinkSpecs && updateLinkSpecs.length > 0) {
+          const author =
+            (flags['author'] as string) ||
+            (flags['by'] as string) ||
+            discovered.config?.defaultAuthor ||
+            'User';
+          const byRelation = new Map<TicketLinkRelation, string[]>();
+          for (const spec of updateLinkSpecs) {
+            if (!byRelation.has(spec.relation)) byRelation.set(spec.relation, []);
+            byRelation.get(spec.relation)!.push(spec.targetTicketId);
+          }
+          for (const [rel, tIds] of byRelation.entries()) {
+            const linkRes = storage.addTicketLinks
+              ? await storage.addTicketLinks(lookupKey, rel, tIds, { author, project: primaryProj })
+              : await (async () => {
+                  const targets = [];
+                  let lastSrc!: any;
+                  for (const tid of tIds) {
+                    const r = await storage.addTicketLink(lookupKey, rel, tid, {
+                      author,
+                      project: primaryProj,
+                    });
+                    lastSrc = r.source;
+                    if (r.target) targets.push(r.target);
+                  }
+                  return { source: lastSrc, targets };
+                })();
+            for (const t of linkRes.targets) {
+              const tProj = t?.projectDescriptor?.code || t?.meta?.project;
+              if (tProj) affectedProjects.add(tProj);
+            }
+          }
+        }
+
+        if (inlineCommentArg || (updateLinkSpecs && updateLinkSpecs.length > 0)) {
+          updated = (await storage.getTicket(lookupKey)) || updated;
+        }
+
+        await refreshCliSnapshotAfterMutation(storage, discovered, Array.from(affectedProjects));
+
+        const detailModified =
+          flags['summary'] !== undefined ||
+          detailMarkdown !== undefined;
+        const includePlan = Boolean(
+          flags['include-plan'] || flags['includePlan'] || flags['include-plans'] || flags['includePlans']
+        );
+        const includeDetails = Boolean(
+          detailModified ||
+            inlineCommentArg !== undefined ||
+            flags['include-details'] ||
+            flags['includeDetails']
+        );
+        const includeContent = Boolean(
+          flags['include-content'] || flags['includeContent'] || flags['full']
+        );
+        const includeRaw = Boolean(flags['include-raw'] || flags['includeRaw'] || flags['raw']);
+
         if (isJson) {
-          console.log(JSON.stringify(updated, null, 2));
+          console.log(
+            JSON.stringify(
+              formatCompactCliMutationTicket(updated, {
+                includePlan,
+                includeDetails,
+                includeContent,
+                includeRaw,
+              }),
+              null,
+              2
+            )
+          );
         } else {
           console.log(`${colors.green}✔ Updated Ticket #${lookupKey}: ${updated.meta.title} (Status: ${updated.meta.status}${updated.meta.priority ? `, Priority: ${updated.meta.priority}` : ''}${updated.meta.milestone ? `, Milestone: ${updated.meta.milestone}` : ''}, SHA-1: ${updated.sha1?.slice(0, 8)})${colors.reset}`);
         }
@@ -2310,12 +2460,125 @@ async function main(): Promise<void> {
       }
 
       case 'comment': {
+        const firstPosLower = (positionals[0] || '').toLowerCase();
+        const projectFlag = flags['project'] as string;
+
+        if (firstPosLower === 'delete' || firstPosLower === 'rm' || firstPosLower === 'remove') {
+          const rawTicket = positionals[1];
+          const commentId = ((flags['comment-id'] ?? flags['commentId']) as string) || positionals[2];
+          if (!rawTicket || !commentId) {
+            console.error(
+              `${colors.red}Error: Ticket ID and commentId are required (e.g. ese comment delete Core-12 <commentId>)${colors.reset}`
+            );
+            process.exit(1);
+          }
+          const lookupKey =
+            projectFlag && /^\d+$/.test(rawTicket) ? `${projectFlag}-${rawTicket}` : rawTicket;
+          const deletedRes = await storage.deleteComment(lookupKey, String(commentId));
+          const afterTicket = await storage.getTicket(lookupKey);
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            afterTicket?.projectDescriptor?.code ||
+              afterTicket?.meta?.project ||
+              projectFlag ||
+              discovered.config?.projectCode,
+          ]);
+          if (isJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  success: true,
+                  ticketId: lookupKey,
+                  ...deletedRes,
+                  sha1: afterTicket?.sha1 || afterTicket?.meta?.sha1,
+                },
+                null,
+                2
+              )
+            );
+          } else {
+            console.log(
+              `${colors.green}✔ Deleted comment ${deletedRes.commentId} on Ticket #${lookupKey}${colors.reset}`
+            );
+          }
+          return;
+        }
+
+        if (firstPosLower === 'edit' || firstPosLower === 'update') {
+          const rawTicket = positionals[1];
+          const explicitCommentId = (flags['comment-id'] ?? flags['commentId']) as string | undefined;
+          const commentId = explicitCommentId || positionals[2];
+          if (!rawTicket || !commentId) {
+            console.error(
+              `${colors.red}Error: Ticket ID and commentId are required (e.g. ese comment edit Core-12 <commentId> "Updated note")${colors.reset}`
+            );
+            process.exit(1);
+          }
+          const lookupKey =
+            projectFlag && /^\d+$/.test(rawTicket) ? `${projectFlag}-${rawTicket}` : rawTicket;
+
+          let editText: string | undefined;
+          const filePath = flags['file'] as string | undefined;
+          if (filePath) {
+            const resolvedPath = resolveCliFilePath(filePath);
+            if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+              console.error(`${colors.red}Error: File not found: ${filePath}${colors.reset}`);
+              process.exit(1);
+            }
+            editText = fs.readFileSync(resolvedPath, 'utf-8');
+          } else {
+            const textStartIdx = explicitCommentId ? 2 : 3;
+            const positionalText = positionals.slice(textStartIdx).join(' ').trim();
+            const rawText =
+              ((flags['text'] ?? flags['content'] ?? flags['comment'] ?? flags['message']) as string) ||
+              (positionalText || undefined);
+            editText = rawText ? normalizeCliMultiline(rawText) : undefined;
+          }
+
+          if (!editText || !editText.trim()) {
+            console.error(
+              `${colors.red}Error: Updated comment text or --file is required (e.g. ese comment edit Core-12 <commentId> "Updated note")${colors.reset}`
+            );
+            process.exit(1);
+          }
+
+          const authorFlag = flags['author'] as string | undefined;
+          const updatedComment = await storage.updateComment(
+            lookupKey,
+            String(commentId),
+            editText,
+            authorFlag ? { author: authorFlag } : undefined
+          );
+          const afterTicket = await storage.getTicket(lookupKey);
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            afterTicket?.projectDescriptor?.code ||
+              afterTicket?.meta?.project ||
+              projectFlag ||
+              discovered.config?.projectCode,
+          ]);
+          if (isJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  ...updatedComment,
+                  sha1: afterTicket?.sha1 || afterTicket?.meta?.sha1,
+                },
+                null,
+                2
+              )
+            );
+          } else {
+            console.log(
+              `${colors.green}✔ Updated comment ${updatedComment.id} on Ticket #${lookupKey}${colors.reset}`
+            );
+          }
+          return;
+        }
+
         const idStr = positionals[0];
         if (!idStr) {
           console.error(`${colors.red}Error: Ticket ID is required (e.g. ese comment 12 --text "..." or ese comment Core-12)${colors.reset}`);
           process.exit(1);
         }
-        const projectFlag = flags['project'] as string;
         const lookupKey = projectFlag && /^\d+$/.test(idStr) ? `${projectFlag}-${idStr}` : idStr;
 
         let text: string | undefined;
@@ -2595,12 +2858,21 @@ async function main(): Promise<void> {
         ]);
 
         if (isJson) {
+          const includeFull = Boolean(
+            flags['include-content'] || flags['includeContent'] || flags['full']
+          );
+          const fmt = (t: any) =>
+            t
+              ? includeFull
+                ? t
+                : formatCompactCliMutationTicket(t, { includeContent: false })
+              : null;
           console.log(
             JSON.stringify(
               {
-                source: batchRes.source,
-                target: batchRes.targets[0] ?? null,
-                targets: batchRes.targets,
+                source: fmt(batchRes.source),
+                target: fmt(batchRes.targets[0] ?? null),
+                targets: batchRes.targets.map((t) => fmt(t)),
                 sourceSha1: batchRes.source.sha1,
                 targetSha1: batchRes.targets[0]?.sha1,
               },
@@ -2692,12 +2964,21 @@ async function main(): Promise<void> {
         ]);
 
         if (isJson) {
+          const includeFull = Boolean(
+            flags['include-content'] || flags['includeContent'] || flags['full']
+          );
+          const fmt = (t: any) =>
+            t
+              ? includeFull
+                ? t
+                : formatCompactCliMutationTicket(t, { includeContent: false })
+              : null;
           console.log(
             JSON.stringify(
               {
-                source: batchRes.source,
-                target: batchRes.targets[0] ?? null,
-                targets: batchRes.targets,
+                source: fmt(batchRes.source),
+                target: fmt(batchRes.targets[0] ?? null),
+                targets: batchRes.targets.map((t) => fmt(t)),
                 sourceSha1: batchRes.source.sha1,
                 targetSha1: batchRes.targets[0]?.sha1,
               },
@@ -2941,7 +3222,8 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     if (err instanceof EsedreAuthorizationError || err.name === 'EsedreAuthorizationError') {
-      console.error(`${colors.red}Access Denied: ${err.message}${colors.reset}`);
+      const cleanAuthMsg = String(err.message || '').replace(/^Access Denied:\s*/i, '');
+      console.error(`${colors.red}Access Denied: ${cleanAuthMsg}${colors.reset}`);
       process.exit(1);
     }
     if (err instanceof EsedreVersionError || err.name === 'EsedreVersionError') {

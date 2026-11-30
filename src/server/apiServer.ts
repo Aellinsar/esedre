@@ -871,6 +871,45 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           return true;
         }
 
+        if (pathname === '/api/planning/update-comment') {
+          const { ticketId, commentId, text, author } = body || {};
+          if (!ticketId || !commentId || text === undefined) {
+            sendJson(res, 400, { error: 'ticketId, commentId, and text are required.' });
+            return true;
+          }
+          invalidateApiCache();
+          const updatedComment = await reqStorage.updateComment(
+            ticketId,
+            String(commentId),
+            String(text),
+            author ? { author: String(author) } : undefined
+          );
+          const ticket = await reqStorage.getTicket(ticketId);
+          sendJson(res, 200, {
+            success: true,
+            comment: updatedComment,
+            comments: ticket?.comments || [],
+          });
+          return true;
+        }
+
+        if (pathname === '/api/planning/delete-comment') {
+          const { ticketId, commentId } = body || {};
+          if (!ticketId || !commentId) {
+            sendJson(res, 400, { error: 'ticketId and commentId are required.' });
+            return true;
+          }
+          invalidateApiCache();
+          const deletedRes = await reqStorage.deleteComment(ticketId, String(commentId));
+          const ticket = await reqStorage.getTicket(ticketId);
+          sendJson(res, 200, {
+            success: true,
+            ...deletedRes,
+            comments: ticket?.comments || [],
+          });
+          return true;
+        }
+
         if (pathname === '/api/planning/update-meta') {
           const { ticketId, updates, lastHash, force } = body;
           if (!ticketId) {

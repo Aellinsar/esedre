@@ -247,6 +247,40 @@ export function normalizeDashesAndMojibake(val: any): any {
     .replace(/[\u2012\u2013\u2014\u2015\u2212]/g, '-');
 }
 
+/**
+ * Normalizes accidental double-escaped `\\n` / `\\r\\n` sequences in single-line
+ * MCP or storage markdown/comment inputs (where zero real `\n` characters exist),
+ * while preserving inline/fenced backtick code spans and Windows backslash paths.
+ */
+export function normalizeEscapedMultiline(val: string): string {
+  const cleaned = normalizeDashesAndMojibake(val).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (cleaned.includes('\n')) {
+    return cleaned;
+  }
+  if (!cleaned.includes('\\n') && !cleaned.includes('\\r\\n')) {
+    return cleaned;
+  }
+
+  const segments = cleaned.split(/(```[\s\S]*?```|`[^`]*`)/g);
+  return segments
+    .map((seg, idx) => {
+      // Odd indices are fenced or inline backtick code spans; keep literal \n intact
+      if (idx % 2 === 1) return seg;
+
+      const unescapedStructural = seg
+        .replace(/\\r\\n/g, '\n')
+        .replace(/\\n\\n/g, '\n\n')
+        .replace(/\\n(?=\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```|\|))/g, '\n')
+        .replace(/(^|[^\s.\\])([.!?;\)\]"'])\s*\\n/g, '$1$2\n');
+
+      if (/[A-Za-z]:\\|\.\\|\.\.\\/.test(unescapedStructural)) {
+        return unescapedStructural;
+      }
+      return unescapedStructural.replace(/\\n/g, '\n');
+    })
+    .join('');
+}
+
 export function normalizeTicketFields(ticket: EsedreTicket): EsedreTicket {
   if (!ticket) return ticket;
   if (ticket.meta) {

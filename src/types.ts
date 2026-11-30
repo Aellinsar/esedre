@@ -210,6 +210,7 @@ export interface TicketComment {
   timestamp: string;
   author: string;
   text: string;
+  editedAt?: string;
 }
 
 export interface TicketDetail {
@@ -415,6 +416,8 @@ export type SyncMutationAction =
   | 'move-ticket'
   | 'save-plan'
   | 'add-comment'
+  | 'update-comment'
+  | 'delete-comment'
   | 'link-ticket'
   | 'unlink-ticket'
   | 'create-milestone'

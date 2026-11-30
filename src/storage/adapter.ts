@@ -123,6 +123,16 @@ export interface StorageAdapter {
   getPlan(id: number | string): Promise<string | null>;
   savePlan(id: number | string, planMarkdown: string, lastHash?: string): Promise<void>;
   addComment(id: number | string, comment: { author: string; text: string }): Promise<TicketComment>;
+  updateComment(
+    id: number | string,
+    commentId: string,
+    text: string,
+    options?: { author?: string }
+  ): Promise<TicketComment>;
+  deleteComment(
+    id: number | string,
+    commentId: string
+  ): Promise<{ deleted: boolean; commentId: string; removedComment?: TicketComment }>;
   addTicketLink(
     sourceId: number | string,
     relation: TicketLinkRelation,

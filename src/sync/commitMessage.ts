@@ -82,6 +82,12 @@ function coalesceEventsForAnchor(anchor: string, events: SyncMutationEvent[]): s
     if (actions.has('add-comment')) {
       return 'Add comment on ticket';
     }
+    if (actions.has('update-comment')) {
+      return 'Update comment on ticket';
+    }
+    if (actions.has('delete-comment')) {
+      return 'Delete comment on ticket';
+    }
     if (actions.has('link-ticket')) {
       const target = events.find((e) => e.targetKey)?.targetKey?.replace(/^#/, '');
       return target ? `Link ticket to #${ sanitizeCommitText(target) }` : 'Link ticket';
@@ -156,7 +162,10 @@ function inferEntriesFromStagedFiles(stagedFiles: string[], existingAnchors: Set
       summary = 'Save implementation plan';
     } else if (files.size === 1 && files.has('comments.json')) {
       summary = 'Add comment on ticket';
-    } else if (files.size === 1 && files.has('inline-comments.json')) {
+    } else if (
+      files.size === 1 &&
+      (files.has('inline-comments.json') || files.has('inline_comments.json'))
+    ) {
       summary = 'Add inline review comment on ticket';
     } else if (files.size === 1 && files.has('answers.json')) {
       summary = 'Save question answers on ticket';
