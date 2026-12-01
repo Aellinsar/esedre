@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-01
+
 ### Added
 - **Attach Git Commit, Pull Request & Branch Provenance Links to Tickets (Ticket #131)**:
   - Added optional durable `branch` (`string`), `commits` (`TicketCommitRef[]`), and `prs` (`TicketPullRequestRef[]`) provenance metadata on ticket `meta.json` and project-level `repoUrl` (`ese project set <code> --repo <url|none>` and Project Settings modal in the Web UI).
