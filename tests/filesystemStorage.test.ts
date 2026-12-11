@@ -107,6 +107,14 @@ describe('FilesystemStorageAdapter', () => {
 
     const retrievedPlan = await adapter.getPlan(created.meta.id);
     expect(retrievedPlan).toBe(planContent);
+
+    // Validation checks (Ticket #81)
+    await expect(adapter.savePlan(created.meta.id, undefined as any)).rejects.toThrow(
+      'Plan markdown content is required and must be a string'
+    );
+    await expect(adapter.savePlan(created.meta.id, null as any)).rejects.toThrow(
+      'Plan markdown content is required and must be a string'
+    );
   });
 
   it('appends and lists comments with timestamps and authors', async () => {
@@ -586,4 +594,314 @@ describe('FilesystemStorageAdapter', () => {
     expect(updated.detail?.raw).not.toContain('- **Complexity**: Low\n');
     expect(updated.detail?.raw).not.toContain('1.0 - 2.0 hours');
   });
+
+  it('preserves existing estimatedEffort and never writes literal undefined when omitted in updateTicket (Ticket #82)', async () => {
+    const ticket = await adapter.createTicket({
+      title: 'Effort Preservation Test',
+      category: 'Feature',
+      projectCode: 'Core',
+      estimatedEffort: '2.0 - 3.5 hours',
+      detailMarkdown: [
+        '# Ticket #1: Effort Preservation Test',
+        '**Category**: Feature  ',
+        '**Complexity**: Medium  ',
+        '**Estimated Effort**: 2.0 - 3.5 hours  ',
+        '',
+        '### Summary',
+        'Initial specification summary.',
+      ].join('\n'),
+    });
+
+    expect(ticket.meta.estimatedEffort).toBe('2.0 - 3.5 hours');
+    expect(ticket.detail?.estimatedEffort).toBe('2.0 - 3.5 hours');
+
+    // Update only detail without passing estimatedEffort
+    const updated = await adapter.updateTicket(ticket.meta.id, {
+      detailMarkdown: [
+        '# Ticket #1: Effort Preservation Test',
+        '**Category**: Feature  ',
+        '**Complexity**: Medium  ',
+        '**Estimated Effort**: 2.0 - 3.5 hours  ',
+        '',
+        '### Summary',
+        'Updated summary without specifying effort in updates payload.',
+      ].join('\n'),
+    });
+
+    expect(updated.meta.estimatedEffort).toBe('2.0 - 3.5 hours');
+    expect(updated.detail?.estimatedEffort).toBe('2.0 - 3.5 hours');
+    expect(updated.detail?.raw).not.toContain('undefined');
+    expect(updated.detail?.raw).toContain('**Estimated Effort**: 2.0 - 3.5 hours');
+  });
+
+  it('supports simultaneous implementation plan attachment in createTicket and updateTicket (Ticket #80)', async () => {
+    // 1. Create ticket with initial planMarkdown
+    const ticket = await adapter.createTicket({
+      title: 'Ticket with Atomic Plan',
+      category: 'Feature',
+      projectCode: 'Core',
+      summary: 'Testing simultaneous plan creation',
+      planMarkdown: '# Architecture Plan\n- Step 1: Initialize database\n- Step 2: Configure routes',
+    });
+
+    expect(ticket.planMarkdown).toBeDefined();
+    expect(ticket.planMarkdown).toContain('# Architecture Plan');
+    const plan = await adapter.getPlan(ticket.meta.id);
+    expect(plan).toContain('# Architecture Plan');
+    expect(plan).toContain('Step 1: Initialize database');
+
+    // 2. Update ticket and plan simultaneously
+    const updated = await adapter.updateTicket(ticket.meta.id, {
+      status: 'In Development',
+      planMarkdown: '# Updated Architecture Plan\n- Step 1: Completed\n- Step 2: In progress\n- Step 3: Deployment',
+    });
+
+    expect(updated.meta.status).toBe('In Development');
+    expect(updated.planMarkdown).toBeDefined();
+    expect(updated.planMarkdown).toContain('# Updated Architecture Plan');
+    const updatedPlan = await adapter.getPlan(ticket.meta.id);
+    expect(updatedPlan).toContain('# Updated Architecture Plan');
+    expect(updatedPlan).toContain('Step 3: Deployment');
+  });
+
+  it('prewarms ticket cache in chunks and reconciles concurrent CLI/disk mutations during prewarm (Ticket #88)', async () => {
+    await adapter.createTicket({
+      title: 'Prewarm Ticket One',
+      projectCode: 'Core',
+      summary: 'Initial summary one',
+    });
+    await adapter.createTicket({
+      title: 'Prewarm Ticket Two',
+      projectCode: 'Core',
+      summary: 'Initial summary two',
+    });
+    await adapter.createTicket({
+      title: 'Prewarm Ticket Three',
+      projectCode: 'Core',
+      summary: 'Initial summary three',
+    });
+
+    // Fresh adapter instance simulating daemon startup with cold cache
+    const daemonAdapter = new FilesystemStorageAdapter(tempDir);
+    // Separate adapter instance simulating an external CLI process mutating disk during pre-warming
+    const cliAdapter = new FilesystemStorageAdapter(tempDir);
+
+    let mutatedMidPrewarm = false;
+    await daemonAdapter.prewarmCache({
+      chunkSize: 1,
+      onChunkYield: async (processedCount) => {
+        if (processedCount === 1 && !mutatedMidPrewarm) {
+          mutatedMidPrewarm = true;
+          // Ticket #1 was already scanned in chunk 1; mutate it via CLI adapter while prewarm is scanning chunk 2/3
+          await cliAdapter.updateTicket(1, {
+            title: 'CLI Mutated During Prewarm',
+            status: 'In Development',
+            detail: '# Ticket #1: CLI Mutated During Prewarm\n\n### Summary\nUpdated by CLI mid-prewarm.',
+          });
+        }
+      },
+    });
+
+    expect(mutatedMidPrewarm).toBe(true);
+    const t1 = await daemonAdapter.getTicket(1);
+    expect(t1?.meta.title).toBe('CLI Mutated During Prewarm');
+    expect(t1?.meta.status).toBe('In Development');
+    expect(t1?.detail?.summary).toBe('Updated by CLI mid-prewarm.');
+
+    const allTickets = await daemonAdapter.listTickets();
+    const listedT1 = allTickets.find((t) => t.meta.id === 1);
+    expect(listedT1?.meta.title).toBe('CLI Mutated During Prewarm');
+    expect(listedT1?.meta.status).toBe('In Development');
+
+    daemonAdapter.closeWatchers();
+  });
+
+  it('parses overview paragraph directly under # Title without retaining Summary to be defined placeholder and supports summary in updateTicket (Ticket #94)', async () => {
+    const created = await adapter.createTicket({
+      title: 'Placeholder Summary Ticket',
+      type: 'Feature',
+      projectCode: 'Core',
+    });
+    expect(created.detail?.summary).toBe('Summary to be defined.');
+
+    const updatedFromDoc = await adapter.updateTicket(created.meta.id, {
+      detail: [
+        '# Ticket #1: Placeholder Summary Ticket',
+        '',
+        'Overview paragraph placed directly beneath the H1 title without a Summary heading.',
+        '',
+        '### Feature Breakdown',
+        '1. Parse preamble paragraph cleanly.',
+        '2. Strip placeholder summary text.',
+      ].join('\n'),
+    });
+
+    expect(updatedFromDoc.detail?.summary).toBe(
+      'Overview paragraph placed directly beneath the H1 title without a Summary heading.'
+    );
+    expect(updatedFromDoc.detail?.summary).not.toContain('Summary to be defined.');
+    expect(updatedFromDoc.detail?.raw).not.toContain('Summary to be defined.');
+    expect(updatedFromDoc.detail?.breakdown).toEqual([
+      'Parse preamble paragraph cleanly.',
+      'Strip placeholder summary text.',
+    ]);
+
+    const updatedViaFlag = await adapter.updateTicket(created.meta.id, {
+      summary: 'Direct summary updated via --summary flag.',
+    });
+    expect(updatedViaFlag.detail?.summary).toBe('Direct summary updated via --summary flag.');
+    expect(updatedViaFlag.detail?.raw).toContain('### Summary\nDirect summary updated via --summary flag.');
+    expect(updatedViaFlag.detail?.breakdown).toEqual([
+      'Parse preamble paragraph cleanly.',
+      'Strip placeholder summary text.',
+    ]);
+
+    const ticketDetailPath = path.join(tempDir, 'src', 'data', 'planning', 'tickets', '1', 'detail.md');
+    fs.writeFileSync(
+      ticketDetailPath,
+      [
+        '# Ticket #1: Placeholder Summary Ticket',
+        '**Type**: Feature  ',
+        '**Complexity**: Medium  ',
+        '**Estimated Effort**: 2.0 - 4.0 hours  ',
+        '',
+        '### Summary',
+        'Summary to be defined.',
+        'Recovered real summary paragraph after placeholder.',
+      ].join('\n'),
+      'utf-8'
+    );
+    const freshAdapter = new FilesystemStorageAdapter(tempDir);
+    const reread = await freshAdapter.getTicket(1);
+    expect(reread?.detail?.summary).toBe('Recovered real summary paragraph after placeholder.');
+    freshAdapter.closeWatchers();
+
+    // Ticket #102: Fallback heading aliases (Problem, Proposed Solution, Root Cause, non-canonical ## sections, and prose paragraphs)
+    const ideaTicket = await adapter.createTicket({
+      title: 'Idea With Problem And Proposed Solution',
+      type: 'Idea',
+      projectCode: 'Core',
+      detail: [
+        '## Problem',
+        'Calling createTicket with custom headings previously returned empty breakdown arrays.',
+        '',
+        '## Proposed Solution',
+        '- Support fallback heading aliases for Summary, Breakdown, and Technical Details.',
+        '- Preserve custom non-canonical sections in breakdown.',
+        '',
+        '## Root Cause',
+        'Parser regex only matched exact canonical heading strings.',
+      ].join('\n'),
+    });
+
+    expect(ideaTicket.detail?.summary).toBe(
+      'Calling createTicket with custom headings previously returned empty breakdown arrays.'
+    );
+    expect(ideaTicket.detail?.breakdown).toEqual([
+      'Support fallback heading aliases for Summary, Breakdown, and Technical Details.',
+      'Preserve custom non-canonical sections in breakdown.',
+    ]);
+    expect(ideaTicket.detail?.technicalDetails).toEqual([
+      'Parser regex only matched exact canonical heading strings.',
+    ]);
+
+    const bugTicketCustom = await adapter.updateTicket(ideaTicket.meta.id, {
+      type: 'Bug',
+      summary: 'Explicit concise bug summary.',
+      detail: [
+        '## Problem',
+        'Detailed symptom when authoring Bug tickets.',
+        '',
+        '## Steps to Reproduce',
+        '1. Call esedre_create_ticket with custom headings.',
+        '2. Inspect returned detail.breakdown array.',
+        '',
+        '## Proposed Fix',
+        'Extract prose and list items from fallback and non-canonical headings.',
+        '',
+        '## User Impact',
+        '- Prevents silent section drops in MCP responses.',
+      ].join('\n'),
+    });
+
+    expect(bugTicketCustom.detail?.summary).toBe('Explicit concise bug summary.');
+    expect(bugTicketCustom.detail?.breakdown).toEqual([
+      '**Problem**: Detailed symptom when authoring Bug tickets.',
+      'Call esedre_create_ticket with custom headings.',
+      'Inspect returned detail.breakdown array.',
+      'Extract prose and list items from fallback and non-canonical headings.',
+      'Prevents silent section drops in MCP responses.',
+    ]);
+  });
+
+  it('preserves explicit ### Summary in detail markdown over shorter summary parameter and emits **Type**: header label (Ticket #116)', async () => {
+    const multiParagraphSummary = [
+      'First paragraph of detailed multi-paragraph summary inside detail.md.',
+      '',
+      'Second paragraph explaining root cause and edge cases in full detail.',
+    ].join('\n');
+
+    // 1. createTicket with both summary and detail containing its own ### Summary block
+    const created = await adapter.createTicket({
+      title: 'Sleep-232 Summary Precedence Repro',
+      type: 'Bug',
+      projectCode: 'Core',
+      priority: 'High',
+      summary: 'Short one-liner summary passed via summary param.',
+      detail: [
+        '### Summary',
+        multiParagraphSummary,
+        '',
+        '### Fix Breakdown',
+        '1. Preserve multi-paragraph `### Summary` block in `detail.md`.',
+        '2. Emit `**Type**:` instead of `**Category**:` on line 2.',
+      ].join('\n'),
+    });
+
+    expect(created.detail?.summary).toBe(multiParagraphSummary);
+    expect(created.detail?.raw).toContain('**Type**: Bug  \n');
+    expect(created.detail?.raw).not.toMatch(/^\*\*Category\*\*:/m);
+    expect(created.detail?.raw).toContain(multiParagraphSummary);
+    expect(created.detail?.raw).not.toContain('Short one-liner summary passed via summary param.');
+
+    // 2. createTicket without detail still emits **Type**: and uses summary parameter
+    const simpleTicket = await adapter.createTicket({
+      title: 'Simple Summary Ticket',
+      type: 'Tools',
+      projectCode: 'Core',
+      summary: 'Concise summary when detail is omitted.',
+    });
+    expect(simpleTicket.detail?.summary).toBe('Concise summary when detail is omitted.');
+    expect(simpleTicket.detail?.raw).toContain('**Type**: Tools  \n');
+    expect(simpleTicket.detail?.raw).not.toContain('**Category**:');
+
+    // 3. updateTicket with both summary and detail containing its own ### Summary block preserves the detail's ### Summary
+    const updatedWithBoth = await adapter.updateTicket(simpleTicket.meta.id, {
+      summary: 'Short summary param on update.',
+      detail: [
+        '# Ticket #2: Simple Summary Ticket',
+        '**Category**: Tools  ',
+        '',
+        '### Summary',
+        'Rich updated summary authored directly inside detail markdown.',
+        '',
+        '### Task Breakdown',
+        '1. Verify full-document detail path.',
+      ].join('\n'),
+    });
+    expect(updatedWithBoth.detail?.summary).toBe(
+      'Rich updated summary authored directly inside detail markdown.'
+    );
+    expect(updatedWithBoth.detail?.raw).toContain('**Type**: Tools');
+    expect(updatedWithBoth.detail?.raw).not.toContain('**Category**:');
+
+    // 4. Standalone summary update (without detail) still updates ### Summary in detail.md
+    const updatedStandaloneSummary = await adapter.updateTicket(simpleTicket.meta.id, {
+      summary: 'Standalone summary update replaces the existing summary section.',
+    });
+    expect(updatedStandaloneSummary.detail?.summary).toBe(
+      'Standalone summary update replaces the existing summary section.'
+    );
+  });
 });
+

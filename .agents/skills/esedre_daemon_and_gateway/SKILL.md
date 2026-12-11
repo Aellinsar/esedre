@@ -20,8 +20,8 @@ ese start [--port 5674] [--quiet] [--json]
 # Run foreground server directly in terminal (blocks terminal, Ctrl+C to stop)
 ese start -f [--port 5674]  # or: ese start --foreground
 
-# Check health, uptime, and active project topology
-ese status [--port 5674] [--json]
+# Check health, uptime, and active project topology (local or configured remote server.host)
+ese status [--port 5674] [--host <url>] [--json]
 
 # Tail or view recent server logs
 ese logs [--lines <n>]
@@ -39,8 +39,10 @@ The unified gateway at port `5674` coordinates two internal sub-services:
 | Service | Port | Path | Purpose |
 |---|---|---|---|
 | **Gateway Proxy** | `5674` | `/` $\rightarrow$ `/app/` | Single public entry point for web browsers, reverse proxies, and tunnels |
-| **Web UI Server** | `5675` | `/app` | Serves compiled React 19 UI bundle from `dist/web/` |
-| **REST API Server** | `5676` | `/api` | JSON endpoints for ticket inspection, bulk hydration (`/api/planning/all`), leases (`/api/planning/leases`), persistence (`/api/planning/answers`, `/api/planning/details`, `/api/planning/inline-comments`, `/api/planning/upload-attachment`, `/api/planning/attachment`), and health pings |
+| **Web UI Server** | `5675` (default) | `/app` | Serves compiled React 19 UI bundle from `dist/web/` |
+| **REST API Server** | `5676` (default) | `/api` | JSON endpoints for ticket inspection, bulk hydration (`/api/planning/all`), leases (`/api/planning/leases`), persistence (`/api/planning/answers`, `/api/planning/details`, `/api/planning/inline-comments`, `/api/planning/upload-attachment`, `/api/planning/attachment`), and health pings |
+
+- **Ephemeral Loopback Fallback (`#Esedre-133`)**: When `ports.ui` / `ports.api` are not explicitly pinned in `esedre.json` or `~/.esedre/config.json`, `startGatewayCluster` tries `gatewayPort + 1` and `gatewayPort + 2` on `127.0.0.1` first, and automatically falls back to OS-assigned ephemeral `127.0.0.1:0` ports if `+1`/`+2` are occupied (`EADDRINUSE`) or exceed `65535`. The external gateway socket waits until both internal listeners finish binding before accepting connections.
 
 ### Routing Logic
 - `GET /` $\rightarrow$ Redirects/rewrites to `/app/`.
@@ -52,13 +54,18 @@ The unified gateway at port `5674` coordinates two internal sub-services:
 1. **Compound ID Uniqueness**:
    - In cross-project or portfolio mode (`project=all`), numeric ticket IDs collide across repositories (e.g. `Profe-1` vs `Esedre-1`). All storage lookup maps, URL anchors, and React keys must use the compound key `${projectCode}-${ticketNumber}`.
    - **DOM Anchor Invariant**: Ticket cards and scroll targets must strictly use `id="feature-card-${projectCode}-${number}"`, never bare `id="feature-card-${number}"`, preventing DOM query collisions and broken jump navigation.
-2. **Prohibition of N+1 Hydration Waterfalls**:
-   - Initial UI load must fetch consolidated state in a single HTTP round-trip via `/api/planning/all`.
+2. **Prohibition of N+1 Hydration Waterfalls & Summary-First Hydration (`#Esedre-88`)**:
+   - Initial UI load and background 10-second polling fetch consolidated lightweight summaries in a single HTTP round-trip via `GET /api/planning/all?summary=1` (with `sinceRevision` / `ETag` `304 Not Modified` short-circuiting when `cacheGeneration` is unchanged).
+   - Full heavy markdown and discussion payloads (`detail`, `planMarkdown`, `comments`, `answers`, `inlineComments`) are fetched on demand via `GET /api/planning/ticket/:id` when a user expands a card or opens a deep link, and cached on the client across summary polls while the ticket's `sha1` is unchanged.
+   - The right-hand card grid progressively mounts cards in batches of 30 (`visibleCardLimit`) via `IntersectionObserver` while the left-hand Table of Contents and search filter operate across 100% of matching tickets immediately.
    - Sequential N+1 client fetches across `getMetas()`, `getTicketDetails()`, `getAnswers()`, `getComments()`, and `getPlanHistory()` on initial mount are strictly forbidden.
-3. **Ticket Lease REST Endpoints**:
+3. **Ticket Lease & Git Sync REST Endpoints**:
    - `GET /api/planning/leases`: Returns active unexpired ticket leases across projects with `remainingSeconds`.
    - `POST /api/planning/leases/claim`: Acquires a ticket lease.
    - `POST /api/planning/leases/release`: Releases an active ticket lease.
+   - `GET /api/planning/sync/status`: Returns `GitSyncStatusReport` across configured data hubs, including `projectModes` (`hub` vs. `in-repo` hands-off) and bounded sync metrics.
+   - `POST /api/planning/sync/config`: Validates and persists global `sync.*` settings (`mode`, `autoCommit`, `autoPush`, `autoPull`, legacy `enabled` / `push`, `remote`, `branch`, `pullOnStart`, `debounceSeconds`, `intervalMinutes`) in `~/.esedre/config.json` and refreshes the daemon background loop.
+   - `POST /api/planning/sync`: Enqueues a debounced sync event (`notifyOnly: true`) or flushes/synchronizes configured data hubs immediately (`results: GitSyncResult[]`).
 
 ---
 
@@ -96,6 +103,7 @@ The filesystem storage adapter automatically polls configuration files (`esedre.
 ## 4. Standalone Mode vs Embedded View & Theme Contract
 
 - **Standalone Mode**: Normal, primary operation of Esedre accessed via its dedicated web UI (`/app`, port 5674). The server is ALWAYS run whenever Esedre is utilized (`ese start`).
+- **Responsive 35% / 65% Default TOC Split (`Esedre-107`)**: On desktop viewports (`>= 768px`), `<PlannedWorkView />` defaults the Table of Contents (TOC) / ticket card split to a responsive **35% / 65% ratio** (`getDefaultTocWidth` clamped to `260px..720px`, with `480px` fallback) so full 48-character ticket titles render cleanly without truncation. Custom dragged widths persist in `dev_plan_toc_width_v2`, and double-clicking the resize handle resets or toggles between the 35% default and compact `320px`.
 - **Embedded View**: Optional embedding of `<PlannedWorkView />` inside a host application (e.g., inside a modal or drawer):
 
 ```tsx

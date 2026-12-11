@@ -1,8 +1,48 @@
-export const CURRENT_ESEDRE_VERSION = '1.3.0';
+export const CURRENT_ESEDRE_VERSION = '2.0.0';
 
 export type TicketType = 'Feature' | 'Platform' | 'Tools' | 'Idea' | 'Bug';
 export type TicketCategory = TicketType; // Back-compat alias
 export type TicketStatus = 'Planned' | 'In Development' | 'Completed' | 'Rejected';
+export type TicketStatusFilter = TicketStatus | 'active' | 'open' | 'closed';
+
+export function isTerminalTicketStatus(status?: string | null): boolean {
+  if (!status || typeof status !== 'string') return false;
+  const norm = status.trim().toLowerCase();
+  return norm === 'completed' || norm === 'complete' || norm === 'rejected';
+}
+
+export function matchesTicketStatusFilter(
+  ticketStatus: string | undefined | null,
+  filterStatus?: string | null
+): boolean {
+  if (!filterStatus || typeof filterStatus !== 'string') return true;
+  const f = filterStatus.trim().toLowerCase();
+  if (!f) return true;
+  const s = (ticketStatus || '').trim().toLowerCase();
+  if (f === 'active' || f === 'open') {
+    return !isTerminalTicketStatus(ticketStatus);
+  }
+  if (f === 'closed') {
+    return isTerminalTicketStatus(ticketStatus);
+  }
+  if (f === 'completed' || f === 'complete') {
+    return s === 'completed' || s === 'complete';
+  }
+  if (
+    f === 'in development' ||
+    f === 'in-development' ||
+    f === 'in_development' ||
+    f === 'in-dev' ||
+    f === 'indev' ||
+    f === 'in progress' ||
+    f === 'in-progress' ||
+    f === 'in_progress'
+  ) {
+    return s === 'in development';
+  }
+  return s === f;
+}
+
 export type TicketPriority = 'Critical' | 'High' | 'Medium' | 'Low';
 
 export interface ProjectDescriptor {
@@ -10,6 +50,7 @@ export interface ProjectDescriptor {
   code: string;
   name: string;
   description: string;
+  repoUrl?: string;
   colors?: {
     name?: string;
     badge?: string;
@@ -19,12 +60,16 @@ export interface ProjectDescriptor {
   techStack?: Record<string, string> | string[];
   groundingRules?: string[];
   guidelinesRef?: string;
+  pinSchemaVersion?: boolean;
+  schemaVersion?: string;
+  esedreVersion?: string;
 }
 
 export interface UpdateProjectInput {
   code: string;
   name?: string;
   description?: string;
+  repoUrl?: string | null;
   colors?: {
     name?: string;
     badge?: string;
@@ -34,6 +79,7 @@ export interface UpdateProjectInput {
   techStack?: Record<string, string> | string[];
   groundingRules?: string[];
   guidelinesRef?: string;
+  pinSchemaVersion?: boolean;
 }
 
 export interface RenameProjectCodeInput {
@@ -78,7 +124,7 @@ export interface CreateMilestoneInput {
 
 export interface UpdateMilestoneInput {
   title?: string;
-  description?: string;
+  description?: string | null;
   status?: MilestoneStatus;
   featureFlag?: string | null;
   targetDate?: string | null;
@@ -122,6 +168,28 @@ export interface EnrichedTicketLink extends TicketLink {
   isBlockedByUncompleted?: boolean;
 }
 
+export interface TicketCommitRef {
+  sha: string;
+  shortSha?: string;
+  url?: string;
+  message?: string;
+  branch?: string;
+  repo?: string;
+  addedAt?: string;
+  addedBy?: string;
+}
+
+export interface TicketPullRequestRef {
+  id: string;
+  number?: number;
+  url?: string;
+  title?: string;
+  repo?: string;
+  state?: 'open' | 'merged' | 'closed';
+  addedAt?: string;
+  addedBy?: string;
+}
+
 export interface TicketMeta {
   id: number;
   title: string;
@@ -141,18 +209,33 @@ export interface TicketMeta {
   featureFlag?: string;
   milestone?: string;
   inheritedFeatureFlag?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
   links?: TicketLink[];
   lease?: TicketLease | null;
   projectId?: number;
   project?: string;
+  schemaVersion?: string;
+  esedreVersion?: string;
   lastHash?: string;
   sha1?: string;
 }
 
-export interface TicketUpdatePayload extends Omit<Partial<TicketMeta>, 'priority'> {
+export interface TicketUpdatePayload
+  extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone' | 'branch' | 'commits' | 'prs'> {
   priority?: TicketPriority | 'none' | null | string;
+  featureFlag?: string | null;
+  milestone?: string | null;
+  branch?: string | null;
+  commits?: Array<string | Partial<TicketCommitRef>> | null;
+  removeCommits?: string[];
+  prs?: Array<string | number | Partial<TicketPullRequestRef>> | null;
+  removePrs?: Array<string | number>;
   detail?: string;
   detailMarkdown?: string;
+  plan?: string | null;
+  planMarkdown?: string | null;
 }
 
 export interface TicketComment {
@@ -160,6 +243,7 @@ export interface TicketComment {
   timestamp: string;
   author: string;
   text: string;
+  editedAt?: string;
 }
 
 export interface TicketDetail {
@@ -175,6 +259,7 @@ export interface TicketDetail {
   breakdown: string[];
   technicalDetails?: string[];
   openQuestions?: string[];
+  hasUnparsedMarkdown?: boolean;
   raw: string;
 }
 
@@ -209,6 +294,8 @@ export interface TicketLease {
   renewedAt: string;
   expiresAt: string;
   ttlMinutes: number;
+  preClaimSha1?: string;
+  claimRevision?: number;
 }
 
 export interface ClaimLeaseInput {
@@ -272,8 +359,175 @@ export class EsedreConflictError extends Error {
     public readonly lastHash: string
   ) {
     super(
-      `Conflict: Ticket #${ticketId} has been modified (current: ${currentHash.slice(0, 8)}, provided lastHash: ${lastHash.slice(0, 8)}). Refresh state and retry.`
+      `Conflict: Ticket #${ticketId} has been modified (current: ${currentHash}, provided lastHash: ${lastHash}). Refresh state and retry.`
     );
     this.name = 'EsedreConflictError';
   }
 }
+
+export type GitSyncMode =
+  | 'off'
+  | 'commit-only'
+  | 'pull-only'
+  | 'push-only'
+  | 'commit-and-pull'
+  | 'commit-and-push';
+
+export interface GitSyncConfig {
+  autoCommit?: boolean;
+  autoPush?: boolean;
+  autoPull?: boolean;
+  mode?: GitSyncMode;
+  enabled?: boolean;
+  remote?: string;
+  branch?: string;
+  push?: boolean;
+  pullOnStart?: boolean;
+  debounceSeconds?: number;
+  intervalMinutes?: number;
+}
+
+export interface ResolvedGitSyncConfig {
+  enabled: boolean;
+  mode: GitSyncMode;
+  autoCommit: boolean;
+  autoPush: boolean;
+  autoPull: boolean;
+  remote: string;
+  branch: string;
+  push: boolean;
+  pullOnStart: boolean;
+  debounceSeconds: number;
+  intervalMinutes: number;
+}
+
+export type MoveMilestoneMode = 'clone' | 'select' | 'keep' | 'clear';
+
+export interface MoveTicketsInput {
+  ticketIds: Array<number | string>;
+  targetProject: string;
+  sourceProject?: string;
+  linkOriginal?: boolean;
+  milestoneMode?: MoveMilestoneMode;
+  milestone?: string | null;
+  author?: string;
+  holder?: string;
+  force?: boolean;
+  lastHash?: string;
+}
+
+export interface MovedTicketEntry {
+  fromKey: string;
+  fromProject: string;
+  fromId: number;
+  toKey: string;
+  toProject: string;
+  toId: number;
+  title: string;
+  linkedOriginal: boolean;
+  milestone?: string;
+  clonedMilestone?: Milestone;
+  migratedLinksCount: number;
+  sourceTicket: EsedreTicket;
+  targetTicket: EsedreTicket;
+}
+
+export interface MoveTicketsResult {
+  success: boolean;
+  targetProject: string;
+  moved: MovedTicketEntry[];
+  clonedMilestones: Milestone[];
+  affectedProjects: string[];
+  warnings: string[];
+}
+
+export type SyncMutationAction =
+  | 'create-ticket'
+  | 'update-ticket'
+  | 'complete-ticket'
+  | 'reject-ticket'
+  | 'move-ticket'
+  | 'save-plan'
+  | 'add-comment'
+  | 'update-comment'
+  | 'delete-comment'
+  | 'link-ticket'
+  | 'unlink-ticket'
+  | 'create-milestone'
+  | 'update-milestone'
+  | 'upgrade-project'
+  | 'update-project';
+
+export interface SyncMutationEvent {
+  hubDir: string;
+  action: SyncMutationAction;
+  project: string;
+  ticketId?: number;
+  ticketKey?: string;
+  title?: string;
+  changedFields?: string[];
+  targetKey?: string;
+  milestoneId?: string | number;
+  timestamp: string;
+}
+
+export type GitSyncStatusState = 'idle' | 'syncing' | 'offline' | 'conflict' | 'error' | 'disabled';
+
+export interface GitSyncHubMetrics {
+  totalSyncs: number;
+  totalCommits: number;
+  totalPulls: number;
+  totalPushes: number;
+  totalConflicts: number;
+  totalErrors: number;
+  lastDurationMs?: number;
+}
+
+export interface GitSyncHubStatus {
+  hubDir: string;
+  enabled: boolean;
+  mode?: GitSyncMode;
+  autoCommit?: boolean;
+  autoPush?: boolean;
+  autoPull?: boolean;
+  remote: string;
+  branch: string;
+  push: boolean;
+  status: GitSyncStatusState;
+  pendingCommits: number;
+  dirtyFilesCount?: number;
+  lastCommitSha?: string;
+  lastCommitMessage?: string;
+  lastSyncedAt?: string;
+  lastError?: string;
+  projects?: string[];
+  metrics?: GitSyncHubMetrics;
+}
+
+export interface ProjectSyncMode {
+  code: string;
+  name: string;
+  storageMode: 'hub' | 'in-repo';
+  hubDir?: string;
+  autoSyncEligible: boolean;
+}
+
+export interface GitSyncResult {
+  hubDir: string;
+  committed: boolean;
+  pulled: boolean;
+  pushed: boolean;
+  commitSha?: string;
+  commitMessage?: string;
+  pendingCommits: number;
+  status: GitSyncStatusState;
+  error?: string;
+}
+
+export interface GitSyncStatusReport {
+  enabled: boolean;
+  config: ResolvedGitSyncConfig;
+  hubs: GitSyncHubStatus[];
+  projectModes?: ProjectSyncMode[];
+}
+

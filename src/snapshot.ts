@@ -1,8 +1,54 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { EsedreTicket, TicketType, TicketCategory, TicketStatus, TicketPriority, Milestone, MilestoneStatus, CURRENT_ESEDRE_VERSION, TicketLink, TicketLease } from './types.js';
+import {
+  EsedreTicket,
+  TicketType,
+  TicketCategory,
+  TicketStatus,
+  TicketPriority,
+  Milestone,
+  MilestoneStatus,
+  CURRENT_ESEDRE_VERSION,
+  TicketLink,
+  TicketCommitRef,
+  TicketPullRequestRef,
+  TicketLease,
+  isTerminalTicketStatus,
+} from './types.js';
 import { StorageAdapter } from './storage/adapter.js';
+
+export interface GenerateSnapshotOptions {
+  includePlans?: boolean;
+  skipDiskWrite?: boolean;
+}
+
+export function getConflictingWorkspaceProjectCode(
+  outputDir: string,
+  targetProjectCode: string
+): string | null {
+  if (!outputDir || !targetProjectCode) return null;
+  const normalizedTarget = targetProjectCode.trim().toLowerCase();
+  const candidates = [
+    path.join(outputDir, '.esedre', 'esedre.json'),
+    path.join(outputDir, 'esedre.json'),
+  ];
+  for (const cfgPath of candidates) {
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const raw = fs.readFileSync(cfgPath, 'utf-8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.projectCode === 'string' && parsed.projectCode.trim()) {
+        const configured = parsed.projectCode.trim();
+        if (configured.toLowerCase() !== normalizedTarget) {
+          return configured;
+        }
+        return null;
+      }
+    } catch {}
+  }
+  return null;
+}
 
 export interface TicketSnapshotEntry {
   id: number;
@@ -19,6 +65,9 @@ export interface TicketSnapshotEntry {
   milestone?: string;
   featureFlag?: string;
   inheritedFeatureFlag?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
   links?: TicketLink[];
   isBlocked?: boolean;
   lease?: TicketLease | null;
@@ -30,7 +79,7 @@ export interface TicketSnapshotEntry {
   updatedAt?: string;
   completedAt?: string;
   revision: number;
-  daysSinceUpdate: number;
+  daysSinceUpdate?: number;
 
   sha1: string;
 }
@@ -77,6 +126,9 @@ export function computeTicketHash(ticket: {
   planMarkdown?: string;
 }): string {
   const hash = crypto.createHash('sha1');
+  const metaBranch = (ticket.meta as any).branch;
+  const metaCommits = (ticket.meta as any).commits;
+  const metaPrs = (ticket.meta as any).prs;
   const payload = JSON.stringify({
     id: ticket.meta.id,
     title: (ticket.meta.title || '').trim(),
@@ -88,11 +140,14 @@ export function computeTicketHash(ticket: {
     project: ticket.meta.project || '',
     milestone: (ticket.meta as any).milestone || '',
     featureFlag: (ticket.meta as any).featureFlag || '',
+    ...(metaBranch ? { branch: metaBranch } : {}),
+    ...(Array.isArray(metaCommits) && metaCommits.length > 0 ? { commits: metaCommits } : {}),
+    ...(Array.isArray(metaPrs) && metaPrs.length > 0 ? { prs: metaPrs } : {}),
     links: (ticket.meta as any).links || [],
     revision: ticket.meta.revision || 1,
     completedAt: ticket.meta.completedAt || '',
-    detailRaw: (ticket.detail?.raw || '').trim(),
-    planMarkdown: (ticket.planMarkdown || '').trim(),
+    detailRaw: (ticket.detail?.raw || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim(),
+    planMarkdown: (ticket.planMarkdown || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim(),
   });
   hash.update(payload, 'utf-8');
   return hash.digest('hex');
@@ -110,16 +165,21 @@ export function verifyTicketHash(currentHash: string, lastHash?: string): boolea
 export async function generateProjectSnapshot(
   storage: StorageAdapter,
   projectCode: string,
-  outputDir: string
+  outputDir: string,
+  options?: GenerateSnapshotOptions
 ): Promise<ProjectSnapshot> {
+  const includePlans = Boolean(options?.includePlans);
   const tickets = await storage.listTickets({ project: projectCode });
   const entries: TicketSnapshotEntry[] = [];
   const now = Date.now();
 
   for (const t of tickets) {
     const lookupKey = t.projectDescriptor?.code ? `${t.projectDescriptor.code}-${t.meta.id}` : t.meta.id;
-    const fullTicket = await storage.getTicket(lookupKey);
-    const plan = await storage.getPlan(lookupKey);
+    const isAlreadyHydrated = Boolean(t.sha1 && Array.isArray(t.comments));
+    const fullTicket = isAlreadyHydrated ? t : await storage.getTicket(lookupKey);
+    const plan = isAlreadyHydrated
+      ? t.planMarkdown ?? null
+      : (t.planMarkdown !== undefined ? t.planMarkdown : await storage.getPlan(lookupKey));
     const ticketObj: EsedreTicket = fullTicket || t;
     ticketObj.planMarkdown = plan || undefined;
 
@@ -130,7 +190,9 @@ export async function generateProjectSnapshot(
     const updatedAt = ticketObj.meta.updatedAt || ticketObj.meta.timestamp || createdAt;
     const completedAt =
       ticketObj.meta.completedAt ||
-      (ticketObj.meta.status === 'Completed' ? ticketObj.meta.timestamp : undefined);
+      (ticketObj.meta.status === 'Completed' || (ticketObj.meta.status as string) === 'Complete'
+        ? ticketObj.meta.timestamp
+        : undefined);
     const revision = ticketObj.meta.revision || 1;
 
     let daysSinceUpdate = 0;
@@ -142,46 +204,110 @@ export async function generateProjectSnapshot(
     }
 
     const sha1 = computeTicketHash(ticketObj);
-    entries.push({
-      id: ticketObj.meta.id,
-      ticketKey,
-      title: ticketObj.meta.title,
-      type: (ticketObj.meta.type || ticketObj.meta.category || 'Feature') as TicketType,
-      category: (ticketObj.meta.type || ticketObj.meta.category || 'Feature') as TicketType,
-      priority: ticketObj.meta.priority,
-      status: ticketObj.meta.status,
-      complexity: ticketObj.meta.complexity,
-      estimatedEffort: ticketObj.meta.estimatedEffort,
-      project: pCode,
-      summary: ticketObj.detail?.summary,
-      milestone: ticketObj.meta.milestone,
-      featureFlag: ticketObj.meta.featureFlag,
-      inheritedFeatureFlag: ticketObj.meta.inheritedFeatureFlag,
-      links: ticketObj.meta.links || [],
-      isBlocked: ticketObj.isBlocked || false,
-      ...(ticketObj.lease ? { lease: ticketObj.lease } : {}),
-      hasPlan: Boolean(plan && plan.trim().length > 0),
-      planMarkdown: plan && plan.trim().length > 0 ? plan : undefined,
-      createdAt,
-      updatedAt,
-      completedAt,
-      revision,
-      daysSinceUpdate,
-      sha1,
-    });
+    const sanitizedLease = ticketObj.lease
+      ? (() => {
+          const {
+            worktree: _worktree,
+            preClaimSha1: _preClaimSha1,
+            claimRevision: _claimRevision,
+            ...cleanLease
+          } = ticketObj.lease;
+          return cleanLease;
+        })()
+      : undefined;
+
+    const hasPlan = Boolean(plan && plan.trim().length > 0);
+    const normalizedPlan =
+      includePlans && hasPlan && plan ? plan.replace(/\r\n/g, '\n').replace(/\r/g, '\n') : undefined;
+    const ticketType = (ticketObj.meta.type || ticketObj.meta.category || 'Feature') as TicketType;
+
+    if (isTerminalTicketStatus(ticketObj.meta.status)) {
+      entries.push({
+        id: ticketObj.meta.id,
+        ticketKey,
+        title: ticketObj.meta.title,
+        type: ticketType,
+        category: ticketType,
+        ...(ticketObj.meta.priority ? { priority: ticketObj.meta.priority } : {}),
+        status: ticketObj.meta.status,
+        project: pCode,
+        ...(ticketObj.meta.milestone ? { milestone: ticketObj.meta.milestone } : {}),
+        ...(ticketObj.meta.featureFlag ? { featureFlag: ticketObj.meta.featureFlag } : {}),
+        ...(ticketObj.meta.inheritedFeatureFlag
+          ? { inheritedFeatureFlag: ticketObj.meta.inheritedFeatureFlag }
+          : {}),
+        ...(ticketObj.meta.branch ? { branch: ticketObj.meta.branch } : {}),
+        ...(Array.isArray(ticketObj.meta.commits) && ticketObj.meta.commits.length > 0
+          ? { commits: ticketObj.meta.commits }
+          : {}),
+        ...(Array.isArray(ticketObj.meta.prs) && ticketObj.meta.prs.length > 0
+          ? { prs: ticketObj.meta.prs }
+          : {}),
+        ...(sanitizedLease ? { lease: sanitizedLease } : {}),
+        hasPlan,
+        ...(normalizedPlan ? { planMarkdown: normalizedPlan } : {}),
+        ...(completedAt ? { completedAt } : {}),
+        revision,
+        sha1,
+      });
+    } else {
+      entries.push({
+        id: ticketObj.meta.id,
+        ticketKey,
+        title: ticketObj.meta.title,
+        type: ticketType,
+        category: ticketType,
+        priority: ticketObj.meta.priority,
+        status: ticketObj.meta.status,
+        complexity: ticketObj.meta.complexity,
+        estimatedEffort: ticketObj.meta.estimatedEffort,
+        project: pCode,
+        summary: ticketObj.detail?.summary,
+        milestone: ticketObj.meta.milestone,
+        featureFlag: ticketObj.meta.featureFlag,
+        inheritedFeatureFlag: ticketObj.meta.inheritedFeatureFlag,
+        ...(ticketObj.meta.branch ? { branch: ticketObj.meta.branch } : {}),
+        ...(Array.isArray(ticketObj.meta.commits) && ticketObj.meta.commits.length > 0
+          ? { commits: ticketObj.meta.commits }
+          : {}),
+        ...(Array.isArray(ticketObj.meta.prs) && ticketObj.meta.prs.length > 0
+          ? { prs: ticketObj.meta.prs }
+          : {}),
+        links: ticketObj.meta.links || [],
+        isBlocked: ticketObj.isBlocked || false,
+        ...(sanitizedLease ? { lease: sanitizedLease } : {}),
+        hasPlan,
+        ...(normalizedPlan ? { planMarkdown: normalizedPlan } : {}),
+        createdAt,
+        updatedAt,
+        completedAt,
+        revision,
+        daysSinceUpdate,
+        sha1,
+      });
+    }
   }
 
   let milestoneSnapshots: MilestoneSnapshotEntry[] | undefined;
   try {
     const rawMilestones = await storage.listMilestones(projectCode);
     milestoneSnapshots = rawMilestones.map((m) => {
-      const mTickets = entries.filter(
-        (t) =>
-          t.milestone &&
-          (t.milestone.toLowerCase() === String(m.id).toLowerCase() ||
-            t.milestone.toLowerCase() === m.title.toLowerCase())
-      );
-      const completed = mTickets.filter((t) => t.status === 'Completed').length;
+      const mIdLower = String(m.id).toLowerCase();
+      const mTitleLower = m.title.toLowerCase();
+      const mProjLower = m.project.toLowerCase();
+      const mTickets = entries.filter((t) => {
+        if (!t.milestone) return false;
+        const msLower = t.milestone.trim().toLowerCase();
+        return (
+          msLower === mIdLower ||
+          msLower === mTitleLower ||
+          msLower === `${mProjLower}:${mIdLower}` ||
+          msLower === `${mProjLower}:${mTitleLower}`
+        );
+      });
+      const completed = mTickets.filter(
+        (t) => t.status === 'Completed' || (t.status as string) === 'Complete'
+      ).length;
       const total = mTickets.length;
       const progressPercent = total > 0 ? Math.round((completed / total) * 100) : 0;
       return {
@@ -216,24 +342,24 @@ export async function generateProjectSnapshot(
     ...(activeLeases.length > 0 ? { activeLeases } : {}),
   };
 
-  const esedreDir = path.join(outputDir, '.esedre');
-  if (!fs.existsSync(esedreDir)) {
-    fs.mkdirSync(esedreDir, { recursive: true });
-  }
+  if (!options?.skipDiskWrite && !getConflictingWorkspaceProjectCode(outputDir, projectCode)) {
+    const esedreDir = path.join(outputDir, '.esedre');
+    if (!fs.existsSync(esedreDir)) {
+      fs.mkdirSync(esedreDir, { recursive: true });
+    }
 
-  const snapshotPath = path.join(esedreDir, 'snapshot.json');
-  const tempSnapshotPath = `${snapshotPath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    fs.writeFileSync(tempSnapshotPath, JSON.stringify(snapshot, null, 2) + '\n', 'utf-8');
-    fs.renameSync(tempSnapshotPath, snapshotPath);
-  } catch {
-    fs.writeFileSync(snapshotPath, JSON.stringify(snapshot, null, 2) + '\n', 'utf-8');
-    if (fs.existsSync(tempSnapshotPath)) {
-      try { fs.unlinkSync(tempSnapshotPath); } catch {}
+    const snapshotPath = path.join(esedreDir, 'snapshot.json');
+    const tempSnapshotPath = `${snapshotPath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      fs.writeFileSync(tempSnapshotPath, JSON.stringify(snapshot, null, 2) + '\n', 'utf-8');
+      fs.renameSync(tempSnapshotPath, snapshotPath);
+    } catch {
+      fs.writeFileSync(snapshotPath, JSON.stringify(snapshot, null, 2) + '\n', 'utf-8');
+      if (fs.existsSync(tempSnapshotPath)) {
+        try { fs.unlinkSync(tempSnapshotPath); } catch {}
+      }
     }
   }
-
-
 
   return snapshot;
 }

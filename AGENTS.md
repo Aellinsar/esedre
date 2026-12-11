@@ -18,13 +18,13 @@
 > **Detailed Reference**: See [esedre_storage_engine](.agents/skills/esedre_storage_engine/SKILL.md) and [esedre_cli_development](.agents/skills/esedre_cli_development/SKILL.md).
 
 1. **Per-Project Numbering Space (Starts at #1)**:
-   - Ticket numbers are sequential per project (e.g. `Profe-1..105`, `Esedre-1..69`, `Alce-1..`). Every newly created project begins its tickets at ID `#1`.
+   - Ticket numbers are sequential per project (e.g. `Core-1..105`, `Esedre-1..112`, `Web-1..`). Every newly created project begins its tickets at ID `#1`.
 2. **Addressing & Formatting Convention**:
-   - **Cross-Project & All-Projects View**: `<ProjectCode>-<id>` (e.g. `Prof-35`, `Esedre-1`).
+   - **Cross-Project & All-Projects View**: `<ProjectCode>-<id>` (e.g. `Core-35`, `Esedre-1`).
    - **Project-Scoped View**: `#<id>` (e.g. `#35`, `#1`).
    - **CLI & MCP Lookups**: Accept both prefixed keys (`ese get Esedre-1`) and numeric IDs (`ese get 1 --project Esedre` or `ese get 1` when scoped to the active project).
 3. **Case-Remembering Casing & Case-Insensitive Matching Invariant**:
-   - **Registration & Storage**: Project codes are 1-8 alphanumeric characters (`^[a-zA-Z0-9]{1,8}$`). The original casing provided at registration (e.g. `Personal`, `Esedre`, `Prof`) is canonical and preserved in `projects/<Code>/`, `project.json`, `projects.json`, and `meta.project`.
+   - **Registration & Storage**: Project codes are 1-8 alphanumeric characters (`^[a-zA-Z0-9]{1,8}$`). The original casing provided at registration (e.g. `Personal`, `Esedre`, `Core`) is canonical and preserved in `projects/<Code>/`, `project.json`, `projects.json`, and `meta.project`.
    - **Lookups & Security**: All lookups, CLI flags, MCP calls, filters, and `allowedProjects` checks are strictly case-insensitive (`personal-1`, `PERSONAL-1`, and `Personal-1` resolve identically).
    - **Cross-Platform Filesystem Normalization**: Storage resolution inspects existing entries in `projects/` case-insensitively and reuses the existing directory name to prevent duplicate directories on Linux ext4/XFS and Docker.
 
@@ -41,11 +41,12 @@
 4. **Disparate Multi-Repo Federation**: `projects: { "Core": "../core-engine", "Web": "../frontend-app" }`.
 5. **Hybrid**: Combines `dataDir` hubs and `projects` federated paths.
 6. **Monorepo / In-Workspace Hub**: Auto-discovers `projects/` at `workspaceRoot`, `./data`, or `./.esedre` when `dataDir` is omitted.
+7. **Remote Server Host (`HttpStorageAdapter` via `src/storage/http.ts`)**: Client machines without local `esedre-data` clones connect over HTTP to a remote Esedre daemon via `resolveRemoteHost` (`--host <url|local>` / `ESEDRE_HOST` -> `remotes.<Code>` -> self-contained local `.esedre/tickets/<id>/` or in-repo `dataDir` precedence -> workspace `server.host` -> global `server.host` in `~/.esedre/config.json`).
 
 **Authoritative Ingress Hierarchy (Zero-Latency Snapshot First)**:
-1. **Primary Read-Only Inspection**: Always check `.esedre/snapshot.json` in the workspace root first for zero-latency access to all tickets, summaries, plans, and revision hashes.
-2. **Dynamic Lookups & Mutations (MCP)**: Use Esedre MCP tools (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_create_ticket`, `esedre_update_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_link_ticket`, `esedre_unlink_ticket`, `esedre_list_milestones`, `esedre_get_milestone`, `esedre_create_milestone`, `esedre_update_milestone`, `esedre_add_comment`) when MCP is active.
-3. **CLI Ingress**: Use `.esedre/ese` or global `ese` (`get`, `list`, `plan`, `update`, `comment`, `create`, `lease`, `link`, `unlink`, `milestone`, `snapshot`, `refresh`).
+1. **Primary Read-Only Inspection**: Always check `.esedre/snapshot.json` in the workspace root first for zero-latency access to all tickets, summaries, plan presence (`hasPlan`), and revision hashes.
+2. **Dynamic Lookups & Mutations (MCP)**: Use Esedre MCP tools (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_create_ticket`, `esedre_update_ticket`, `esedre_move_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_link_ticket`, `esedre_unlink_ticket`, `esedre_list_milestones`, `esedre_get_milestone`, `esedre_create_milestone`, `esedre_update_milestone`, `esedre_add_comment`, `esedre_update_comment`, `esedre_delete_comment`, `esedre_snapshot`) when MCP is active.
+3. **CLI Ingress**: Use `.esedre/ese` or global `ese` (`get`, `list`, `plan`, `update`, `move`, `comment`, `create`, `lease`, `link`, `unlink`, `milestone`, `sync`, `snapshot`, `refresh`).
 4. **Storage Boundary**: Backing hubs (`esedre-data`) are managed strictly through the snapshot projection, MCP tools, or `ese` CLI.
 
 ---
@@ -88,14 +89,14 @@
 > **Detailed Reference**: See [esedre_security_and_allowlist](.agents/skills/esedre_security_and_allowlist/SKILL.md).
 
 1. **Two-Tier Configuration Hierarchy**:
-   - **Central Global Config (`~/.esedre/config.json`)**: Portfolio hubs (`dataDir`), linked repositories (`projects`), and default port (`5674`), managed via `ese configure`.
-   - **Workspace Local Config (`.esedre/esedre.json`)**: Local `projectCode` and `allowedProjects`, initialized via `ese init`.
-   - **Smart `dataDir` Hoisting**: When `dataDir` is omitted locally, the loader checks whether `~/.esedre/config.json`'s `dataDir` contains the workspace's project (`hubContainsProject`) before inheriting it, keeping machine paths out of repo configs while preserving standalone in-repo projects.
+   - **Central Global Config (`~/.esedre/config.json`)**: Portfolio hubs (`dataDir`), linked repositories (`projects`), remote server host (`server.host` / `remotes.<Code>`), data hub Git auto-sync (`sync`), and default port (`5674`), managed via `ese configure`.
+   - **Workspace Local Config (`.esedre/esedre.json`)**: Local `projectCode` and `allowedProjects` (plus optional intranet `server.host`), initialized via `ese init`.
+   - **Smart `dataDir` & Scoped `projects` Hoisting**: When `dataDir` is omitted locally, the loader checks whether `~/.esedre/config.json`'s `dataDir` contains the workspace's project (`hubContainsProject`) before inheriting it, and inherits only `allowedProjects`-authorized repository paths from `globalConfig.projects` (keeping standalone and unauthorized repos isolated).
 2. **Configuration & Upgrade Commands**:
    - `ese init [path]`: Initializes a workspace, data hub (`--hub`), or hub project (`--project <Code> [--name <Name>] [--hub <hub>]`).
    - `ese configure`: Manages `~/.esedre/config.json` (`add`, `remove`, `set`).
-   - `ese upgrade [<path>] [--all|-a] [--force|-f]`: Upgrades workspace config schema, wrappers, MCP config, and `.agents/skills/esedre/SKILL.md` (with warnings if `AGENTS.md` or `GEMINI.md` exceeds 24,000 bytes).
-   - `ese rename-project <oldCode> <newCode> [--name "<name>"]` and `ese project set <code> [--name "<name>"]`.
+   - `ese upgrade [<path>] [-p|--project <Code>] [--all|-a] [--force|-f]`: Upgrades workspace config schema, project storage schema versions (`schemaVersion` / `esedreVersion` with pre-migration backups in `~/.esedre/backups/`), wrappers, MCP config (including the Antigravity `PreToolUse` isolation hook), and `.agents/skills/esedre/SKILL.md`, while registering the workspace in `~/.esedre/config.json` (with warnings if `AGENTS.md` or `GEMINI.md` exceeds 24,000 bytes).
+   - `ese rename-project <oldCode> <newCode> [--name "<name>"]` and `ese project set <code> [--name "<name>"] [--desc "<text>"] [--repo <url|none>]`.
 3. **Multi-Project Agent Isolation (`allowedProjects`)**:
    - Agents are strictly scoped to projects in `.esedre/esedre.json`'s `allowedProjects` (or `"*"` for umbrella workspaces).
    - Unauthorized requests throw `EsedreAuthorizationError` immediately (MCP `-32603`, CLI exit `1`, REST `403 Forbidden`).
@@ -138,20 +139,28 @@
 > - MCP Server & JSON-RPC Tools: [esedre_mcp_development](.agents/skills/esedre_mcp_development/SKILL.md)
 
 1. **Daemon & Gateway (`ese start | stop | status | logs`)**:
-   - Unified gateway on port `5674` routes `/app` to Web UI (`5675`) and `/api` to REST API (`5676`) with unconstrained portfolio storage and a 3s config reload TTL.
+   - Unified gateway on port `5674` routes `/app` to Web UI (`5675`) and `/api` to REST API (`5676`, automatically falling back to ephemeral `127.0.0.1` ports if unpinned `+1`/`+2` ports are busy or exceed `65535`) with unconstrained portfolio storage and a 3s config reload TTL.
    - On Windows, parent processes must call `fs.closeSync(outFd)` and `fs.closeSync(errFd)` immediately after `child.unref()`, and liveness checks must verify both `GET /api/ping` and PID liveness.
-2. **Schema, Milestones & Cross-Project Linking**:
+2. **Schema, Milestones, Git Provenance & Cross-Project Linking**:
    - Always use `type` (`Feature`, `Platform`, `Tools`, `Idea`, `Bug`); legacy `category` is deprecated. Optional `priority` supports `Critical`, `High`, `Medium`, `Low` (or `none` to clear).
+   - Tickets support non-intrusive Git provenance (`meta.branch`, `meta.commits`, `meta.prs`, with `HEAD`/SHA/PR shorthand resolution via `project.repoUrl` or `remote.origin.url`, automatic `lease.branch` retention on `Completed`, and projection on both active and completed `.esedre/snapshot.json` entries).
    - Milestones (`milestones.json`) support optional umbrella `featureFlag` inheritance (`meta.inheritedFeatureFlag`).
    - Bi-directional ticket links (`relates-to`, `blocks`/`blocked-by`, `parent-of`/`child-of`, `duplicates`/`duplicated-by`) enforce cycle detection, project `isBlocked: true` when blocked by uncompleted tickets, and redact restricted cross-project targets.
-3. **Compound IDs, Hydration & Embedded Theme Contract**:
-   - Portfolio views use compound keys `${projectCode}-${ticketNumber}` and DOM anchors `id="feature-card-${projectCode}-${number}"`. Initial hydration fetches consolidated state via `/api/planning/all` (no N+1 client waterfalls).
+3. **Compound IDs, Hydration, TOC Split & Embedded Theme Contract**:
+   - Portfolio views use compound keys `${projectCode}-${ticketNumber}` and DOM anchors `id="feature-card-${projectCode}-${number}"`. Initial hydration fetches consolidated state via `/api/planning/all` (no N+1 client waterfalls), and the desktop TOC / card list defaults to a responsive **35% / 65% split ratio** (`getDefaultTocWidth` clamped to `260px..720px`, persisted to `dev_plan_toc_width_v2` on manual drag) so 48-character ticket titles render cleanly without truncation.
    - `<PlannedWorkView />` includes a zero-effort CSS fallback bridge (`ESEDRE_THEME_FALLBACK_CSS`) and inherits any of the 12 core CSS custom properties (`--bg-surface`, `--text-primary`, `--accent-primary`, etc.) from host apps.
 4. **Windows CMD & PowerShell Wrappers**:
    - `ese.cmd` / `esedre.cmd` must dispatch via `call :run %*` and `goto :eof` without `:done` labels. `ese.ps1` / `esedre.ps1` must enforce UTF-8 console encodings at startup.
 5. **Ticket Leases (`ese lease`)**:
    - Ephemeral ticket leases (`projects/<Code>/tickets/<id>/lease.json`) provide TTL-backed mutual exclusion across concurrent agent sessions, subagents, CLI workflows, and remote machines without overwriting durable `meta.assignee`.
    - CLI: `ese lease [claim|release|renew|list]` (and top-level aliases `ese claim|release|renew|leases`). MCP: `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`.
+6. **Storage Migration & Multi-Version Compatibility Engine (`src/migrations/`)**:
+   - `project.json` and ticket `meta.json` stamp `schemaVersion` (`CURRENT_DATA_VERSION`) and `esedreVersion` (`CURRENT_ESEDRE_VERSION`).
+   - Normal read/write operations never silently auto-migrate older projects across multi-owner hubs; mutations enforce `assertProjectCompatible` (`EsedreVersionError`: `BELOW_MIN_SUPPORTED`, `ABOVE_CURRENT_ENGINE`, `FEATURE_REQUIRES_UPGRADE`, MCP `-32002`, REST `409`).
+   - Explicit schema migrations run via `ese upgrade`, `ese upgrade --project <Code>`, or `ese upgrade --all` after creating an atomic timestamped backup in `~/.esedre/backups/`.
+7. **Automatic Data Hub Git Sync (`src/sync/`, `ese sync`)**:
+   - Opt-in via `ese configure set sync.autoCommit true` (local `commit-only`) or `ese configure set sync.mode commit-and-push` (`sync` in `~/.esedre/config.json`: `autoCommit`, `autoPush`, `autoPull`, `mode` preset `off|commit-only|pull-only|push-only|commit-and-pull|commit-and-push`, `remote`, `branch`, `pullOnStart`, `debounceSeconds`, `intervalMinutes`; legacy `enabled` and `push` supported) and on-demand via `ese sync [--status] [--commit-only] [--pull | --no-pull] [--push | --no-push] [--commit | --no-commit] [--all] [--hub <path>]`.
+   - Enforces hard data-hub boundary verification (`verifyDataHubGitRepo`: only syncs top-level Git data hubs, never source or workspace repos), serializes local working-tree mutations and Git index operations via cross-process `<gitDir>/esedre-worktree.lock`, excludes ephemeral `lease.json`, `*.tmp.*`, and `*.bak` files, formats clean `[#<ProjectCode>-<id>] <Imperative Summary>` commits with zero conventional prefixes and zero em dashes, and runs network-decoupled `fetch`/`push` with locked `rebase --autostash` and automatic `rebase --abort` on conflict.
 
 ---
 

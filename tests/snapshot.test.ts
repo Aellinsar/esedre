@@ -85,7 +85,9 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
       expect(entry1!.estimatedEffort).toBe('5.0 - 8.0 hours');
       expect(entry1!.summary).toBe('Establish foundational architecture');
       expect(entry1!.hasPlan).toBe(true);
-      expect(entry1!.planMarkdown).toContain('# Plan');
+      expect(entry1!.planMarkdown).toBeUndefined();
+      const snapshotWithPlans = await generateProjectSnapshot(adapter, 'Core', tempDir, { includePlans: true });
+      expect(snapshotWithPlans.tickets.find((t) => t.id === t1.meta.id)?.planMarkdown).toContain('# Plan');
       expect(entry1!.completedAt).toBeUndefined();
       expect(entry1!.revision).toBeGreaterThanOrEqual(1);
       expect(entry1!.daysSinceUpdate).toBeGreaterThanOrEqual(0);
@@ -100,6 +102,12 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
       expect(entry2!.status).toBe('Completed');
       expect(entry2!.hasPlan).toBe(false);
       expect(entry2!.planMarkdown).toBeUndefined();
+      expect(entry2!.summary).toBeUndefined();
+      expect(entry2!.complexity).toBeUndefined();
+      expect(entry2!.estimatedEffort).toBeUndefined();
+      expect(entry2!.daysSinceUpdate).toBeUndefined();
+      expect(entry2!.isBlocked).toBeUndefined();
+      expect(entry2!.links).toBeUndefined();
       expect(entry2!.completedAt).toBeDefined();
       expect(entry2!.sha1).toMatch(/^[0-9a-f]{40}$/);
     });
@@ -264,7 +272,7 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
       expect(found).toBeDefined();
       expect(found!.title).toBe('Zero Latency Context Verification');
       expect(found!.hasPlan).toBe(true);
-      expect(found!.planMarkdown).toContain('# Architectural Plan');
+      expect(found!.planMarkdown).toBeUndefined();
       expect(found!.sha1).toBeDefined();
     });
   });
@@ -306,7 +314,7 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
   });
 
   describe('CLI Command Integration: ese snapshot', () => {
-    it('generates snapshot via ese snapshot --project Core --json', async () => {
+    it('generates snapshot and emits compact JSON receipt by default via ese snapshot --project Core --json (Ticket #118)', async () => {
       await adapter.createTicket({ title: 'CLI Ticket 1', projectCode: 'Core' });
 
       // Write .esedre/esedre.json in tempDir
@@ -330,14 +338,54 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
         }
       );
 
+      const parsed = JSON.parse(stdout);
+      expect(parsed.success).toBe(true);
+      expect(parsed.projectCode).toBe('Core');
+      expect(parsed.version).toBe(CURRENT_ESEDRE_VERSION);
+      expect(parsed.path).toBe('.esedre/snapshot.json');
+      expect(parsed.writtenToDisk).toBe(true);
+      expect(parsed.totalTickets).toBe(1);
+      expect(parsed.lastTicketId).toBe(1);
+      expect(parsed.includePlans).toBe(false);
+      expect(parsed.tickets).toBeUndefined();
+
+      const snapshotFile = path.join(tempDir, '.esedre', 'snapshot.json');
+      expect(fs.existsSync(snapshotFile)).toBe(true);
+      const onDisk: ProjectSnapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf-8'));
+      expect(onDisk.tickets[0].title).toBe('CLI Ticket 1');
+    });
+
+    it('streams full ProjectSnapshot payload when --full is passed alongside --json (Ticket #118)', async () => {
+      const created = await adapter.createTicket({ title: 'CLI Full Ticket 1', projectCode: 'Core' });
+      await adapter.savePlan(created.meta.id, '## Full Snapshot Plan\n1. Step one');
+
+      fs.mkdirSync(path.join(tempDir, '.esedre'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tempDir, '.esedre', 'esedre.json'),
+        JSON.stringify({ version: CURRENT_ESEDRE_VERSION, projectCode: 'Core' }),
+        'utf-8'
+      );
+
+      const stdout = execFileSync(
+        process.execPath,
+        [cliPath, 'snapshot', '--project', 'Core', '--include-plans', '--full', '--json'],
+        {
+          cwd: tempDir,
+          encoding: 'utf-8',
+          env: {
+            ...process.env,
+            ESEDRE_GLOBAL_DIR: path.join(tempDir, 'global-store'),
+          },
+        }
+      );
+
       const parsed: ProjectSnapshot = JSON.parse(stdout);
       expect(parsed.projectCode).toBe('Core');
       expect(parsed.version).toBe(CURRENT_ESEDRE_VERSION);
       expect(parsed.totalTickets).toBe(1);
-      expect(parsed.tickets[0].title).toBe('CLI Ticket 1');
-
-      const snapshotFile = path.join(tempDir, '.esedre', 'snapshot.json');
-      expect(fs.existsSync(snapshotFile)).toBe(true);
+      expect(Array.isArray(parsed.tickets)).toBe(true);
+      expect(parsed.tickets[0].title).toBe('CLI Full Ticket 1');
+      expect(parsed.tickets[0].planMarkdown).toContain('## Full Snapshot Plan');
     });
 
     it('generates snapshot via ese snapshot without --project using workspace config', async () => {
@@ -363,9 +411,11 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
         }
       );
 
-      const parsed: ProjectSnapshot = JSON.parse(stdout);
+      const parsed = JSON.parse(stdout);
+      expect(parsed.success).toBe(true);
       expect(parsed.projectCode).toBe('Core');
       expect(parsed.totalTickets).toBe(1);
+      expect(parsed.tickets).toBeUndefined();
     });
 
     it('prints clean human-readable confirmation when --json is omitted', async () => {
@@ -554,11 +604,11 @@ describe('.esedre/snapshot.json Comprehensive Test Suite', () => {
       const updated = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf-8'));
       expect(updated.mcpServers.otherServer).toEqual({ command: 'node', args: ['other.js'] });
       expect(updated.mcpServers.esedre).toBeDefined();
+      expect(updated.mcpServers.esedre.command).toBe('node');
       const argsJoined = (updated.mcpServers.esedre.args || []).join(' ');
-      expect(argsJoined).toContain('mcp');
-      if (process.platform === 'win32') {
-        expect(argsJoined.toLowerCase()).toContain('if exist');
-      }
+      expect(argsJoined).toContain('ese.mjs mcp');
+      expect(argsJoined).not.toContain('\\');
+      expect(argsJoined.toLowerCase()).not.toContain('if exist');
     });
   });
 });

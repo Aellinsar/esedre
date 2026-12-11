@@ -1,15 +1,18 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { X, Lightbulb, ShieldAlert, FileText, Search, ChevronRight, ChevronLeft, CheckCircle2, HelpCircle, Clock, Zap, List, Save, Edit3, Check, MessageSquare, Flag, Tag, User, Plus, Quote, Highlighter, Paperclip, GripHorizontal, ArrowRight, ArrowUp, ArrowDown, Trash2, Image as ImageIcon, RotateCcw, Columns, FileCode, Sliders, Split, History, Eye, XCircle, FolderKanban, Settings, Sun, Moon, ExternalLink, Milestone as MilestoneIcon, Link2, Loader2 } from 'lucide-react';
-import { TicketComment, TicketMeta, InlineComment, PlannedFeature, TicketHistorySnapshot, KNOWN_FEATURE_FLAGS, ProjectName, ALL_PROJECTS, ALL_PROJECT_NAMES, UNASSIGNED_PROJECT_COLORS, getProjectDescriptor, getProjectById, ProjectDescriptor, setRuntimeProjects, getRuntimeProjects, DEFAULT_ESEDRE_PORT, TicketPriority, PRIORITIES, PRIORITY_CONFIG, Milestone, LINK_RELATION_LABELS } from './types';
+import { X, Lightbulb, ShieldAlert, FileText, Search, ChevronRight, ChevronLeft, CheckCircle2, HelpCircle, Clock, Zap, List, Save, Edit3, Check, MessageSquare, Flag, Tag, User, Plus, Quote, Highlighter, Paperclip, GripHorizontal, ArrowRight, ArrowUp, ArrowDown, Trash2, Image as ImageIcon, RotateCcw, Columns, FileCode, Sliders, Split, History, Eye, XCircle, FolderKanban, Settings, Sun, Moon, ExternalLink, Milestone as MilestoneIcon, Link2, Loader2, GitCommitHorizontal, GitPullRequest, GitBranch } from 'lucide-react';
+import { TicketComment, TicketMeta, InlineComment, PlannedFeature, TicketHistorySnapshot, KNOWN_FEATURE_FLAGS, ProjectName, ALL_PROJECTS, ALL_PROJECT_NAMES, UNASSIGNED_PROJECT_COLORS, getProjectDescriptor, getProjectById, ProjectDescriptor, setRuntimeProjects, getRuntimeProjects, DEFAULT_ESEDRE_PORT, TicketPriority, PRIORITIES, PRIORITY_CONFIG, Milestone, LINK_RELATION_LABELS, GitSyncStatusReport } from './types';
 import { activePlanningProvider, loadPlanningClientCache, savePlanningClientCache, PlanningClientCache } from './planningClient';
 import { parsePlannedWorkMarkdown } from './planParser';
 import { CreateTicketModal } from './CreateTicketModal';
 import { CreateProjectModal } from './CreateProjectModal';
 import { ProjectSettingsModal } from './ProjectSettingsModal';
+import { GlobalGitSyncModal } from './GlobalGitSyncModal';
 import { TicketHelpModal } from './TicketHelpModal';
 import { MilestonesView } from './MilestonesView';
 import { MilestoneModal } from './MilestoneModal';
 import { LinkTicketModal } from './LinkTicketModal';
+import { MoveTicketModal } from './MoveTicketModal';
+import { TicketGitProvenancePanel } from './TicketGitProvenancePanel';
 import { EsedreIcon } from './EsedreIcon';
 
 export interface PlannedWorkViewProps {
@@ -788,24 +791,57 @@ export function PlannedWorkView({
   });
   const previousExpandedIdRef = useRef<string | null>(expandedFeatureId);
   const [showToc, setShowToc] = useState(true);
+  const TOC_MIN_WIDTH = 260;
+  const TOC_MAX_WIDTH = 720;
+  const TOC_STORAGE_KEY = 'dev_plan_toc_width_v2';
+  const getDefaultTocWidth = useCallback(() => {
+    if (typeof window !== 'undefined' && window.innerWidth >= 768) {
+      const availableWidth = Math.max(768, window.innerWidth - 76);
+      return Math.max(TOC_MIN_WIDTH, Math.min(TOC_MAX_WIDTH, Math.round(availableWidth * 0.35)));
+    }
+    return 480;
+  }, []);
+  const [hasCustomTocWidth, setHasCustomTocWidth] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem(TOC_STORAGE_KEY) || sessionStorage.getItem(TOC_STORAGE_KEY);
+      return Boolean(saved && !isNaN(parseInt(saved, 10)));
+    }
+    return false;
+  });
   const [tocWidth, setTocWidth] = useState<number>(() => {
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('dev_plan_toc_width') || sessionStorage.getItem('dev_plan_toc_width');
-      if (saved) return parseInt(saved, 10);
+      const saved = localStorage.getItem(TOC_STORAGE_KEY) || sessionStorage.getItem(TOC_STORAGE_KEY);
+      if (saved) {
+        const parsed = parseInt(saved, 10);
+        if (!isNaN(parsed)) return Math.max(TOC_MIN_WIDTH, Math.min(TOC_MAX_WIDTH, parsed));
+      }
     }
-    return 320;
+    return getDefaultTocWidth();
   });
   const [isResizing, setIsResizing] = useState(false);
 
-
-
   const handleUpdateTocWidth = (newWidth: number) => {
-    const clamped = Math.max(220, Math.min(650, newWidth));
+    const clamped = Math.max(TOC_MIN_WIDTH, Math.min(TOC_MAX_WIDTH, newWidth));
     setTocWidth(clamped);
+    setHasCustomTocWidth(true);
     try {
-      localStorage.setItem('dev_plan_toc_width', clamped.toString());
-      sessionStorage.setItem('dev_plan_toc_width', clamped.toString());
+      localStorage.setItem(TOC_STORAGE_KEY, clamped.toString());
+      sessionStorage.setItem(TOC_STORAGE_KEY, clamped.toString());
     } catch (err) {}
+  };
+
+  const handleResetOrToggleTocWidth = () => {
+    const defaultW = getDefaultTocWidth();
+    if (hasCustomTocWidth && Math.abs(tocWidth - defaultW) > 8) {
+      setTocWidth(defaultW);
+      setHasCustomTocWidth(false);
+      try {
+        localStorage.removeItem(TOC_STORAGE_KEY);
+        sessionStorage.removeItem(TOC_STORAGE_KEY);
+      } catch (err) {}
+    } else {
+      handleUpdateTocWidth(Math.abs(tocWidth - 320) <= 8 ? defaultW : 320);
+    }
   };
 
   // Ticket answers, plans & comments states
@@ -875,6 +911,18 @@ export function PlannedWorkView({
   const [isCreateProjectOpen, setIsCreateProjectOpen] = useState(false);
   const [isProjectSettingsOpen, setIsProjectSettingsOpen] = useState(false);
   const [selectedSettingsProjectCode, setSelectedSettingsProjectCode] = useState<string | null>(null);
+  const [isGlobalSettingsOpen, setIsGlobalSettingsOpen] = useState(false);
+  const [syncReport, setSyncReport] = useState<GitSyncStatusReport | null>(null);
+  const [movingTicketState, setMovingTicketState] = useState<{
+    ticket: PlannedFeature;
+    initialTargetProject?: string;
+  } | null>(null);
+  const [editingCommentState, setEditingCommentState] = useState<{
+    ticketId: string;
+    commentId: string;
+    text: string;
+  } | null>(null);
+  const [confirmDeleteCommentKey, setConfirmDeleteCommentKey] = useState<string | null>(null);
 
   const currentProject = useMemo(() => {
     if (projectFilter === 'all') return null;
@@ -1030,8 +1078,113 @@ export function PlannedWorkView({
   };
 
   const [refreshTrigger, setRefreshTrigger] = useState(0);
-  const handleRefresh = useCallback(() => setRefreshTrigger((v) => v + 1), []);
+
+  useEffect(() => {
+    if (isEmbedded || !isOwner) return;
+    let cancelled = false;
+    fetch('/api/planning/sync/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data === 'object' && Array.isArray(data.hubs)) {
+          setSyncReport(data as GitSyncStatusReport);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isEmbedded, isOwner, refreshTrigger]);
+
+  const lastRevisionRef = useRef<string | undefined>(undefined);
+  const hydratedHashesRef = useRef<Record<string, string>>({});
+  const hydratingTicketsRef = useRef<Set<string>>(new Set());
+  const [hydratingTicketIds, setHydratingTicketIds] = useState<Record<string, boolean>>({});
+
+  const handleRefresh = useCallback(() => {
+    lastRevisionRef.current = undefined;
+    setRefreshTrigger((v) => v + 1);
+  }, []);
   const requestIdRef = useRef(0);
+
+  const hydrateTicket = useCallback(
+    async (ticketKey: string, force = false) => {
+      if (!ticketKey || !activePlanningProvider.getTicket) return;
+      const cleanKey = ticketKey.replace(/^feature-/, '');
+      const meta = (metasMap[ticketKey] || metasMap[cleanKey]) as any;
+      const currentSha1 = meta?.sha1 as string | undefined;
+
+      if (
+        !force &&
+        currentSha1 &&
+        hydratedHashesRef.current[cleanKey] === currentSha1 &&
+        detailsMap[cleanKey] !== undefined
+      ) {
+        return;
+      }
+      if (hydratingTicketsRef.current.has(cleanKey) && !force) return;
+
+      hydratingTicketsRef.current.add(cleanKey);
+      setHydratingTicketIds((prev) => ({ ...prev, [ticketKey]: true, [cleanKey]: true }));
+      try {
+        const ticket = await activePlanningProvider.getTicket(cleanKey);
+        if (ticket && ticket.meta) {
+          const code = ticket.projectDescriptor?.code || ticket.meta.project || 'Profe';
+          const prefixedKey = `${code}-${ticket.meta.id}`;
+          const resolvedSha1 = ticket.sha1 || currentSha1 || 'loaded';
+          hydratedHashesRef.current[cleanKey] = resolvedSha1;
+          hydratedHashesRef.current[prefixedKey] = resolvedSha1;
+          hydratedHashesRef.current[ticketKey] = resolvedSha1;
+
+          const rawDetail = ticket.detail?.raw || '';
+          setDetailsMap((prev) => ({
+            ...prev,
+            [ticketKey]: rawDetail,
+            [cleanKey]: rawDetail,
+            [prefixedKey]: rawDetail,
+          }));
+          const planMd = ticket.planMarkdown || '';
+          setPlansMap((prev) => ({
+            ...prev,
+            [ticketKey]: planMd,
+            [cleanKey]: planMd,
+            [prefixedKey]: planMd,
+          }));
+          const commentsList = ticket.comments || [];
+          setCommentsMap((prev) => ({
+            ...prev,
+            [ticketKey]: commentsList,
+            [cleanKey]: commentsList,
+            [prefixedKey]: commentsList,
+          }));
+          const answersObj = ticket.answers || {};
+          setAnswersMap((prev) => ({
+            ...prev,
+            [ticketKey]: answersObj,
+            [cleanKey]: answersObj,
+            [prefixedKey]: answersObj,
+          }));
+          const inlinesList = ticket.inlineComments || [];
+          setInlineCommentsMap((prev) => ({
+            ...prev,
+            [ticketKey]: inlinesList,
+            [cleanKey]: inlinesList,
+            [prefixedKey]: inlinesList,
+          }));
+        }
+      } catch (err) {
+        console.warn(`[Esedre UI] Failed to hydrate ticket ${cleanKey}:`, err);
+      } finally {
+        hydratingTicketsRef.current.delete(cleanKey);
+        setHydratingTicketIds((prev) => {
+          const next = { ...prev };
+          delete next[ticketKey];
+          delete next[cleanKey];
+          return next;
+        });
+      }
+    },
+    [metasMap, detailsMap]
+  );
 
   useEffect(() => {
     let isMounted = true;
@@ -1039,26 +1192,61 @@ export function PlannedWorkView({
       const currentRequestId = ++requestIdRef.current;
       try {
         if (activePlanningProvider.getAll) {
-          const allData = await activePlanningProvider.getAll();
+          const allData = await activePlanningProvider.getAll({
+            summary: true,
+            sinceRevision: lastRevisionRef.current,
+          });
           if (!isMounted || currentRequestId !== requestIdRef.current) return;
+          if (allData && allData.unchanged) {
+            if (allData.revision) {
+              lastRevisionRef.current = allData.revision;
+            }
+            setIsInitialLoading(false);
+            return;
+          }
           if (allData && allData.success) {
-            if (allData.answers) setAnswersMap(allData.answers);
-            if (allData.plans) setPlansMap(allData.plans);
-            if (allData.comments) setCommentsMap(allData.comments);
+            if (allData.revision) {
+              lastRevisionRef.current = allData.revision;
+            }
             if (allData.metas) setMetasMap(allData.metas);
-            if (allData.inlineComments) setInlineCommentsMap(allData.inlineComments);
-            if (allData.planHistory) setPlanHistoryMap(allData.planHistory);
-            if (allData.details) setDetailsMap(allData.details);
-            if (allData.ticketHistory) setTicketHistoryMap(allData.ticketHistory);
-            savePlanningClientCache({
-              metas: allData.metas,
-              details: allData.details,
-              plans: allData.plans,
-              comments: allData.comments,
-              answers: allData.answers,
-              inlineComments: allData.inlineComments,
-              projects: allData.projects,
-            });
+            if (allData.summaryMode) {
+              if (allData.details && Object.keys(allData.details).length > 0) {
+                setDetailsMap((prev) => ({ ...prev, ...allData.details }));
+              }
+              if (allData.plans && Object.keys(allData.plans).length > 0) {
+                setPlansMap((prev) => ({ ...prev, ...allData.plans }));
+              }
+              if (allData.comments && Object.keys(allData.comments).length > 0) {
+                setCommentsMap((prev) => ({ ...prev, ...allData.comments }));
+              }
+              if (allData.answers && Object.keys(allData.answers).length > 0) {
+                setAnswersMap((prev) => ({ ...prev, ...allData.answers }));
+              }
+              if (allData.inlineComments && Object.keys(allData.inlineComments).length > 0) {
+                setInlineCommentsMap((prev) => ({ ...prev, ...allData.inlineComments }));
+              }
+              savePlanningClientCache({
+                metas: allData.metas,
+                projects: allData.projects,
+              });
+            } else {
+              if (allData.answers) setAnswersMap(allData.answers);
+              if (allData.plans) setPlansMap(allData.plans);
+              if (allData.comments) setCommentsMap(allData.comments);
+              if (allData.inlineComments) setInlineCommentsMap(allData.inlineComments);
+              if (allData.planHistory) setPlanHistoryMap(allData.planHistory);
+              if (allData.details) setDetailsMap(allData.details);
+              if (allData.ticketHistory) setTicketHistoryMap(allData.ticketHistory);
+              savePlanningClientCache({
+                metas: allData.metas,
+                details: allData.details,
+                plans: allData.plans,
+                comments: allData.comments,
+                answers: allData.answers,
+                inlineComments: allData.inlineComments,
+                projects: allData.projects,
+              });
+            }
             setIsInitialLoading(false);
             const areProjectsEqual = (a: ProjectDescriptor[], b: ProjectDescriptor[]) =>
               a.length === b.length &&
@@ -1067,6 +1255,7 @@ export function PlannedWorkView({
                 p.code === b[i].code &&
                 p.name === b[i].name &&
                 p.description === b[i].description &&
+                p.repoUrl === b[i].repoUrl &&
                 p.guidelinesRef === b[i].guidelinesRef &&
                 JSON.stringify(p.techStack) === JSON.stringify(b[i].techStack) &&
                 JSON.stringify(p.groundingRules) === JSON.stringify(b[i].groundingRules) &&
@@ -1136,6 +1325,7 @@ export function PlannedWorkView({
                 p.code === b[i].code &&
                 p.name === b[i].name &&
                 p.description === b[i].description &&
+                p.repoUrl === b[i].repoUrl &&
                 p.guidelinesRef === b[i].guidelinesRef &&
                 JSON.stringify(p.techStack) === JSON.stringify(b[i].techStack) &&
                 JSON.stringify(p.groundingRules) === JSON.stringify(b[i].groundingRules) &&
@@ -1592,7 +1782,7 @@ export function PlannedWorkView({
     overrideOq?: string[]
   ) => {
     const title = metasMap[feat.ticketId]?.title || feat.title;
-    const cat = metasMap[feat.ticketId]?.category || feat.category;
+    const ticketType = metasMap[feat.ticketId]?.type || metasMap[feat.ticketId]?.category || feat.type || feat.category;
     const complexity = metasMap[feat.ticketId]?.complexity || feat.complexity;
     const effort = metasMap[feat.ticketId]?.estimatedEffort || feat.estimatedEffort || '2.0 - 4.0 hours';
     const rationale = overrideRationale !== undefined ? overrideRationale : (feat.rationale || '');
@@ -1600,7 +1790,7 @@ export function PlannedWorkView({
     const tech = overrideTech !== undefined ? overrideTech : (feat.technicalDetails || []);
     const oq = overrideOq !== undefined ? overrideOq : (feat.openQuestions || []);
 
-    let md = `# Ticket #${feat.ticketId}: ${title}\n**Category**: ${cat}  \n**Complexity**: ${complexity}  \n**Estimated Effort**: ${effort}  \n\n`;
+    let md = `# Ticket #${feat.ticketId}: ${title}\n**Type**: ${ticketType}  \n**Complexity**: ${complexity}  \n**Estimated Effort**: ${effort}  \n\n`;
     if (rationale.trim()) {
       md += `### Summary\n${rationale.trim()}\n\n`;
     }
@@ -1714,10 +1904,15 @@ export function PlannedWorkView({
   }, [expandedFeatureId, isEmbedded]);
 
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      sessionStorage.setItem('dev_plan_toc_width', String(tocWidth));
-    }
-  }, [tocWidth]);
+    if (typeof window === 'undefined' || hasCustomTocWidth) return;
+    const handleWindowResize = () => {
+      if (window.innerWidth >= 768) {
+        setTocWidth(getDefaultTocWidth());
+      }
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
+  }, [hasCustomTocWidth, getDefaultTocWidth]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -1782,14 +1977,14 @@ export function PlannedWorkView({
 
     const handleMouseMove = (moveEvent: MouseEvent) => {
       const delta = moveEvent.clientX - startX;
-      const newWidth = Math.max(220, Math.min(650, startWidth + delta));
+      const newWidth = Math.max(TOC_MIN_WIDTH, Math.min(TOC_MAX_WIDTH, startWidth + delta));
       setTocWidth(newWidth);
     };
 
     const handleMouseUp = (upEvent: MouseEvent) => {
       setIsResizing(false);
       const delta = upEvent.clientX - startX;
-      const finalWidth = Math.max(220, Math.min(650, startWidth + delta));
+      const finalWidth = Math.max(TOC_MIN_WIDTH, Math.min(TOC_MAX_WIDTH, startWidth + delta));
       handleUpdateTocWidth(finalWidth);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
@@ -1897,9 +2092,24 @@ export function PlannedWorkView({
     [metasMap]
   );
 
+  const CARD_PAGE_SIZE = 30;
+  const [visibleCardLimit, setVisibleCardLimit] = useState<number>(CARD_PAGE_SIZE);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+
   const handleJumpToFeature = (featId: string, featNum: number) => {
     setExpandedFeatureId(featId);
     setMobileView('detail');
+    const cleanTarget = featId.replace(/^feature-/, '').toLowerCase();
+    hydrateTicket(featId);
+    const idxInSorted = sortedFeatures.findIndex(
+      (f) =>
+        f.id.toLowerCase() === featId.toLowerCase() ||
+        f.ticketId.toLowerCase() === cleanTarget ||
+        f.number === featNum
+    );
+    if (idxInSorted >= visibleCardLimit) {
+      setVisibleCardLimit(Math.min(sortedFeatures.length, idxInSorted + 15));
+    }
     let attempts = 0;
     const maxAttempts = 15;
     const tryScroll = () => {
@@ -2075,12 +2285,15 @@ export function PlannedWorkView({
 
   const filteredFeatures = currentTabFeatures.filter((f) => {
     const safeTitle = f.title || '';
-    const safeSearchQuery = searchQuery || '';
-    
+    const safeSearchQuery = (searchQuery || '').toLowerCase();
+    const metaSearchText = (metasMap[f.ticketId] as any)?.searchText as string | undefined;
+
     const matchesSearch =
-      safeTitle.toLowerCase().includes(safeSearchQuery.toLowerCase()) ||
-      (f.rationale && f.rationale.toLowerCase().includes(safeSearchQuery.toLowerCase())) ||
-      (f.breakdown || []).some((b) => b && b.toLowerCase().includes(safeSearchQuery.toLowerCase()));
+      !safeSearchQuery ||
+      safeTitle.toLowerCase().includes(safeSearchQuery) ||
+      (metaSearchText ? metaSearchText.includes(safeSearchQuery) : false) ||
+      (f.rationale && f.rationale.toLowerCase().includes(safeSearchQuery)) ||
+      (f.breakdown || []).some((b) => b && b.toLowerCase().includes(safeSearchQuery));
 
     const safeComplexity = f.complexity || '';
     const matchesComplexity =
@@ -2138,6 +2351,17 @@ export function PlannedWorkView({
   const getLastUpdated = React.useCallback(
     (feat: PlannedFeature): number => {
       let latest = 0;
+
+      // 0. Server-precomputed lastUpdatedMs or updatedAt
+      const precomputedMs = (metasMap[feat.ticketId] as any)?.lastUpdatedMs;
+      if (typeof precomputedMs === 'number' && precomputedMs > latest) {
+        latest = precomputedMs;
+      }
+      const updatedAtTime = (metasMap[feat.ticketId] as any)?.updatedAt;
+      if (updatedAtTime) {
+        const t = new Date(updatedAtTime).getTime();
+        if (!isNaN(t) && t > latest) latest = t;
+      }
 
       // 1. Meta timestamp
       const metaTime = metasMap[feat.ticketId]?.timestamp;
@@ -2198,6 +2422,75 @@ export function PlannedWorkView({
     });
   }, [filteredFeatures, sortBy, sortOrder, getLastUpdated]);
 
+  // Reset DOM window limit when filters or sorting change, keeping any expanded card in view
+  useEffect(() => {
+    if (expandedFeatureId) {
+      const idx = sortedFeatures.findIndex(
+        (f) => f.id.toLowerCase() === expandedFeatureId.toLowerCase()
+      );
+      if (idx >= CARD_PAGE_SIZE) {
+        setVisibleCardLimit(Math.min(sortedFeatures.length, idx + 15));
+        return;
+      }
+    }
+    setVisibleCardLimit(CARD_PAGE_SIZE);
+  }, [
+    activeTab,
+    projectFilter,
+    searchQuery,
+    typeFilter,
+    complexityFilter,
+    priorityFilter,
+    milestoneFilter,
+    inDevOnly,
+    sortBy,
+    sortOrder,
+  ]);
+
+  // Hydrate full detail/plan/comments on demand whenever a card is expanded or its sha1 changes
+  useEffect(() => {
+    if (!expandedFeatureId) return;
+    const targetFeat = parsedData.plannedFeatures.find(
+      (f) => f.id.toLowerCase() === expandedFeatureId.toLowerCase()
+    );
+    const keyToHydrate = targetFeat ? targetFeat.ticketId : expandedFeatureId.replace(/^feature-/, '');
+    hydrateTicket(keyToHydrate);
+
+    const idxInSorted = sortedFeatures.findIndex(
+      (f) => f.id.toLowerCase() === expandedFeatureId.toLowerCase()
+    );
+    if (idxInSorted >= visibleCardLimit) {
+      setVisibleCardLimit(Math.min(sortedFeatures.length, idxInSorted + 15));
+    }
+  }, [expandedFeatureId, metasMap, parsedData.plannedFeatures, sortedFeatures, visibleCardLimit, hydrateTicket]);
+
+  const visibleFeatures = React.useMemo(() => {
+    return sortedFeatures.slice(0, visibleCardLimit);
+  }, [sortedFeatures, visibleCardLimit]);
+
+  // Progressive infinite scroll observer for the right-hand card grid
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof IntersectionObserver === 'undefined') return;
+    if (visibleCardLimit >= sortedFeatures.length) return;
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel) return;
+    const rootEl = document.getElementById('planned-work-cards-scroll-container');
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleCardLimit((prev) => Math.min(sortedFeatures.length, prev + CARD_PAGE_SIZE));
+        }
+      },
+      {
+        root: rootEl || null,
+        rootMargin: '400px 0px',
+      }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [visibleCardLimit, sortedFeatures.length, activeTab, mobileView]);
+
   const maxTicketLabelLen = React.useMemo(() => {
     if (sortedFeatures.length === 0) return 6;
     const isSingleProject = projectFilter !== 'all';
@@ -2254,6 +2547,56 @@ export function PlannedWorkView({
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {isOwner && !isEmbedded && (() => {
+              const hubs = syncReport?.hubs || [];
+              const mode = syncReport?.config?.mode;
+              const isPushActive = syncReport?.config?.autoPush ?? syncReport?.config?.push ?? false;
+              const hasConflictOrError = hubs.some((h) => h.status === 'conflict' || h.status === 'error');
+              const isSyncing = hubs.some((h) => h.status === 'syncing');
+              const hasPending = hubs.some(
+                (h) =>
+                  h.status === 'offline' ||
+                  (isPushActive && h.pendingCommits > 0) ||
+                  (h.dirtyFilesCount ?? 0) > 0
+              );
+              const syncDotClass = !syncReport?.enabled
+                ? 'bg-slate-400'
+                : hasConflictOrError
+                ? 'bg-rose-500 animate-pulse'
+                : isSyncing
+                ? 'bg-sky-500 animate-pulse'
+                : hasPending
+                ? 'bg-amber-500'
+                : mode === 'commit-only'
+                ? 'bg-indigo-500'
+                : 'bg-emerald-500';
+              const syncLabel = !syncReport?.enabled
+                ? 'Git Sync: Off'
+                : hasConflictOrError
+                ? 'Git Sync: Attention Needed'
+                : isSyncing
+                ? 'Git Sync: Syncing...'
+                : hasPending
+                ? 'Git Sync: Pending Changes'
+                : mode === 'commit-only'
+                ? 'Git Sync: Commit Only'
+                : mode === 'pull-only'
+                ? 'Git Sync: Pull Only'
+                : 'Git Sync: Active';
+              return (
+                <button
+                  type="button"
+                  onClick={() => setIsGlobalSettingsOpen(true)}
+                  className="p-1.5 px-2.5 rounded-xl border border-[var(--border-subtle)] hover:border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--accent-bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                  title={`Global Esedre Settings (${syncLabel})`}
+                  aria-label="Global Esedre Settings"
+                >
+                  <Settings size={14} className="text-[var(--accent-primary)]" />
+                  <span className={`w-2 h-2 rounded-full ${syncDotClass}`} />
+                  <span className="text-[11px] font-medium hidden sm:inline">Settings</span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={toggleDedicatedTheme}
@@ -2351,75 +2694,76 @@ export function PlannedWorkView({
           </div>
 
           <div className="flex items-center gap-2 mb-1 shrink-0">
-            {/* Project Filter */}
+            {/* Project Filter Split-Pill (with inline Edit Project pencil when a single project is selected) */}
             {(!isEmbedded || availableProjects.length > 1) && (
-              <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--bg-input)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] rounded-xl text-xs transition-colors shadow-xs">
-                <FolderKanban size={13} className="text-[var(--accent-primary)] shrink-0" />
-                <span className="text-[10px] font-mono text-[var(--text-muted)] hidden sm:inline">Project:</span>
-                <select
-                  value={(() => {
-                    if (projectFilter === 'all') return 'all';
-                    const desc = getProjectDescriptor(projectFilter);
-                    return desc?.code || projectFilter;
-                  })()}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val === '__new__') {
-                      setIsCreateProjectOpen(true);
-                      return;
-                    }
-                    const desc = val !== 'all' ? getProjectDescriptor(val) : undefined;
-                    const code = desc?.code || val;
-                    setProjectFilter(code);
-                    try {
-                      sessionStorage.setItem('dev_plan_project_filter', code);
-                      localStorage.setItem('dev_plan_project_filter', code);
-                      updateProjectUrlSearchParam(code, isEmbedded);
-                    } catch (err) {}
-
-                    if (code !== 'all' && expandedFeatureId) {
-                      const curFeat = parsedData.plannedFeatures.find((f) => f.id === expandedFeatureId);
-                      const curProj = getProjectDescriptor(curFeat?.projectId)?.code || curFeat?.project;
-                      if (curProj && curProj.toLowerCase() !== code.toLowerCase()) {
-                        setExpandedFeatureId(null);
-                        window.history.replaceState({}, '', window.location.pathname + `?project=${encodeURIComponent(code)}`);
+              <div className="flex items-center bg-[var(--bg-input)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] rounded-xl text-xs transition-colors shadow-xs overflow-hidden">
+                <div className="flex items-center gap-1.5 px-2.5 py-1.5">
+                  <FolderKanban size={13} className="text-[var(--accent-primary)] shrink-0" />
+                  <span className="text-[10px] font-mono text-[var(--text-muted)] hidden sm:inline">Project:</span>
+                  <select
+                    value={(() => {
+                      if (projectFilter === 'all') return 'all';
+                      const desc = getProjectDescriptor(projectFilter);
+                      return desc?.code || projectFilter;
+                    })()}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === '__new__') {
+                        setIsCreateProjectOpen(true);
+                        return;
                       }
-                    }
-                  }}
-                  className="bg-transparent text-[var(--text-primary)] text-xs font-semibold focus:outline-none cursor-pointer pr-1 border-0"
-                  aria-label="Filter tickets by project"
-                >
-                  {availableProjects.length > 1 && (
-                    <option value="all" className="bg-[var(--bg-surface)] text-[var(--text-primary)] py-1">All Projects</option>
-                  )}
-                  {availableProjects.map((proj) => (
-                    <option key={proj.id} value={proj.code} className="bg-[var(--bg-surface)] text-[var(--text-primary)] py-1">
-                      {proj.name}
-                    </option>
-                  ))}
-                  {isOwner && !isEmbedded && (
-                    <option value="__new__" className="bg-[var(--bg-surface)] text-cyan-600 dark:text-cyan-400 font-semibold py-1">
-                      + New Project...
-                    </option>
-                  )}
-                </select>
-              </div>
-            )}
+                      const desc = val !== 'all' ? getProjectDescriptor(val) : undefined;
+                      const code = desc?.code || val;
+                      setProjectFilter(code);
+                      try {
+                        sessionStorage.setItem('dev_plan_project_filter', code);
+                        localStorage.setItem('dev_plan_project_filter', code);
+                        updateProjectUrlSearchParam(code, isEmbedded);
+                      } catch (err) {}
 
-            {/* Project Settings Button */}
-            {availableProjects.length > 0 && isOwner && !isEmbedded && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedSettingsProjectCode(currentProject ? currentProject.code : (availableProjects[0]?.code || null));
-                  setIsProjectSettingsOpen(true);
-                }}
-                className="p-2 sm:px-2.5 sm:py-2 bg-[var(--bg-input)] hover:bg-[var(--accent-bg-subtle)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-accent)] rounded-xl text-xs font-semibold flex items-center justify-center transition-colors cursor-pointer shadow-xs shrink-0"
-                title={currentProject ? `Project Settings (${currentProject.name})` : 'Project Settings'}
-                aria-label={currentProject ? `Project Settings (${currentProject.name})` : 'Project Settings'}
-              >
-                <Settings size={15} />
-              </button>
+                      if (code !== 'all' && expandedFeatureId) {
+                        const curFeat = parsedData.plannedFeatures.find((f) => f.id === expandedFeatureId);
+                        const curProj = getProjectDescriptor(curFeat?.projectId)?.code || curFeat?.project;
+                        if (curProj && curProj.toLowerCase() !== code.toLowerCase()) {
+                          setExpandedFeatureId(null);
+                          window.history.replaceState({}, '', window.location.pathname + `?project=${encodeURIComponent(code)}`);
+                        }
+                      }
+                    }}
+                    className="bg-transparent text-[var(--text-primary)] text-xs font-semibold focus:outline-none cursor-pointer pr-1 border-0"
+                    aria-label="Filter tickets by project"
+                  >
+                    {availableProjects.length > 1 && (
+                      <option value="all" className="bg-[var(--bg-surface)] text-[var(--text-primary)] py-1">All Projects</option>
+                    )}
+                    {availableProjects.map((proj) => (
+                      <option key={proj.id} value={proj.code} className="bg-[var(--bg-surface)] text-[var(--text-primary)] py-1">
+                        {proj.name}
+                      </option>
+                    ))}
+                    {isOwner && !isEmbedded && (
+                      <option value="__new__" className="bg-[var(--bg-surface)] text-cyan-600 dark:text-cyan-400 font-semibold py-1">
+                        + New Project...
+                      </option>
+                    )}
+                  </select>
+                </div>
+
+                {projectFilter !== 'all' && currentProject && isOwner && !isEmbedded && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedSettingsProjectCode(currentProject.code);
+                      setIsProjectSettingsOpen(true);
+                    }}
+                    className="px-2.5 py-1.5 border-l border-[var(--border-subtle)] hover:bg-[var(--accent-bg-subtle)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] flex items-center justify-center transition-colors cursor-pointer shrink-0 self-stretch"
+                    title={`Edit Project (${currentProject.name})`}
+                    aria-label={`Edit Project (${currentProject.name})`}
+                  >
+                    <Edit3 size={13} />
+                  </button>
+                )}
+              </div>
             )}
 
             {isOwner && (
@@ -2639,7 +2983,7 @@ export function PlannedWorkView({
               {/* Horizontal Drag Resize Handle (Desktop Only) */}
               <div
                 onMouseDown={handleMouseDown}
-                onDoubleClick={() => handleUpdateTocWidth(tocWidth === 320 ? 480 : 320)}
+                onDoubleClick={handleResetOrToggleTocWidth}
                 className={`hidden md:flex w-3 hover:w-3 shrink-0 items-center justify-center cursor-ew-resize group self-stretch py-2 relative z-10 transition-colors ${
                   isResizing ? 'bg-[var(--accent-bg-subtle)]' : 'hover:bg-[var(--accent-bg-subtle)]'
                 }`}
@@ -2885,7 +3229,8 @@ export function PlannedWorkView({
                       )}
                     </div>
                   ) : (
-                    sortedFeatures.map((feat) => {
+                    <>
+                    {visibleFeatures.map((feat) => {
                     const isExpanded = expandedFeatureId === feat.id;
                     return (
                       <div
@@ -3368,6 +3713,113 @@ export function PlannedWorkView({
                                     </button>
                                   );
                                 })()}
+
+                                {/* Git Provenance Pills: PRs, Commits & Durable Branch */}
+                                {(() => {
+                                  const metaEntry = metasMap[feat.ticketId];
+                                  const prRefs = metaEntry?.prs || feat.prs || [];
+                                  const commitRefs = metaEntry?.commits || feat.commits || [];
+                                  const activeLease = metaEntry?.lease || feat.lease;
+                                  const durableBranch = metaEntry?.branch || feat.branch;
+                                  const openLinksSubTab = (e: React.MouseEvent) => {
+                                    e.stopPropagation();
+                                    setExpandedFeatureId(feat.id);
+                                    setCardSubTabs((prev) => ({ ...prev, [feat.ticketId]: 'links' }));
+                                  };
+
+                                  return (
+                                    <>
+                                      {prRefs.slice(0, 2).map((pr, pIdx) =>
+                                        pr.url ? (
+                                          <a
+                                            key={`pr-${pr.id}-${pIdx}`}
+                                            href={pr.url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="max-w-[110px] truncate inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-fuchsia-100 dark:bg-fuchsia-500/15 text-fuchsia-950 dark:text-fuchsia-300 border border-fuchsia-300 dark:border-fuchsia-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                            title={`Pull Request ${pr.id}${pr.title ? `: ${pr.title}` : ''}`}
+                                          >
+                                            <GitPullRequest size={10} className="text-fuchsia-700 dark:text-fuchsia-400 shrink-0" />
+                                            <span className="truncate">PR {pr.id}</span>
+                                          </a>
+                                        ) : (
+                                          <button
+                                            key={`pr-${pr.id}-${pIdx}`}
+                                            type="button"
+                                            onClick={openLinksSubTab}
+                                            className="max-w-[110px] truncate inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-fuchsia-100 dark:bg-fuchsia-500/15 text-fuchsia-950 dark:text-fuchsia-300 border border-fuchsia-300 dark:border-fuchsia-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                            title={`Pull Request ${pr.id}${pr.title ? `: ${pr.title}` : ''}`}
+                                          >
+                                            <GitPullRequest size={10} className="text-fuchsia-700 dark:text-fuchsia-400 shrink-0" />
+                                            <span className="truncate">PR {pr.id}</span>
+                                          </button>
+                                        )
+                                      )}
+                                      {prRefs.length > 2 && (
+                                        <button
+                                          type="button"
+                                          onClick={openLinksSubTab}
+                                          className="px-1.5 py-0.5 rounded-full bg-fuchsia-500/10 border border-fuchsia-500/30 text-fuchsia-700 dark:text-fuchsia-300 text-[10px] font-mono font-semibold cursor-pointer"
+                                          title={`${prRefs.length} pull requests attached`}
+                                        >
+                                          +{prRefs.length - 2} PR
+                                        </button>
+                                      )}
+
+                                      {commitRefs.slice(0, 2).map((c, cIdx) => {
+                                        const short = c.shortSha || c.sha.slice(0, 7);
+                                        return c.url ? (
+                                          <a
+                                            key={`commit-${c.sha}-${cIdx}`}
+                                            href={c.url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/15 text-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                            title={`Commit ${short}${c.message ? `: ${c.message}` : ''}`}
+                                          >
+                                            <GitCommitHorizontal size={10} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                                            <span>{short}</span>
+                                          </a>
+                                        ) : (
+                                          <button
+                                            key={`commit-${c.sha}-${cIdx}`}
+                                            type="button"
+                                            onClick={openLinksSubTab}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/15 text-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                            title={`Commit ${short}${c.message ? `: ${c.message}` : ''}`}
+                                          >
+                                            <GitCommitHorizontal size={10} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                                            <span>{short}</span>
+                                          </button>
+                                        );
+                                      })}
+                                      {commitRefs.length > 2 && (
+                                        <button
+                                          type="button"
+                                          onClick={openLinksSubTab}
+                                          className="px-1.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold cursor-pointer"
+                                          title={`${commitRefs.length} commits attached`}
+                                        >
+                                          +{commitRefs.length - 2}
+                                        </button>
+                                      )}
+
+                                      {durableBranch && !activeLease?.branch && (
+                                        <button
+                                          type="button"
+                                          onClick={openLinksSubTab}
+                                          className="max-w-[150px] truncate inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-teal-100 dark:bg-teal-500/15 text-teal-950 dark:text-teal-300 border border-teal-300 dark:border-teal-500/40 hover:brightness-110 text-[10px] font-mono font-semibold transition-all cursor-pointer shrink-0"
+                                          title={`Branch: ${durableBranch}`}
+                                        >
+                                          <GitBranch size={10} className="text-teal-700 dark:text-teal-400 shrink-0" />
+                                          <span className="truncate">{durableBranch}</span>
+                                        </button>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </div>
                             </div>
                             <ChevronRight
@@ -3387,7 +3839,11 @@ export function PlannedWorkView({
                           >
                             {(() => {
                               const currentCardTab = cardSubTabs[feat.ticketId] || 'spec';
-                              const notesCount = (commentsMap[feat.ticketId]?.length || 0) + (inlineCommentsMap[feat.ticketId]?.length || 0);
+                              const hasHydratedComments = commentsMap[feat.ticketId] !== undefined || inlineCommentsMap[feat.ticketId] !== undefined;
+                              const notesCount = hasHydratedComments
+                                ? (commentsMap[feat.ticketId]?.length || 0) + (inlineCommentsMap[feat.ticketId]?.length || 0)
+                                : ((metasMap[feat.ticketId] as any)?.commentCount || 0);
+                              const hasActivePlan = Boolean(plansMap[feat.ticketId] || (metasMap[feat.ticketId] as any)?.hasPlan);
                               const rawSnapshots = ticketHistoryMap[feat.ticketId] || [];
                               const totalRevisionsCount = rawSnapshots.length + 1;
 
@@ -3423,11 +3879,11 @@ export function PlannedWorkView({
                                         <CheckCircle2 size={12} />
                                         <span>Plan</span>
                                         <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-mono ${
-                                          plansMap[feat.ticketId]
+                                          hasActivePlan
                                             ? (currentCardTab === 'plan' ? 'bg-emerald-100 text-emerald-800 dark:bg-indigo-700 dark:text-indigo-100' : 'bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/30')
                                             : (currentCardTab === 'plan' ? 'bg-[var(--bg-surface)] text-[var(--text-muted)] border border-[var(--border-subtle)]' : 'bg-[var(--bg-surface)] text-[var(--text-muted)] border border-[var(--border-subtle)]')
                                         }`}>
-                                          {plansMap[feat.ticketId] ? 'Active' : 'Draft'}
+                                          {hasActivePlan ? 'Active' : 'Draft'}
                                         </span>
                                       </button>
 
@@ -3471,38 +3927,62 @@ export function PlannedWorkView({
                                         </span>
                                       </button>
 
-                                      {/* Tab 5: Linked Issues */}
-                                      <button
-                                        type="button"
-                                        onClick={() => setCardSubTabs((prev) => ({ ...prev, [feat.ticketId]: 'links' }))}
-                                        className={`px-3 py-1 rounded-lg font-semibold flex items-center gap-1.5 transition-colors cursor-pointer text-[11px] ${
-                                          currentCardTab === 'links'
-                                            ? 'bg-[var(--bg-surface-elevated)] text-cyan-400 border border-cyan-500/40 font-bold shadow-xs'
-                                            : 'text-[var(--text-muted)] hover:text-cyan-400 hover:bg-cyan-500/10'
-                                        }`}
-                                      >
-                                        <Link2 size={12} />
-                                        <span>Links</span>
-                                        {((feat.links || metasMap[feat.ticketId]?.links || []).length > 0) && (
-                                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-mono ${
-                                            currentCardTab === 'links' ? 'bg-cyan-100 text-cyan-800 dark:bg-cyan-700 dark:text-cyan-100' : 'bg-cyan-50 text-cyan-800 border border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-300 dark:border-cyan-500/30'
-                                          }`}>
-                                            {(feat.links || metasMap[feat.ticketId]?.links || []).length}
-                                          </span>
-                                        )}
-                                      </button>
+                                        {/* Tab 5: Linked Issues & Git Provenance */}
+                                        {(() => {
+                                          const totalLinksAndRefsCount =
+                                            (feat.links || metasMap[feat.ticketId]?.links || []).length +
+                                            (metasMap[feat.ticketId]?.prs || feat.prs || []).length +
+                                            (metasMap[feat.ticketId]?.commits || feat.commits || []).length;
+                                          return (
+                                            <button
+                                              type="button"
+                                              onClick={() => setCardSubTabs((prev) => ({ ...prev, [feat.ticketId]: 'links' }))}
+                                              className={`px-3 py-1 rounded-lg font-semibold flex items-center gap-1.5 transition-colors cursor-pointer text-[11px] ${
+                                                currentCardTab === 'links'
+                                                  ? 'bg-[var(--bg-surface-elevated)] text-cyan-400 border border-cyan-500/40 font-bold shadow-xs'
+                                                  : 'text-[var(--text-muted)] hover:text-cyan-400 hover:bg-cyan-500/10'
+                                              }`}
+                                            >
+                                              <Link2 size={12} />
+                                              <span>Links</span>
+                                              {totalLinksAndRefsCount > 0 && (
+                                                <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-mono ${
+                                                  currentCardTab === 'links' ? 'bg-cyan-100 text-cyan-800 dark:bg-cyan-700 dark:text-cyan-100' : 'bg-cyan-50 text-cyan-800 border border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-300 dark:border-cyan-500/30'
+                                                }`}>
+                                                  {totalLinksAndRefsCount}
+                                                </span>
+                                              )}
+                                            </button>
+                                          );
+                                        })()}
                                     </div>
 
-                                    {isOwner && currentCardTab === 'spec' && editingDetailTicketId !== feat.ticketId && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleStartEditingDetail(feat)}
-                                        className="px-2.5 py-1 rounded-lg bg-[var(--accent-bg-subtle)] hover:bg-[var(--accent-bg-subtle)] text-[var(--accent-primary)] border border-[var(--accent-border-subtle)] text-[10px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-                                        title="Edit ticket summary and breakdown"
-                                      >
-                                        <Edit3 size={11} /> Edit Spec
-                                      </button>
-                                    )}
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {isOwner && availableProjects.length > 1 && !isFeatureRejected(feat) && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setMovingTicketState({
+                                              ticket: feat,
+                                            })
+                                          }
+                                          className="px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--accent-bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[10px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                                          title="Move ticket to another project (clone and mark original Rejected)"
+                                        >
+                                          <FolderKanban size={11} /> Move Project
+                                        </button>
+                                      )}
+                                      {isOwner && currentCardTab === 'spec' && editingDetailTicketId !== feat.ticketId && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleStartEditingDetail(feat)}
+                                          className="px-2.5 py-1 rounded-lg bg-[var(--accent-bg-subtle)] hover:bg-[var(--accent-bg-subtle)] text-[var(--accent-primary)] border border-[var(--accent-border-subtle)] text-[10px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                                          title="Edit ticket summary and breakdown"
+                                        >
+                                          <Edit3 size={11} /> Edit Spec
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
 
                                   {/* SUB-TAB 1: SPECIFICATION & SCOPE */}
@@ -3654,6 +4134,12 @@ export function PlannedWorkView({
                                         </div>
                                       ) : (
                                         <div className="space-y-3 animate-fade-in">
+                                          {hydratingTicketIds[feat.ticketId] && detailsMap[feat.ticketId] === undefined && (
+                                            <div className="flex items-center gap-2 px-3 py-2 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl text-[var(--text-muted)] text-xs">
+                                              <Loader2 size={13} className="animate-spin text-[var(--accent-primary)] shrink-0" />
+                                              <span>Loading full specification...</span>
+                                            </div>
+                                          )}
                                           {/* Summary / Specification */}
                                           {(feat.rationale || feat.rawDetail) && (
                                             <div className="p-3 bg-[var(--accent-bg-subtle)] border border-[var(--accent-border-subtle)] rounded-xl text-[var(--text-primary)]">
@@ -3916,15 +4402,144 @@ export function PlannedWorkView({
                                         {/* Comments List */}
                                         {(commentsMap[feat.ticketId] || []).length > 0 ? (
                                           <div className="space-y-2 max-h-72 overflow-y-auto pr-1 scrollbar-thin">
-                                            {(commentsMap[feat.ticketId] || []).map((cmt) => (
-                                              <div key={cmt.id} className="p-2.5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl space-y-1 shadow-2xs">
-                                                <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)] font-mono">
-                                                  <span className="font-bold text-sky-800 dark:text-indigo-300">{cmt.author || 'Developer'}</span>
-                                                  <span>{new Date(cmt.timestamp).toLocaleString()}</span>
+                                            {(commentsMap[feat.ticketId] || []).map((cmt) => {
+                                              const isEditingThisComment =
+                                                editingCommentState?.ticketId === feat.ticketId &&
+                                                editingCommentState?.commentId === cmt.id;
+                                              const deleteKey = `${feat.ticketId}:${cmt.id}`;
+                                              const isConfirmingDelete = confirmDeleteCommentKey === deleteKey;
+
+                                              return (
+                                                <div key={cmt.id} className="p-2.5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl space-y-1.5 shadow-2xs">
+                                                  <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)] font-mono">
+                                                    <div className="flex items-center gap-1.5 min-w-0">
+                                                      <span className="font-bold text-sky-800 dark:text-indigo-300 truncate">{cmt.author || 'Developer'}</span>
+                                                      {cmt.editedAt && (
+                                                        <span className="text-[9px] italic text-[var(--text-muted)]" title={`Edited ${new Date(cmt.editedAt).toLocaleString()}`}>
+                                                          (edited)
+                                                        </span>
+                                                      )}
+                                                    </div>
+                                                    <div className="flex items-center gap-1.5 shrink-0">
+                                                      <span>{new Date(cmt.timestamp).toLocaleString()}</span>
+                                                      {isOwner && !isEditingThisComment && !isConfirmingDelete && (
+                                                        <>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                              setConfirmDeleteCommentKey(null);
+                                                              setEditingCommentState({
+                                                                ticketId: feat.ticketId,
+                                                                commentId: cmt.id,
+                                                                text: cmt.text,
+                                                              });
+                                                            }}
+                                                            className="p-1 rounded hover:bg-[var(--accent-bg-subtle)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer"
+                                                            title="Edit comment"
+                                                          >
+                                                            <Edit3 size={11} />
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                              setEditingCommentState(null);
+                                                              setConfirmDeleteCommentKey(deleteKey);
+                                                            }}
+                                                            className="p-1 rounded hover:bg-rose-500/10 text-[var(--text-muted)] hover:text-rose-500 transition-colors cursor-pointer"
+                                                            title="Delete comment"
+                                                          >
+                                                            <Trash2 size={11} />
+                                                          </button>
+                                                        </>
+                                                      )}
+                                                      {isOwner && isConfirmingDelete && (
+                                                        <div className="flex items-center gap-1">
+                                                          <button
+                                                            type="button"
+                                                            onClick={async () => {
+                                                              if (!activePlanningProvider.deleteComment) return;
+                                                              try {
+                                                                const nextComments = await activePlanningProvider.deleteComment(
+                                                                  feat.ticketId,
+                                                                  cmt.id
+                                                                );
+                                                                setCommentsMap((prev) => ({
+                                                                  ...prev,
+                                                                  [feat.ticketId]: nextComments,
+                                                                }));
+                                                                setConfirmDeleteCommentKey(null);
+                                                              } catch (err) {
+                                                                console.error('Failed to delete comment:', err);
+                                                              }
+                                                            }}
+                                                            className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[9px] font-semibold cursor-pointer"
+                                                          >
+                                                            Confirm
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => setConfirmDeleteCommentKey(null)}
+                                                            className="px-1.5 py-0.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-[9px] cursor-pointer"
+                                                          >
+                                                            Cancel
+                                                          </button>
+                                                        </div>
+                                                      )}
+                                                    </div>
+                                                  </div>
+
+                                                  {isEditingThisComment ? (
+                                                    <div className="space-y-1.5 pt-1">
+                                                      <textarea
+                                                        value={editingCommentState.text}
+                                                        onChange={(e) =>
+                                                          setEditingCommentState((prev) =>
+                                                            prev ? { ...prev, text: e.target.value } : null
+                                                          )
+                                                        }
+                                                        rows={3}
+                                                        className="w-full p-2 bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-[var(--border-strong)] rounded-lg text-xs text-[var(--text-primary)] focus:outline-none resize-y"
+                                                      />
+                                                      <div className="flex items-center justify-end gap-1.5">
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => setEditingCommentState(null)}
+                                                          className="px-2.5 py-1 rounded-lg bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[10px] font-semibold text-[var(--text-secondary)] cursor-pointer"
+                                                        >
+                                                          Cancel
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          disabled={!editingCommentState.text.trim()}
+                                                          onClick={async () => {
+                                                            if (!activePlanningProvider.updateComment || !editingCommentState.text.trim()) return;
+                                                            try {
+                                                              const nextComments = await activePlanningProvider.updateComment(
+                                                                feat.ticketId,
+                                                                cmt.id,
+                                                                editingCommentState.text
+                                                              );
+                                                              setCommentsMap((prev) => ({
+                                                                ...prev,
+                                                                [feat.ticketId]: nextComments,
+                                                              }));
+                                                              setEditingCommentState(null);
+                                                            } catch (err) {
+                                                              console.error('Failed to update comment:', err);
+                                                            }
+                                                          }}
+                                                          className="px-2.5 py-1 rounded-lg bg-[var(--accent-primary)] hover:brightness-110 disabled:opacity-50 text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
+                                                        >
+                                                          <Save size={11} /> Save
+                                                        </button>
+                                                      </div>
+                                                    </div>
+                                                  ) : (
+                                                    renderCommentWithMedia(cmt.text)
+                                                  )}
                                                 </div>
-                                                {renderCommentWithMedia(cmt.text)}
-                                              </div>
-                                            ))}
+                                              );
+                                            })}
                                           </div>
                                         ) : (
                                           <p className="text-[11px] text-[var(--text-muted)] italic">No developer comments or notes recorded for Ticket #{feat.ticketId} yet.</p>
@@ -4250,9 +4865,25 @@ export function PlannedWorkView({
                                     );
                                   })()}
 
-                                  {/* SUB-TAB 5: LINKED ISSUES */}
+                                  {/* SUB-TAB 5: LINKED ISSUES & GIT PROVENANCE */}
                                   {currentCardTab === 'links' && (
                                     <div className="space-y-3 animate-fade-in">
+                                      <TicketGitProvenancePanel
+                                        ticketKey={feat.ticketId || feat.id}
+                                        branch={metasMap[feat.ticketId]?.branch || feat.branch}
+                                        commits={metasMap[feat.ticketId]?.commits || feat.commits}
+                                        prs={metasMap[feat.ticketId]?.prs || feat.prs}
+                                        repoUrl={
+                                          getProjectDescriptor(
+                                            metasMap[feat.ticketId]?.projectId ??
+                                              metasMap[feat.ticketId]?.project ??
+                                              feat.projectId ??
+                                              feat.project
+                                          )?.repoUrl
+                                        }
+                                        isOwner={isOwner}
+                                        onUpdated={handleRefresh}
+                                      />
                                       <div className="p-3.5 bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded-2xl space-y-3">
                                         <div className="flex items-center justify-between">
                                           <div className="flex items-center gap-2">
@@ -4380,7 +5011,28 @@ export function PlannedWorkView({
                         )}
                       </div>
                     );
-                  })
+                  })}
+                  {visibleCardLimit < sortedFeatures.length && (
+                    <div
+                      ref={loadMoreSentinelRef}
+                      className="py-3 flex items-center justify-center"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVisibleCardLimit((prev) =>
+                            Math.min(sortedFeatures.length, prev + CARD_PAGE_SIZE)
+                          )
+                        }
+                        className="px-3.5 py-1.5 rounded-xl bg-[var(--bg-surface)] hover:bg-[var(--accent-bg-subtle)] border border-[var(--border-subtle)] text-xs font-mono text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center gap-2 transition-colors cursor-pointer shadow-2xs"
+                      >
+                        <span>
+                          Showing {visibleFeatures.length} of {sortedFeatures.length} tickets (scroll or click for more)
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                  </>
                 )}
                 </div>
               </div>
@@ -4813,47 +5465,50 @@ export function PlannedWorkView({
             </div>
           )}
 
-          {/* Popover: Project Picker */}
+          {/* Popover: Project Picker (Move Ticket) */}
           {headerPopover.type === 'project' && (
             <div className="space-y-1 w-56">
               <div className="text-[10px] font-mono font-bold text-[var(--text-muted)] uppercase tracking-wider px-2 py-0.5 sticky top-0 bg-[var(--bg-surface)] z-10">
-                Set Project
+                Move to Project
               </div>
               <div className="max-h-60 overflow-y-auto space-y-0.5 pr-0.5 scrollbar-thin">
                 {availableProjects.map((proj) => {
                   const currentMeta = metasMap[headerPopover.ticketId];
-                  const currentDesc = getProjectDescriptor(currentMeta?.projectId ?? currentMeta?.project);
-                  const isSelected = currentDesc ? currentDesc.id === proj.id : false;
+                  const matchedFeature = parsedData.plannedFeatures.find(
+                    (f) => f.ticketId === headerPopover.ticketId
+                  );
+                  const currentDesc = getProjectDescriptor(
+                    currentMeta?.projectId ?? currentMeta?.project ?? matchedFeature?.projectId ?? matchedFeature?.project
+                  );
+                  const isSelected = currentDesc
+                    ? currentDesc.code.toLowerCase() === proj.code.toLowerCase()
+                    : false;
                   return (
                     <button
                       key={proj.id}
                       type="button"
-                      onClick={async () => {
-                        const ticketId = headerPopover.ticketId;
+                      onClick={() => {
                         setHeaderPopover(null);
-                        try {
-                          const updatedMeta = await activePlanningProvider.updateMeta(ticketId, {
-                            projectId: proj.id,
-                            project: proj.code,
-                          });
-                          setMetasMap((prev) => ({
-                            ...prev,
-                            [ticketId]: updatedMeta || { ...prev[ticketId], projectId: proj.id, project: proj.code },
-                          }));
-                        } catch (err) {
-                          console.error('Failed to update project:', err);
-                        }
+                        if (isSelected || !matchedFeature) return;
+                        setMovingTicketState({
+                          ticket: matchedFeature,
+                          initialTargetProject: proj.code,
+                        });
                       }}
                       className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-[var(--accent-bg-subtle)] flex items-center justify-between font-mono transition-colors cursor-pointer ${
                         isSelected ? 'bg-[var(--accent-bg-subtle)] text-[var(--accent-primary)] font-bold' : 'text-[var(--text-secondary)]'
                       }`}
-                      title={`Assign to ${proj.name} (${proj.code})`}
+                      title={isSelected ? `Current project: ${proj.name}` : `Move ticket to ${proj.name} (${proj.code})...`}
                     >
                       <div className="flex items-center gap-2 min-w-0 pr-1">
                         <span className={`w-2 h-2 rounded-full ${proj.colors.dot} shrink-0`} />
                         <span className="truncate">{proj.name}</span>
                       </div>
-                      {isSelected && <Check size={12} className="text-sky-600 dark:text-indigo-400 shrink-0" />}
+                      {isSelected ? (
+                        <Check size={12} className="text-sky-600 dark:text-indigo-400 shrink-0" />
+                      ) : (
+                        <ArrowRight size={11} className="text-[var(--text-muted)] shrink-0" />
+                      )}
                     </button>
                   );
                 })}
@@ -5090,6 +5745,7 @@ export function PlannedWorkView({
         project={activeSettingsProject}
         availableProjects={availableProjects}
         onSelectProject={(proj) => setSelectedSettingsProjectCode(proj.code)}
+        syncReport={syncReport}
         onUpdated={(updatedProj, renamedCode) => {
           setAvailableProjects((prev) => {
             const oldCode = renamedCode?.oldCode?.toLowerCase() || updatedProj.code.toLowerCase();
@@ -5139,6 +5795,14 @@ export function PlannedWorkView({
         availableProjects={availableProjects}
       />
 
+      {/* Global Esedre Settings Modal (Data Hub Git Sync) */}
+      <GlobalGitSyncModal
+        isOpen={isGlobalSettingsOpen}
+        onClose={() => setIsGlobalSettingsOpen(false)}
+        syncReport={syncReport}
+        onUpdated={(report) => setSyncReport(report)}
+      />
+
       {/* Ticket Types & Planning Reference Modal */}
       <TicketHelpModal
         isOpen={isHelpModalOpen}
@@ -5154,6 +5818,34 @@ export function PlannedWorkView({
           availableTickets={parsedData.plannedFeatures}
           onLinked={() => {
             handleRefresh();
+          }}
+        />
+      )}
+
+      {/* Move Ticket Modal */}
+      {movingTicketState && (
+        <MoveTicketModal
+          isOpen={Boolean(movingTicketState)}
+          onClose={() => setMovingTicketState(null)}
+          sourceTicket={movingTicketState.ticket}
+          sourceMeta={metasMap[movingTicketState.ticket.ticketId]}
+          initialTargetProject={movingTicketState.initialTargetProject}
+          availableProjects={availableProjects}
+          milestones={milestones}
+          defaultAuthor={researcherUsername || 'Developer'}
+          onMoved={(res) => {
+            loadMilestones();
+            handleRefresh();
+            const firstMoved = res.moved?.[0];
+            if (firstMoved) {
+              if (
+                projectFilter !== 'all' &&
+                projectFilter.toLowerCase() !== firstMoved.toProject.toLowerCase()
+              ) {
+                setProjectFilter(firstMoved.toProject);
+              }
+              setExpandedFeatureId(`feature-${firstMoved.toKey}`);
+            }
           }}
         />
       )}

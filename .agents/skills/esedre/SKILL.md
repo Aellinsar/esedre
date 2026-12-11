@@ -5,21 +5,21 @@ description: Tooling and workflow reference for interacting with the Esedre deve
 
 # Esedre Planning & Roadmap Workflow
 
-Esedre is the developer ticketing and LLM coding partner coordination platform. The engine codebase resides in the standalone repository `aellinsar/esedre` (`../esedre`), and operates on decoupled ticket repositories (such as `aellinsar/esedre-data` configured in `~/.esedre/config.json` or `.esedre/esedre.json`). Interact with tickets via in-repo shell wrappers in `.esedre/` (`.esedre/ese` on POSIX/macOS/Linux/Git Bash, or `.\.esedre\ese.cmd` on Windows PowerShell/CMD), or the global `ese` CLI.
+Esedre is the developer ticketing and LLM coding partner coordination platform. Interact with tickets for this workspace via the local snapshot (`.esedre/snapshot.json`), Esedre MCP tools (`esedre_*`), in-repo shell wrappers in `.esedre/` (`.esedre/ese` on POSIX/macOS/Linux/Git Bash, or `.\.esedre\ese.cmd` on Windows PowerShell/CMD), or the global `ese` CLI.
 
 ## 0. Authoritative Ingress Hierarchy & Zero-Latency Context (`.esedre/snapshot.json`)
 
 All ticket discovery, inspection, and state management strictly follow this positive ingress hierarchy:
 
 1. **Step 1 (Default for Read-Only Inspection) - Local Snapshot Projection**:
-   Always read `.esedre/snapshot.json` in the workspace root first. It provides an immediate, zero-latency local projection containing all active and completed tickets, summaries, implementation plans, revision numbers, completion dates (`completedAt`), and staleness metrics (`daysSinceUpdate`).
+   Always read `.esedre/snapshot.json` in the workspace root first. It provides an immediate, zero-latency local index containing all active and completed tickets, summaries (for non-terminal tickets), links, plan presence (`hasPlan: boolean`), revision numbers, hashes (`sha1`), completion dates (`completedAt`), and staleness metrics (`daysSinceUpdate`). Full plan markdown (`planMarkdown`) and parsed specification arrays (`breakdown`, `technicalDetails`, `openQuestions`, `comments`) are intentionally omitted from the default snapshot to keep it compact; fetch them via `esedre_get_ticket` / `esedre_get_plan` (or pass `includePlans: true` / `--include-plans` when embedding plans).
 2. **Step 2 (Dynamic Queries & State Mutations) - Esedre MCP Tools**:
-   Use first-class MCP tools when active in the session (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_update_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_add_comment`).
+   Use first-class MCP tools when active in the session (`esedre_list_tickets`, `esedre_get_ticket`, `esedre_get_plan`, `esedre_save_plan`, `esedre_update_ticket`, `esedre_move_ticket`, `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`, `esedre_add_comment`, `esedre_update_comment`, `esedre_delete_comment`, `esedre_snapshot`). Mutating MCP tools automatically refresh `.esedre/snapshot.json` across affected authorized workspaces and return `snapshotRefreshed: boolean` plus `refreshedProjects: string[]` (scoped to `allowedProjects`), so you do not need to call `esedre_snapshot` manually after normal writes.
 3. **Step 3 (Terminal & Script Fallback) - In-Repo CLI Wrapper**:
-   - **POSIX (macOS, Linux, Git Bash, WSL)**: `.esedre/ese <command>` (e.g. `.esedre/ese get`, `.esedre/ese plan`, `.esedre/ese update`, `.esedre/ese lease`, `.esedre/ese snapshot`).
+   - **POSIX (macOS, Linux, Git Bash, WSL)**: `.esedre/ese <command>` (e.g. `.esedre/ese get`, `.esedre/ese plan`, `.esedre/ese update`, `.esedre/ese lease`, `.esedre/ese snapshot [--include-plans]`).
    - **Windows (PowerShell / CMD)**: `.\.esedre\ese.cmd <command>` or `.\.esedre\ese.ps1 <command>` (do not invoke the extensionless POSIX script `.esedre/ese` directly in PowerShell or `cmd.exe`, as Windows will fail or prompt to select an application to open the file).
 4. **Storage Boundary**:
-   Backing ticket hubs (such as `esedre-data`) represent data storage managed by the engine. All agent interactions with roadmap tickets flow through the snapshot projection, MCP tools, or CLI wrappers.
+   All agent interactions with roadmap tickets flow through the workspace snapshot projection (`.esedre/snapshot.json`), Esedre MCP tools, or in-repo CLI wrappers.
 
 ## 1. Model Context Protocol (MCP) Tools
 
@@ -27,23 +27,27 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 
 | Tool | Purpose | Key Arguments |
 |---|---|---|
-| `esedre_list_tickets` | List roadmap tickets with filters | `project` (e.g. `Profe`, `Esedre`, `Alce`), `status`, `type`, `priority`, `milestone`, `isBlocked`, `linkedTo`, `search`, `includePlan` |
-| `esedre_get_ticket` | Full specification, summary, comments, links, lease, revision & sha1 | `ticketId` (numeric e.g. `96` or compound e.g. `Profe-96`) |
-| `esedre_get_plan` | Active implementation plan markdown | `ticketId` (numeric or compound) |
-| `esedre_save_plan` | Save implementation plan markdown with OCC | `ticketId`, `planMarkdown`, `lastHash` |
-| `esedre_create_ticket` | Mint a new ticket with auto sequential ID | `title` (max 48 chars), `type`, `project`, `priority`, `milestone`, `effort`, `summary`, `detail` |
-| `esedre_update_ticket` | Update ticket attributes with OCC | `ticketId`, `status`, `type`, `priority`, `milestone`, `title`, `detail`, `detailMarkdown`, `complexity`, `effort`, `inDevelopment`, `featureFlag`, `lastHash` |
-| `esedre_claim_ticket` | Claim an ephemeral TTL lease on a ticket (`In Development`) | `ticketId`, `holder`/`workerId`, `agentType`/`system`, `ttlMinutes`, `branch`, `force` |
+| `esedre_list_tickets` | List roadmap tickets with filters | `project` (e.g. `Core`, `Web`, `Esedre`, or `all`), `status`, `type`, `priority`, `milestone`, `featureFlag`, `leased`, `leasedBy`, `isBlocked`, `linkedTo`, `search`, `includePlan`, `compact`, `includeCompleted` |
+| `esedre_get_ticket` | Full specification, summary, comments, links, lease, `hasPlan`, revision & sha1 (omits `planMarkdown` and `detail.raw` by default; use `esedre_get_plan` or `includePlan: true` for plans, and `detail.hasUnparsedMarkdown: true` hints code blocks/tables) | `ticketId` (numeric e.g. `12` or compound e.g. `Core-12`), `project`, `includePlan`, `includeRaw` |
+| `esedre_get_plan` | Read active implementation plan markdown (preferred tool when inspecting a ticket plan) | `ticketId` (numeric or compound), `project` |
+| `esedre_save_plan` | Save implementation plan markdown with OCC | `ticketId`, `planMarkdown`/`plan`/`content`, `lastHash` |
+| `esedre_create_ticket` | Mint a new ticket with auto sequential ID (returns `hasPlan`; omits `planMarkdown` echo unless `includePlan`/`includeContent: true`) | `title` (max 48 chars), `type`, `project`, `priority`, `milestone`, `featureFlag`, `effort`, `summary`, `detail`, `plan`, `branch`, `commit`/`commits`, `pr`/`prs`, `links` (`[{ relation, targetTicketId }]`), `includePlan`, `includeContent`, `includeRaw` |
+| `esedre_update_ticket` | Update ticket attributes & Git provenance with OCC (supports inline `comment`/`notes` & `links`; omits `planMarkdown` and unchanged `detail`/`comments` by default unless `includeContent: true`) | `ticketId`, `status`, `type`, `priority`, `milestone`, `title`, `summary`, `detail`, `detailMarkdown`, `plan`, `branch`, `commit`/`commits`, `unlinkCommit`, `pr`/`prs`, `unlinkPr`, `comment`, `links`, `complexity`, `effort`, `inDevelopment`, `featureFlag`, `lastHash`, `includePlan`, `includeDetails`, `includeContent`, `includeRaw` |
+| `esedre_claim_ticket` | Claim an ephemeral TTL lease on a ticket (`In Development`, returns updated `sha1` & `revision` and preserves OCC `lastHash` continuity) | `ticketId`, `holder`/`workerId`, `agentType`/`system`, `ttlMinutes`, `branch`, `force` |
 | `esedre_renew_lease` | Extend an active ticket lease TTL | `ticketId`, `holder`/`workerId`, `system`, `ttlMinutes` |
-| `esedre_release_ticket` | Release a ticket lease and optionally transition status | `ticketId`, `holder`/`workerId`, `system`, `finalStatus`, `notes`, `force` |
+| `esedre_release_ticket` | Release a ticket lease, retain lease `branch` on `Completed`, and optionally record commits/PRs | `ticketId`, `holder`/`workerId`, `system`, `finalStatus`, `branch`, `commit`/`commits`, `pr`/`prs`, `notes`, `force` |
 | `esedre_list_leases` | List all active unexpired ticket leases | `project` |
-| `esedre_link_ticket` | Establish bi-directional ticket relationship | `sourceTicketId`, `relation` (`relates-to` \| `blocks` \| `parent-of` \| `duplicates`), `targetTicketId`, `author` |
-| `esedre_unlink_ticket` | Remove bi-directional ticket relationship | `sourceTicketId`, `targetTicketId`, `relation` |
+| `esedre_link_ticket` | Establish bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `relation` (`relates-to` \| `blocks` \| `parent-of` \| `duplicates`), `targetTicketId`/`targetTicketIds`, `author` |
+| `esedre_unlink_ticket` | Remove bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `targetTicketId`/`targetTicketIds`, `relation` |
+| `esedre_move_ticket` | Move ticket(s) to another project (clones spec/plan/notes/attachments & migrates links; marks original `Rejected` & unlinks source milestone) | `ticketId`/`ticketIds`, `targetProject`/`to`, `linkOriginal` (default `true`), `milestoneMode` (`clone` \| `select` \| `keep` \| `clear`), `milestone`, `force` |
 | `esedre_list_milestones` | List project milestones and deliverables progress | `project` |
-| `esedre_get_milestone` | Get milestone specs, umbrella flag, and member tickets | `milestoneId` (numeric or title), `project` |
+| `esedre_get_milestone` | Get milestone specs, umbrella flag, and compact member tickets | `milestoneId` (numeric or title), `project`, `includeDetails`, `includePlan`, `includeRaw` |
 | `esedre_create_milestone` | Create a project milestone with optional umbrella flag | `title`, `project`, `featureFlag`, `status`, `targetDate`, `description` |
 | `esedre_update_milestone` | Update milestone status, umbrella flag, or title | `milestoneId`, `project`, `title`, `featureFlag`, `status`, `targetDate`, `description` |
-| `esedre_add_comment` | Append developer or agent comment | `ticketId`, `text`, `file`, `author` |
+| `esedre_add_comment` | Append developer or agent comment (auto-normalizes single-line escaped `\\n` line breaks) | `ticketId`, `text`/`content`/`comment`, `file`, `author` |
+| `esedre_update_comment` | Edit an existing ticket comment by `commentId` | `ticketId`, `commentId`, `text`/`content`/`comment`, `file`, `author` |
+| `esedre_delete_comment` | Delete an existing ticket comment by `commentId` | `ticketId`, `commentId` |
+| `esedre_snapshot` | Regenerate `.esedre/snapshot.json` on disk (e.g. in secondary Git worktrees, after external hub pulls, or with plans) and return compact confirmation summary with `refreshedProjects[]` | `project` (optional, comma-separated, or `all`), `projects` (`string[]`), `includePlans` |
 
 ## 2. Core CLI Commands (Fallback via `run_command`)
 
@@ -51,7 +55,7 @@ Both `esedre` and `ese` work interchangeably. On POSIX shells use `.esedre/ese <
 
 ### List Tickets
 ```bash
-.esedre/ese list [-p|--project <code|all>] [-s|--status <status>] [-t|--type <type>] [-P|--priority <priority>] [-m|--milestone <name>] [--blocked] [--linked-to <ticketKey>] [-q|--search <q>] [--json]
+.esedre/ese list [-p|--project <code|all>] [-s|--status <status>] [-t|--type <type>] [-P|--priority <priority>] [-m|--milestone <name|none>] [--flag <flag|none>] [--blocked] [--leased] [--leased-by <holder>] [--linked-to <ticketKey>] [-q|--search <q>] [--compact] [--include-completed | --no-include-completed] [--json]
 ```
 
 ### Read Ticket Details
@@ -61,55 +65,61 @@ Both `esedre` and `ese` work interchangeably. On POSIX shells use `.esedre/ese <
 
 ### Read or Update Implementation Plans
 ```bash
-.esedre/ese plan <ticketId>
-.esedre/ese plan <ticketId> --file <planFilePath>
-.esedre/ese plan <ticketId> --set "<markdownContent>" [--last-hash <hash>]
+.esedre/ese plan <ticketId> [--json]
+.esedre/ese plan <ticketId> --file <planFilePath> [--json]
+.esedre/ese plan <ticketId> --set "<markdownContent>" [--last-hash <hash>] [--json]
 ```
 
 ### Create a Ticket
 ```bash
-.esedre/ese create --title "..." [-p|--project <code>] [-t|--type Feature] [-P|--priority High] [-m|--milestone <name>] [--complexity Medium] [--effort "2.0 - 4.0 hours"] [--detail "<md>"] [--file <path>] [--json]
+.esedre/ese create --title "..." [-p|--project <code>] [-t|--type Feature] [-P|--priority High] [-m|--milestone <name>] [--flag <flag>] [--complexity Medium] [--effort "2.0 - 4.0 hours"] [--detail "<md>"] [--file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--link <relation>:<targetId>] [--json]
 ```
 
 ### Update Ticket Status & Attributes
 ```bash
-.esedre/ese update <ticketId> --status "In Development"
-.esedre/ese update <ticketId> --status "Completed"
-.esedre/ese update <ticketId> --type Feature -P High --complexity Medium --effort "2.0 - 4.0 hours"
+.esedre/ese update <ticketId> --status "In Development" [--json]
+.esedre/ese update <ticketId> --status "Completed" [--json]
+.esedre/ese update <ticketId> --type Feature -P High --complexity Medium --effort "2.0 - 4.0 hours" [--json]
 .esedre/ese update <ticketId> -P none           # Clears priority
 .esedre/ese update <ticketId> -m "Release 1.0"  # Links ticket to milestone (inherits umbrella feature flag)
 .esedre/ese update <ticketId> -m none           # Unlinks ticket from milestone
+.esedre/ese update <ticketId> --summary "Concise summary"   # Updates ticket summary section
 .esedre/ese update <ticketId> --detail "<markdownContent>"  # Updates specification markdown
 .esedre/ese update <ticketId> --file <detailFilePath>       # Overwrites specification from file
+.esedre/ese update <ticketId> --status "Completed" --commit HEAD --pr 42 --comment "Verified." [--json]
+.esedre/ese update <ticketId> --branch feature/my-work --unlink-commit <sha|all> --unlink-pr <n|all> [--json]
 ```
 
 ### Ticket Specification (`detail.md`) Sections
-When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or `esedre_update_ticket`), the snapshot compiler and UI parser recognize the following canonical `###` headings:
-- `### Summary`: Concise overview of the problem or feature.
+When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or `esedre_update_ticket`), the specification parser and UI recognize both `##` and `###` headings (and preserve custom headings such as `## Problem`, `## Proposed Solution`, or `## Acceptance Criteria` in `detail.breakdown`):
+- `### Summary`: Concise overview of the problem or feature (projected into `.esedre/snapshot.json` for non-terminal tickets).
 - `### Feature Breakdown` (or aliases `### Task Breakdown`, `### Fix Breakdown`, `### Implementation Breakdown`): Numbered or bulleted deliverables and fix steps (indented sub-bullets are preserved under their parent item). Use `### Fix Breakdown` or `### Task Breakdown` naturally for `Bug` and `Tools` tickets.
 - `### Technical Details` (or `### Technical Details & Architecture`): Bold-keyed architectural notes (e.g. `- **Architecture**: ...`, `- **Key Modules**: ...`, `- **Root Cause**: ...`, `- **Technical Detail**: ...`).
-- `### Open Questions` (or `### Open Questions & Decisions`): Unresolved design questions (`- **QuestionId**: Question text?`), which populate `openQuestions[]` in `.esedre/snapshot.json`.
+- `### Open Questions` (or `### Open Questions & Decisions`): Unresolved design questions (`- **QuestionId**: Question text?`), which populate `detail.openQuestions[]` in `esedre_get_ticket` / `ese get`.
 
 ### Ticket Leases (`ese lease`)
 ```bash
 .esedre/ese lease claim <ticketId> [--worker-id <id>] [--system <name>] [--ttl <minutes>] [--branch <branch>] [--force] [--json]
 .esedre/ese lease renew <ticketId> [--worker-id <id>] [--system <name>] [--ttl <minutes>] [--json]
-.esedre/ese lease release <ticketId> [--worker-id <id>] [--system <name>] [--status <Completed|Planned>] [--notes "..."] [--force] [--json]
+.esedre/ese lease release <ticketId> [--worker-id <id>] [--system <name>] [--status <Completed|Planned>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
 .esedre/ese lease list [-p|--project <code|all>] [--json]
 # Top-level aliases: ese claim, ese renew, ese release, ese leases
 ```
 
-### Append Comments or Notes
+### Append, Edit, or Delete Comments
 ```bash
-.esedre/ese comment <ticketId> "Verified implementation." --author "Agent"
-.esedre/ese comment <ticketId> --file <commentFilePath> --author "Agent"
-.esedre/ese comment <ticketId> --text "Verified implementation." --author "Agent"
+.esedre/ese comment <ticketId> "Verified implementation." --author "Agent" [--json]
+.esedre/ese comment <ticketId> --file <commentFilePath> --author "Agent" [--json]
+.esedre/ese comment <ticketId> --text "Verified implementation." --author "Agent" [--json]
+.esedre/ese comment edit <ticketId> <commentId> "Updated verification note." [--json]
+.esedre/ese comment delete <ticketId> <commentId> [--json]
 ```
 
-### Link or Unlink Tickets
+### Link, Unlink, or Move Tickets
 ```bash
-.esedre/ese link <sourceId> <relation> <targetId> [--author "..."]
-.esedre/ese unlink <sourceId> <targetId> [--relation <relation>]
+.esedre/ese link <sourceId> <relation> <targetId...> [--author "..."] [--json]
+.esedre/ese unlink <sourceId> <targetId...> [--relation <relation>] [--json]
+.esedre/ese move <ticketId...> --to <project> [--link | --no-link] [--milestone-mode <clone|select|keep|clear>] [-m <milestone|none>] [--json]
 # Supported relations: relates-to, blocks, parent-of, duplicates
 # Inverse reciprocal links are automatically synchronized.
 ```
@@ -117,7 +127,7 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 ### Manage Milestones & Umbrella Feature Flags
 ```bash
 .esedre/ese milestone list [-p|--project <code>] [--json]
-.esedre/ese milestone get <id|title> [-p|--project <code>] [--json]
+.esedre/ese milestone get <id|title> [-p|--project <code>] [--include-details] [--include-plan] [--include-raw] [--json]
 .esedre/ese milestone create --title "..." [-p|--project <code>] [--flag <flag>] [--status <status>] [--target-date <YYYY-MM-DD>] [--description "..."] [--json]
 .esedre/ese milestone update <id|title> [-p|--project <code>] [--title "..."] [--flag <flag|none>] [--status <status>] [--target-date <YYYY-MM-DD>] [--description "..."] [--json]
 .esedre/ese milestone delete <id|title> [-p|--project <code>] [--json]
@@ -125,9 +135,11 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 
 ### Regenerate Snapshot
 ```bash
-.esedre/ese snapshot
-.esedre/ese refresh
+# Returns compact confirmation receipt in --json mode; pass --full to stream the full ProjectSnapshot payload
+.esedre/ese snapshot [-p|--project <code|c1,c2|all>] [--projects <c1,c2>] [-a|--all] [--include-plans] [--full] [--json]
+.esedre/ese refresh [-p|--project <code|c1,c2|all>] [--projects <c1,c2>] [-a|--all] [--include-plans] [--full] [--json]
 ```
+Each Git checkout or secondary `git worktree` maintains its own `.gitignored` `.esedre/snapshot.json`. Fresh checkouts and worktrees hydrate lazily on the first MCP read (`ensureProjectSnapshotsIfMissing`); when switching into an existing secondary worktree or after pulling external data hub commits, run `esedre_snapshot` (or `.esedre/ese snapshot`) to refresh that checkout on demand.
 
 ### Server Lifecycle & Daemon Management
 ```bash
@@ -145,6 +157,9 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 
 # Stop background server daemon
 .esedre/ese stop [--port 5674] [--quiet] [--json]
+
+# Synchronize dedicated Esedre data hub locally (--commit-only) or with Git remote
+.esedre/ese sync [--status] [--commit-only] [--pull] [--push] [--all] [--json]
 ```
 
 ## 3. Embedded View & Theme Token Contract
@@ -169,7 +184,7 @@ If the host application declares any or all of the 12 core design tokens on `:ro
 - **Universal Type Naming**: Always use `type` (`Feature`, `Platform`, `Tools`, `Idea`, `Bug`). The legacy name `category` is deprecated.
 - **Ticket Priority**: The `priority` field is optional (`Critical`, `High`, `Medium`, `Low`, or unset/null). Backwards compatible with legacy tickets lacking a priority field. To clear via CLI use `-P none` or `--priority none` (in code/MCP, pass `null` or `'none'`).
 - **Milestones & Umbrella Feature Flags**: Milestones group tickets into deliverables with completion metrics. Milestones can declare an optional umbrella feature flag which member tickets inherit automatically. Unlinking a ticket (`-m none`) removes inherited flags.
-- **Compound IDs for Multi-Project Portfolios**: In `project=all`, ticket IDs are `${projectCode}-${id}` (e.g. `Profe-1`, `Esedre-1`). DOM anchors strictly use `feature-card-${projectCode}-${id}`.
+- **Compound IDs for Multi-Project Portfolios**: In `project=all`, ticket IDs are `${projectCode}-${id}` (e.g. `Core-1`, `Esedre-1`). DOM anchors strictly use `feature-card-${projectCode}-${id}`.
 - **Never delete tickets** directly via filesystem.
 - **Workspace Scoping**: An LLM coding partner operates strictly within the authorized project scope declared in the local repository configuration. Central repository linking and system-level configuration are managed separately; focus roadmap work, implementation plans, and verification notes on this project.
 - **Secret Developer Hash Route (`#/planner`, `#/plan`, `#planner`, `#plan`)**:

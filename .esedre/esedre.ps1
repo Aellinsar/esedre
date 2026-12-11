@@ -9,6 +9,10 @@ try {
 } catch {}
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($env:ESEDRE_BUNDLE_PATH -and (Test-Path $env:ESEDRE_BUNDLE_PATH)) {
+    & node $env:ESEDRE_BUNDLE_PATH @args
+    exit $LASTEXITCODE
+}
 
 $inRepoEsedre = Join-Path $scriptDir "..\dist\esedre.mjs"
 if (Test-Path $inRepoEsedre) {
@@ -23,6 +27,11 @@ if (Test-Path $siblingEsedre) {
 $distEsedre = Join-Path $scriptDir "..\esedre\dist\esedre.mjs"
 if (Test-Path $distEsedre) {
     & node $distEsedre @args
+    exit $LASTEXITCODE
+}
+$eseMjsLauncher = Join-Path $scriptDir "ese.mjs"
+if (Test-Path $eseMjsLauncher) {
+    & node $eseMjsLauncher @args
     exit $LASTEXITCODE
 }
 $nodeModulesEsedre = Join-Path $scriptDir "..\node_modules\esedre\dist\esedre.mjs"

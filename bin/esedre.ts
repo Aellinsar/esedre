@@ -2,17 +2,22 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { FilesystemStorageAdapter } from '../src/storage/filesystem.js';
-import { StorageAdapter } from '../src/storage/adapter.js';
+import { StorageAdapter, MoveMilestoneMode } from '../src/storage/adapter.js';
+import { createStorageAdapter } from '../src/storage/index.js';
 import { SecurityFilter } from '../src/securityFilter.js';
-import { formatTicketListTable, formatTicketDetail, formatMilestoneListTable, formatLeaseListTable, colors, normalizeDashesAndMojibake, normalizePriority } from '../src/utils/formatter.js';
+import { formatTicketListTable, formatTicketDetail, formatMilestoneListTable, formatLeaseListTable, colors, normalizeDashesAndMojibake, normalizePriority, isClearSentinel, validateTicketType } from '../src/utils/formatter.js';
+import { parseCliArgs, ParsedCliArgs } from '../src/utils/cliArgs.js';
 import { EsedreMcpServer } from '../src/mcp/server.js';
-import { TicketType, TicketCategory, TicketStatus, TicketPriority, Milestone, MilestoneStatus, ProjectDescriptor, EsedreConflictError, EsedreLeaseConflictError, TicketLinkRelation } from '../src/types.js';
+import { handleAntigravityPreToolHookCli } from '../src/mcp/antigravityHook.js';
+import { TicketType, TicketCategory, TicketStatus, TicketPriority, Milestone, MilestoneStatus, ProjectDescriptor, EsedreConflictError, EsedreLeaseConflictError, TicketLinkRelation, isTerminalTicketStatus } from '../src/types.js';
 import { resolveWorkerIdentity } from '../src/utils/identity.js';
 import { initLogger } from '../src/utils/logger.js';
 import {
   findEsedreConfig,
   EsedreAuthorizationError,
+  isProjectAuthorized,
   validateProjectCode,
   validateProjectName,
   getGlobalConfigPath,
@@ -23,25 +28,38 @@ import {
   setGlobalConfigKey,
   getGlobalConfigKey,
   resolvePorts,
+  resolveGitSyncConfig,
+  resolveSyncCliStages,
   expandHome,
   writeGlobalVersion,
   DEFAULT_ESEDRE_PORT,
   MAX_PROJECT_CODE_LENGTH,
   MAX_PROJECT_NAME_LENGTH,
 } from '../src/config.js';
+import { globalGitSyncCoordinator, getGitSyncStatusReport } from '../src/sync/gitSync.js';
 import { detectProjectManifest } from '../src/utils/manifestDetector.js';
-import { generateProjectSnapshot } from '../src/snapshot.js';
+import { generateProjectSnapshot, getConflictingWorkspaceProjectCode } from '../src/snapshot.js';
 import {
   configureWorkspace,
   initWorkspace,
   initHub,
   CURRENT_ESEDRE_VERSION,
+  CURRENT_DATA_VERSION,
   findViteConfig,
   findOutdatedWrappers,
   upgradeAllWorkspaces,
+  upgradeProjectData,
+  setupGlobalAntigravityMcpConfig,
 } from '../src/upgrade.js';
+import {
+  EsedreVersionError,
+  getProjectSchemaVersion,
+  checkProjectCompatibility,
+} from '../src/migrations/index.js';
 import { startGatewayCluster } from '../src/server/gateway.js';
-import { startDaemon, stopDaemon, getDaemonStatus, printDaemonLogs } from '../src/server/daemon.js';
+import { startDaemon, stopDaemon, getDaemonStatus, getRemoteDaemonStatus, printDaemonLogs } from '../src/server/daemon.js';
+function resolveCliFilePath(rawPath: string): string { const expanded = expandHome(rawPath.trim()); return path.resolve(process.platform === 'win32' ? expanded : expanded.replace(/\\/g, '/')); }
+function normalizeCliMultiline(val: string): string { const cleaned = normalizeDashesAndMojibake(val).replace(/\r\n/g, '\n').replace(/\r/g, '\n'); const unescaped = cleaned.replace(/\\r\\n/g, '\n').replace(/\\n\\n/g, '\n\n').replace(/\\n(?=\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```))/g, '\n').replace(/(^|[^\s.\\])([.!?;\)\]`"'])\s*\\n/g, '$1$2\n'); return /[A-Za-z]:\\|\.\\|\.\.\\/.test(unescaped) ? unescaped : unescaped.replace(/\\n/g, '\n'); }
 
 function printHelp(config?: any): void {
   const port = config?.port || DEFAULT_ESEDRE_PORT;
@@ -61,9 +79,9 @@ ${colors.bold}USAGE:${colors.reset}
   ese <command> [options]
 
 ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
-  ${colors.bold}list${colors.reset}        [-p|--project <code|all>] [-s|--status <status>] [-t|--type <type>] [-q|--search <q>] [--json]
+  ${colors.bold}list${colors.reset}        [-p|--project <code|all>] [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [-m|--milestone <m|none>] [--flag <f|none>] [--blocked] [--leased] [--leased-by <h>] [--linked-to <key>] [-q|--search <q>] [--compact] [--no-include-completed] [--json]
                List roadmap tickets with optional filters (defaults to active project).
-               • Status values: 'Planned', 'In Development', 'Completed', 'Rejected'
+               • Status values: 'Planned', 'In Development', 'Completed', 'Rejected' (or 'active'/'closed')
                • Type values:   'Feature', 'Platform', 'Tools', 'Idea', 'Bug'
 
   ${colors.bold}get${colors.reset}         <id...> [--json]
@@ -72,27 +90,32 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}plan${colors.reset}        <id> [--file <path> | --set "<markdown>"] [--last-hash <sha1>] [--json]
                View or update implementation plan with optimistic concurrency control.
 
-  ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--json]
+  ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--link <rel>:<targetId>] [--json]
                Mint a new roadmap ticket with sequential numeric ID.
 
-  ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--detail "<md>"] [--file <path>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--json]
-               Mutate ticket status, type, priority, title, complexity, effort, active state, or feature flag with OCC protection.
+  ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b|none>] [--commit <sha|HEAD|url>] [--unlink-commit <sha|all>] [--pr <n|url>] [--unlink-pr <n|all>] [--comment "..."] [--link <rel>:<targetId>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--include-content] [--json]
+               Mutate ticket status, type, priority, title, complexity, effort, summary, detail, plan, Git provenance, active state, feature flag, comment, or links with OCC protection.
 
-  ${colors.bold}comment${colors.reset}     <id> ["<text>"] [--file <path>] [--text "..."] [--author "..."] [--json]
-               Append a research finding, test verification, or note to ticket history.
+  ${colors.bold}comment${colors.reset}     [<id> ["<text>"] | edit <id> <commentId> "<text>" | delete <id> <commentId>] [--file <path>] [--text|--content "..."] [--author "..."] [--json]
+               Append, edit, or delete a research finding, test verification, or note in ticket history.
 
-  ${colors.bold}link${colors.reset}        <sourceId> <relation> <targetId> [--author "..."] [--json]
-               Establish a bi-directional link between two tickets (within or across projects).
+  ${colors.bold}link${colors.reset}        <sourceId> <relation> <targetId...> [--author "..."] [--json]
+               Establish bi-directional link(s) between a source ticket and one or more target tickets (within or across projects).
                • Relations: 'relates-to', 'blocks', 'blocked-by', 'parent-of', 'child-of', 'duplicates', 'duplicated-by'
 
-  ${colors.bold}unlink${colors.reset}      <sourceId> <targetId> [--json]
-               Remove a link between two tickets and its reciprocal link.
+  ${colors.bold}unlink${colors.reset}      <sourceId> <targetId...> [--relation <rel>] [--json]
+               Remove bi-directional link(s) between a source ticket and one or more target tickets.
 
-  ${colors.bold}lease${colors.reset}       [claim <id> | release <id> | renew <id> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--notes "..."] [--force] [--json]
+  ${colors.bold}move${colors.reset}        <id...> --to <project> [--link | --no-link] [--milestone-mode <clone|select|keep|clear>] [--clone-milestone] [-m <milestone|none>] [--force] [-y] [--json]
+               Move one or more tickets to another project (clones ticket artifacts & links into target project and marks original Rejected).
+               • Shorthand: ese move <id...> <targetProject>
+
+  ${colors.bold}lease${colors.reset}       [claim <id> | release <id> | renew <id> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
                Coordinate multi-agent / multi-machine ticket ownership via TTL-backed advisory leases.
 
-  ${colors.bold}snapshot, refresh${colors.reset} [--project <code>] [--json]
+  ${colors.bold}snapshot, refresh${colors.reset} [-p|--project <code|c1,c2|all>] [--projects <c1,c2>] [-a|--all] [--include-plans] [--full] [--json]
                Generate lean read-only projection snapshot (.esedre/snapshot.json) for zero-latency agent context.
+               • Emits compact JSON receipt in --json mode (pass --full for full payload); run in secondary Git worktrees or after hub pulls to refresh on demand.
 
   ${colors.bold}milestone${colors.reset}   [list | get <id> | create | update <id> | delete <id>] [options] [--json]
                Manage project milestones with optional umbrella feature flags.
@@ -110,11 +133,18 @@ ${colors.bold}SERVICE DAEMON COMMANDS:${colors.reset}
   ${colors.bold}stop${colors.reset}        [--port <n>] [--quiet] [--json]
                Stop the running Esedre background server daemon.
 
-  ${colors.bold}status${colors.reset}      [--port <n>] [--json]
-               Check health, uptime, and diagnostics of the running Esedre server.
+  ${colors.bold}status${colors.reset}      [--port <n>] [--host <url>] [--json]
+               Check health, uptime, and diagnostics of the running local or remote Esedre server.
 
   ${colors.bold}logs${colors.reset}        [--port <n>] [--lines <n>]
                Tail recent logs from the Esedre background server.
+
+  ${colors.bold}sync${colors.reset}        [--status | -s] [--commit-only] [--pull | --no-pull] [--push | --no-push] [--commit | --no-commit] [--all] [--hub <path>] [--json]
+               Synchronize configured Esedre data hub repository (esedre-data) locally (--commit-only / --no-push) or with its Git remote.
+               • Commit Only: ese sync --commit-only       (stage & commit dirty hub files locally; zero network push)
+               • Pull Only:   ese sync --pull              (fetch & rebase upstream commits without committing dirty files)
+               • Push Only:   ese sync --push --no-commit  (push existing local commits without committing dirty files)
+               • Full Sync:   ese sync --all               (commit + fetch/rebase + push to remote)
 
   ${colors.bold}mcp${colors.reset}         Start the Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for autonomous LLM coding agents.
 
@@ -128,17 +158,18 @@ ${colors.bold}DEVELOPER ADMINISTRATION (Human Setup & Configuration):${colors.re
                Inspect or mutate central Esedre configuration (~/.esedre/config.json).
                • add <path>       Link an external project repository (federated projects map) or register a data hub (dataDir)
                • remove <target>  Unlink a project or data hub
-               • set <key> <val>  Update a central configuration setting
+               • set <key> <val>  Update a central configuration setting (e.g. sync.autoCommit true, sync.autoPush true, sync.mode commit-only, server.host http://<ip>:5674)
 
-  ${colors.bold}upgrade${colors.reset}     [<path>] [--all|-a] [--force|-f] [--json]
-               Upgrade workspace configuration schema, wrappers, and agent skills. Refreshes snapshot.
-               Pass --all (-a) to upgrade all registered projects in central ~/.esedre/config.json.
+  ${colors.bold}upgrade${colors.reset}     [<path>] [-p|--project <code>] [--all|-a] [--force|-f] [--json]
+               Upgrade workspace configuration schema, wrappers, MCP configs, agent skills, and project data schema. Registers workspace in ~/.esedre/config.json and refreshes snapshot.
+               Pass --project (-p) <code> to run storage schema migrations on a specific project.
+               Pass --all (-a) to upgrade all registered workspaces and project schemas in central ~/.esedre/config.json.
                Pass --force to overwrite customized skills with the latest official template.
 
   ${colors.bold}projects${colors.reset}    [--json]
                List registered workspace projects, project codes (e.g. 'CORE', 'WEB', 'DOCS'), and descriptions.
 
-  ${colors.bold}project${colors.reset}     [set <code> [-n|--name <name>] [-d|--desc <text>] | rename <old> <new>] [--json]
+  ${colors.bold}project${colors.reset}     [set <code> [-n|--name <name>] [-d|--desc <text>] [--repo <url|none>] | rename <old> <new>] [--json]
                Inspect, update metadata, or rename workspace projects.
 
   ${colors.bold}rename-project${colors.reset} <oldCode> <newCode> [-n|--name <name>] [--json]
@@ -146,22 +177,39 @@ ${colors.bold}DEVELOPER ADMINISTRATION (Human Setup & Configuration):${colors.re
 
 ${colors.bold}OPTIONS:${colors.reset}
   -a, --all            Apply operation across all registered projects in central configuration.
-  -p, --project <code> Project code (e.g. CORE, ALCE, DOCS).
-  -n, --name <name>    Project display name (e.g. "Alce Web Reader").
+  -p, --project <code> Project code (or comma-separated codes for 'snapshot').
+  --projects <c1,c2>   Explicit comma-separated project filter for 'snapshot' / 'refresh'.
+  -n, --name <name>    Project display name (e.g. "Web Application").
   -t, --type <type>    Ticket type ('Feature', 'Platform', 'Tools', 'Idea', 'Bug').
   -P, --priority <prio> Ticket priority ('Critical', 'High', 'Medium', 'Low', 'none').
-  -m, --milestone <name|id> Ticket milestone association.
+  -m, --milestone <name|id> Ticket milestone association ('none' to unlink).
   -s, --status <stat>  Ticket status ('Planned', 'In Development', 'Completed', 'Rejected').
   -q, --search <query> Case-insensitive substring search query.
   -r, --relation <rel> Link relation type ('relates-to', 'blocks', 'blocked-by', etc.).
-  --to <targetId>      Target ticket ID for link/unlink commands.
+  --to <target>        Target ticket ID (for 'link'/'unlink') or target project code (for 'move').
   --blocked            Filter tickets that are blocked by uncompleted tickets.
   --linked-to <key>    Filter tickets that are linked to a specific ticket.
+  --branch <b|none>    Associate or clear a Git branch name on a ticket ('create', 'update', 'lease').
+  --commit <sha|HEAD|url> Attach a Git commit SHA, 'HEAD', or GitHub/GitLab commit URL to a ticket.
+  --unlink-commit <sha|all> Remove an attached commit SHA (or 'all') from a ticket.
+  --pr <n|url>         Attach a pull request number or URL to a ticket.
+  --unlink-pr <n|all>  Remove an attached pull request number (or 'all') from a ticket.
+  --summary "<s>"      Concise feature or bug summary during create or update.
   --detail "<md>"      Specification markdown for ticket detail during create or update.
   --file <path>        Path to markdown file for detail (create, update), implementation plan (plan), or comment (comment).
+  --plan "<md>"        Implementation plan markdown for ticket during create or update.
+  --plan-file <path>   Path to markdown file for implementation plan during create or update.
+  --include-plans      Embed full planMarkdown entries when generating '.esedre/snapshot.json'.
+  --include-content    Include full detail, planMarkdown, and comments in 'update'/'link' --json receipts.
+  --commit-only       Stage and commit data hub changes locally without pulling or pushing (for 'sync').
+  --pull / --no-pull  Enable or skip remote fetch and rebase during 'sync'.
+  --push / --no-push  Enable or skip remote push during 'sync'.
+  --commit / --no-commit Enable or skip local staging and commit during 'sync'.
+  --host <url|local>   Override target remote Esedre daemon host URL (or 'local' for local disk).
+  --full              Stream full serialized ProjectSnapshot payload to stdout during 'snapshot --json'.
   --json              Output raw machine-readable JSON (strongly recommended for autonomous LLM coding agents).
   --last-hash <hash>  Optimistic concurrency control: last known sha1 hash of the ticket from 'get'.
-  --force             Bypass optimistic concurrency last-hash conflict checks on writes.
+  --force             Bypass optimistic concurrency last-hash or lease conflict checks on writes.
   -v, --version       Show the current version number.
   -h, --help          Show this help reference.
 
@@ -175,7 +223,9 @@ ${colors.bold}TYPICAL AGENT WORKFLOW:${colors.reset}
 `);
 }
 
-function parseArgs(rawArgs: string[]): { command: string; positionals: string[]; flags: Record<string, string | boolean> } {
+function parseArgs(rawArgs: string[]): ParsedCliArgs {
+  return parseCliArgs(rawArgs);
+  const multiFlags: Record<string, string[]> = {};
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
 
@@ -188,6 +238,8 @@ function parseArgs(rawArgs: string[]): { command: string; positionals: string[];
       const next = rawArgs[i + 1];
       if (next !== undefined && !next.startsWith('-')) {
         flags[key] = next;
+        if (!multiFlags[key]) multiFlags[key] = [];
+        multiFlags[key].push(next);
         i++;
       } else {
         flags[key] = true;
@@ -202,6 +254,8 @@ function parseArgs(rawArgs: string[]): { command: string; positionals: string[];
         const next = rawArgs[i + 1];
         if (next !== undefined && !next.startsWith('-')) {
           flags[key] = next;
+        if (!multiFlags[key]) multiFlags[key] = [];
+        multiFlags[key].push(next);
           i++;
         } else {
           flags[key] = true;
@@ -230,7 +284,7 @@ function parseArgs(rawArgs: string[]): { command: string; positionals: string[];
   if (flags['f'] && !flags['foreground']) flags['foreground'] = flags['f'];
   if (flags['a'] && !flags['all']) flags['all'] = flags['a'];
 
-  return { command, positionals, flags };
+  return { command, positionals, flags, multiFlags };
 }
 
 function printDuplicateProjectWarnings(storage: StorageAdapter, isJson: boolean): void {
@@ -243,6 +297,257 @@ function printDuplicateProjectWarnings(storage: StorageAdapter, isJson: boolean)
   }
 }
 
+async function refreshCliSnapshotAfterMutation(
+  storage: StorageAdapter,
+  discovered: { workspaceRoot: string; config?: any },
+  projectCodes: (string | undefined | null)[]
+): Promise<void> {
+  const seen = new Set<string>();
+  const configuredCode =
+    typeof discovered.config?.projectCode === 'string' && discovered.config.projectCode.trim()
+      ? discovered.config.projectCode.trim()
+      : undefined;
+
+  for (const rawCode of projectCodes) {
+    if (!rawCode || typeof rawCode !== 'string' || !rawCode.trim()) continue;
+    const code = rawCode.trim();
+    const lower = code.toLowerCase();
+    if (lower === 'all' || seen.has(lower)) continue;
+    seen.add(lower);
+    try {
+      let targetOutputDir: string | undefined;
+      if (configuredCode && configuredCode.toLowerCase() === lower) {
+        targetOutputDir = discovered.workspaceRoot;
+      } else {
+        targetOutputDir = storage.getProjectRepoRoot?.(code);
+        if (
+          !targetOutputDir &&
+          !configuredCode &&
+          !getConflictingWorkspaceProjectCode(discovered.workspaceRoot, code)
+        ) {
+          const existingSnapPath = path.join(discovered.workspaceRoot, '.esedre', 'snapshot.json');
+          if (fs.existsSync(existingSnapPath)) {
+            try {
+              const rawSnap = JSON.parse(fs.readFileSync(existingSnapPath, 'utf-8'));
+              if (rawSnap?.projectCode && String(rawSnap.projectCode).trim().toLowerCase() === lower) {
+                targetOutputDir = discovered.workspaceRoot;
+              }
+            } catch {}
+          }
+        }
+      }
+      if (
+        targetOutputDir &&
+        fs.existsSync(targetOutputDir) &&
+        !getConflictingWorkspaceProjectCode(targetOutputDir, code)
+      ) {
+        await generateProjectSnapshot(storage, code, targetOutputDir);
+      }
+    } catch {}
+  }
+}
+
+async function depositExistingProjectSnapshots(options?: {
+  primaryTargetDir?: string;
+  primaryProjectCode?: string;
+  hostFlag?: string;
+  onlyIfMissingForSecondary?: boolean;
+}): Promise<{
+  primarySnapshot?: { totalTickets: number; projectCode: string; dir: string };
+  deposited: Array<{ projectCode: string; dir: string; totalTickets: number }>;
+}> {
+  const deposited: Array<{ projectCode: string; dir: string; totalTickets: number }> = [];
+  const seenDirs = new Set<string>();
+  let primarySnapshot: { totalTickets: number; projectCode: string; dir: string } | undefined;
+
+  if (options?.primaryTargetDir && options?.primaryProjectCode) {
+    const resolvedDir = path.resolve(options.primaryTargetDir);
+    seenDirs.add(resolvedDir.toLowerCase());
+    try {
+      const freshDiscovered = findEsedreConfig(resolvedDir, { fallbackToGlobal: true });
+      const { storage: freshStorage } = createStorageAdapter(freshDiscovered, {
+        hostFlag: options.hostFlag,
+        projectCode: options.primaryProjectCode,
+      });
+      const snap = await generateProjectSnapshot(freshStorage, options.primaryProjectCode, resolvedDir);
+      primarySnapshot = {
+        projectCode: options.primaryProjectCode,
+        dir: resolvedDir,
+        totalTickets: snap.totalTickets,
+      };
+      deposited.push(primarySnapshot);
+    } catch {}
+  }
+
+  const candidateProjects: Array<{ code: string; dir: string }> = [];
+  try {
+    const globalCfg = readGlobalConfig();
+    if (globalCfg?.projects && typeof globalCfg.projects === 'object') {
+      for (const [code, rawPath] of Object.entries(globalCfg.projects)) {
+        if (!code || typeof rawPath !== 'string' || !rawPath.trim() || /^https?:\/\//i.test(rawPath.trim())) continue;
+        const resolved = path.resolve(expandHome(rawPath.trim()));
+        candidateProjects.push({ code: code.trim(), dir: resolved });
+      }
+    }
+  } catch {}
+
+  if (options?.primaryTargetDir) {
+    try {
+      const freshDisc = findEsedreConfig(options.primaryTargetDir, { fallbackToGlobal: true });
+      if (freshDisc.config?.projects && typeof freshDisc.config.projects === 'object') {
+        for (const [code, rawPath] of Object.entries(freshDisc.config.projects)) {
+          if (!code || typeof rawPath !== 'string' || !rawPath.trim() || /^https?:\/\//i.test(rawPath.trim())) continue;
+          const resolved = path.resolve(options.primaryTargetDir, expandHome(rawPath.trim()));
+          candidateProjects.push({ code: code.trim(), dir: resolved });
+        }
+      }
+    } catch {}
+  }
+
+  for (const item of candidateProjects) {
+    const normDir = item.dir.toLowerCase();
+    if (seenDirs.has(normDir)) continue;
+    seenDirs.add(normDir);
+    if (!fs.existsSync(item.dir)) continue;
+    const esedreDir = path.join(item.dir, '.esedre');
+    const hasEsedreConfig =
+      fs.existsSync(path.join(esedreDir, 'esedre.json')) || fs.existsSync(path.join(item.dir, 'esedre.json'));
+    if (!hasEsedreConfig) continue;
+
+    if (options?.onlyIfMissingForSecondary) {
+      const snapPath = path.join(esedreDir, 'snapshot.json');
+      if (fs.existsSync(snapPath)) continue;
+    }
+
+    try {
+      const wsDiscovered = findEsedreConfig(item.dir, { fallbackToGlobal: true });
+      const effectiveCode = wsDiscovered.config?.projectCode || item.code;
+      const { storage: wsStorage } = createStorageAdapter(wsDiscovered, {
+        hostFlag: options?.hostFlag,
+        projectCode: effectiveCode,
+      });
+      const snap = await generateProjectSnapshot(wsStorage, effectiveCode, item.dir);
+      deposited.push({
+        projectCode: effectiveCode,
+        dir: item.dir,
+        totalTickets: snap.totalTickets,
+      });
+    } catch {}
+  }
+
+  return { primarySnapshot, deposited };
+}
+
+function parseCreateLinkSpecs(
+  multiFlags: Record<string, string[]>,
+  flags: Record<string, string | boolean>
+): Array<{ relation: TicketLinkRelation; targetTicketId: string }> | undefined {
+  const rawEntries: string[] = [
+    ...(multiFlags['link'] || []),
+    ...(multiFlags['links'] || []),
+  ];
+  if (rawEntries.length === 0) {
+    if (typeof flags['link'] === 'string') rawEntries.push(flags['link']);
+    if (typeof flags['links'] === 'string') rawEntries.push(flags['links']);
+  }
+  const specs: Array<{ relation: TicketLinkRelation; targetTicketId: string }> = [];
+  for (const raw of rawEntries) {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx > 0) {
+        const rel = trimmed.slice(0, colonIdx).trim().toLowerCase().replace(/_/g, '-') as TicketLinkRelation;
+        const target = trimmed.slice(colonIdx + 1).trim();
+        if (target) {
+          specs.push({ relation: rel, targetTicketId: target });
+        }
+      } else {
+        specs.push({ relation: 'relates-to', targetTicketId: trimmed });
+      }
+    }
+  }
+  return specs.length > 0 ? specs : undefined;
+}
+
+function collectCliRefValues(
+  multiFlags: Record<string, string[]>,
+  flags: Record<string, string | boolean>,
+  keys: string[]
+): string[] | undefined {
+  const rawEntries: string[] = [];
+  for (const k of keys) {
+    if (Array.isArray(multiFlags[k]) && multiFlags[k].length > 0) {
+      rawEntries.push(...multiFlags[k]);
+    } else if (typeof flags[k] === 'string') {
+      rawEntries.push(flags[k] as string);
+    }
+  }
+  const values: string[] = [];
+  for (const raw of rawEntries) {
+    if (/^https?:\/\//i.test(raw.trim())) {
+      values.push(raw.trim());
+      continue;
+    }
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) values.push(trimmed);
+    }
+  }
+  return values.length > 0 ? values : undefined;
+}
+
+function formatCompactCliMutationTicket(
+  ticket: any,
+  options: {
+    includePlan?: boolean;
+    includeDetails?: boolean;
+    includeContent?: boolean;
+    includeRaw?: boolean;
+  } = {}
+): Record<string, any> {
+  if (!ticket || typeof ticket !== 'object' || !ticket.meta) return ticket;
+  const includeContent = Boolean(options.includeContent);
+  const includePlan = Boolean(options.includePlan || includeContent);
+  const includeRaw = Boolean(options.includeRaw);
+  const includeDetails = Boolean(options.includeDetails || includeContent || includeRaw);
+
+  const hasPlan = Boolean(ticket.planMarkdown && String(ticket.planMarkdown).trim().length > 0);
+  const { links: _ml, lease: _mle, ...cleanMeta } = ticket.meta;
+  const cleanDescriptor = ticket.projectDescriptor
+    ? (() => {
+        const { colors: _c, ...rest } = ticket.projectDescriptor;
+        return rest;
+      })()
+    : undefined;
+
+  let detailOut: any;
+  if (includeDetails && ticket.detail) {
+    if (includeRaw) {
+      detailOut = ticket.detail;
+    } else {
+      const { raw: _r, ...rest } = ticket.detail;
+      detailOut = rest;
+    }
+  } else if (includeRaw && ticket.detail?.raw !== undefined) {
+    detailOut = { raw: ticket.detail.raw };
+  }
+
+  return {
+    meta: cleanMeta,
+    links: ticket.links || [],
+    isBlocked: Boolean(ticket.isBlocked),
+    sha1: ticket.sha1 || ticket.meta.sha1,
+    lastHash: ticket.lastHash || ticket.sha1 || ticket.meta.sha1,
+    hasPlan,
+    lease: ticket.lease ?? null,
+    ...(cleanDescriptor ? { projectDescriptor: cleanDescriptor } : {}),
+    ...(detailOut !== undefined ? { detail: detailOut } : {}),
+    ...(includePlan ? { planMarkdown: ticket.planMarkdown ?? null } : {}),
+    ...(includeDetails ? { comments: ticket.comments || [] } : {}),
+  };
+}
+
 async function main(): Promise<void> {
   // Ensure UTF-8 output encoding for standard streams
   if (process.stdout && typeof (process.stdout as any).setDefaultEncoding === 'function') {
@@ -253,7 +558,12 @@ async function main(): Promise<void> {
   }
 
   const rawArgs = process.argv.slice(2);
-  const { command, positionals, flags } = parseArgs(rawArgs);
+  const parsedCli = parseArgs(rawArgs);
+  const { command, positionals, flags, multiFlags } = parsedCli;
+  if (parsedCli.error) {
+    console.error(`${colors.red}Error: ${parsedCli.error}${colors.reset}`);
+    process.exit(1);
+  }
   initLogger({ debug: Boolean(flags['debug']) });
 
   try {
@@ -278,15 +588,18 @@ async function main(): Promise<void> {
     return;
   }
 
-  // SecurityFilter wraps raw FilesystemStorageAdapter
-  const rawStorage = new FilesystemStorageAdapter(discovered.workspaceRoot, discovered.config);
-  const storage = new SecurityFilter(rawStorage, discovered.config);
+  const hostFlag = typeof flags['host'] === 'string' ? flags['host'] : undefined;
+  const { rawStorage, storage, remoteHost } = createStorageAdapter(discovered, {
+    hostFlag,
+    projectCode: typeof flags['project'] === 'string' && flags['project'] !== 'all' ? flags['project'] : undefined,
+  });
 
   try {
     switch (command) {
       case 'init': {
         const rawTarget = positionals[0];
         const targetDir = rawTarget ? path.resolve(rawTarget) : discovered.workspaceRoot;
+        const initDiscovered = rawTarget ? findEsedreConfig(targetDir, { fallbackToGlobal: true }) : discovered;
         const rawHubFlag = flags['hub'];
         const hubArg = typeof rawHubFlag === 'string' ? rawHubFlag : undefined;
         const isHubRequested = Boolean(rawHubFlag);
@@ -296,6 +609,7 @@ async function main(): Promise<void> {
           try {
             addLocationToGlobalConfig(targetDir);
           } catch {}
+          await depositExistingProjectSnapshots({ hostFlag });
 
           if (isJson) {
             console.log(JSON.stringify(hubRes, null, 2));
@@ -314,8 +628,8 @@ async function main(): Promise<void> {
           return;
         }
 
-        let projectCode = (flags['project'] as string) || (flags['p'] as string) || discovered.config?.projectCode;
-        let projectName = (flags['name'] as string) || (flags['n'] as string) || discovered.config?.projectName;
+        let projectCode = (flags['project'] as string) || (flags['p'] as string) || initDiscovered.config?.projectCode;
+        let projectName = (flags['name'] as string) || (flags['n'] as string) || initDiscovered.config?.projectName;
         const allowArg = flags['allow'] as string;
         const port = flags['port'] ? parseInt(String(flags['port']), 10) : undefined;
         const setupMcp = flags['no-mcp'] ? false : true;
@@ -339,7 +653,7 @@ async function main(): Promise<void> {
             if (!projectCode) {
               const promptMsg = candidateCode
                 ? `${colors.cyan}?${colors.reset} Project code (1-${MAX_PROJECT_CODE_LENGTH} alphanumeric characters) [${candidateCode}]: `
-                : `${colors.cyan}?${colors.reset} Project code (1-${MAX_PROJECT_CODE_LENGTH} alphanumeric characters, e.g. ALCE, DOCS): `;
+                : `${colors.cyan}?${colors.reset} Project code (1-${MAX_PROJECT_CODE_LENGTH} alphanumeric characters, e.g. CORE, WEB, DOCS): `;
               const codeAnswer = await rl.question(promptMsg);
               projectCode = codeAnswer.trim() || candidateCode;
             }
@@ -388,7 +702,7 @@ async function main(): Promise<void> {
         let projectNewlyRegistered = false;
         let registeredProj: ProjectDescriptor;
         try {
-          const existingProjects = await storage.getProjects();
+          const existingProjects = await rawStorage.getProjects();
           const existing = existingProjects.find(
             (p) => p.code.toLowerCase() === projectCode!.toLowerCase()
           );
@@ -415,6 +729,7 @@ async function main(): Promise<void> {
         }
 
         if (isWorkspaceless) {
+          await depositExistingProjectSnapshots({ hostFlag, onlyIfMissingForSecondary: true });
           if (isJson) {
             console.log(JSON.stringify({
               project: registeredProj,
@@ -447,7 +762,7 @@ async function main(): Promise<void> {
 
         const allowedProjects = allowArg
           ? allowArg.split(',').map((s) => s.trim())
-          : (discovered.config?.allowedProjects || [projectCode!]);
+          : (initDiscovered.config?.allowedProjects || [projectCode!]);
 
         let setupProxy: boolean | undefined = undefined;
         if (flags['proxy'] !== undefined) {
@@ -481,7 +796,7 @@ async function main(): Promise<void> {
           } catch {}
         }
 
-        const rawHub = (flags['data-dir'] as string) || (flags['hub'] as string) || discovered.config?.dataDir;
+        const rawHub = (flags['data-dir'] as string) || (flags['hub'] as string) || initDiscovered.config?.dataDir;
         let hubRelPath: string | undefined = undefined;
         if (rawHub) {
           const singleHub = Array.isArray(rawHub) ? rawHub[0] : rawHub;
@@ -511,14 +826,16 @@ async function main(): Promise<void> {
           addLocationToGlobalConfig(targetDir);
         } catch {}
 
-        // Generate initial projection snapshot (.esedre/snapshot.json) for zero-latency context
-        let snapshotTickets = 0;
-        try {
-          const snapshot = await generateProjectSnapshot(storage, projectCode, targetDir);
-          snapshotTickets = snapshot.totalTickets;
-        } catch {}
+        // Build and deposit initial projection snapshot (.esedre/snapshot.json) for this workspace and any missing linked workspaces
+        const snapshotRes = await depositExistingProjectSnapshots({
+          primaryTargetDir: targetDir,
+          primaryProjectCode: projectCode,
+          hostFlag,
+          onlyIfMissingForSecondary: true,
+        });
+        const snapshotTickets = snapshotRes.primarySnapshot?.totalTickets ?? 0;
 
-        const effectivePort = resolvePorts(discovered.config, { port }).gateway;
+        const effectivePort = resolvePorts(initDiscovered.config, { port }).gateway;
 
         if (isJson) {
           console.log(JSON.stringify({
@@ -599,6 +916,17 @@ async function main(): Promise<void> {
           const targetPath = positionals[1] || '.';
           const addRes = addLocationToGlobalConfig(targetPath);
 
+          if (addRes.type === 'project' && addRes.code && addRes.path) {
+            await depositExistingProjectSnapshots({
+              primaryTargetDir: addRes.path,
+              primaryProjectCode: addRes.code,
+              hostFlag,
+              onlyIfMissingForSecondary: true,
+            });
+          } else if (addRes.type === 'hub') {
+            await depositExistingProjectSnapshots({ hostFlag });
+          }
+
           if (isJson) {
             console.log(JSON.stringify(addRes, null, 2));
             return;
@@ -620,7 +948,7 @@ async function main(): Promise<void> {
         if (subAction === 'remove' || subAction === 'rm') {
           const target = positionals[1];
           if (!target) {
-            console.error(`${colors.red}Error: Project code or directory path required (e.g. ese configure remove ALCE)${colors.reset}`);
+            console.error(`${colors.red}Error: Project code or directory path required (e.g. ese configure remove WEB)${colors.reset}`);
             process.exit(1);
           }
           const rmRes = removeLocationFromGlobalConfig(target);
@@ -645,11 +973,40 @@ async function main(): Promise<void> {
           }
           const parsedVal = /^\d+$/.test(val) ? parseInt(val, 10) : val;
           const setRes = setGlobalConfigKey(key, parsedVal);
+          const lowerKey = key.toLowerCase();
+          if (
+            lowerKey === 'server.host' ||
+            lowerKey === 'serverurl' ||
+            lowerKey === 'host' ||
+            lowerKey === 'datadir' ||
+            lowerKey.startsWith('remotes.') ||
+            lowerKey.startsWith('remote.')
+          ) {
+            const hasLocalWsConfig = fs.existsSync(path.join(discovered.workspaceRoot, '.esedre', 'esedre.json'));
+            await depositExistingProjectSnapshots({
+              primaryTargetDir: hasLocalWsConfig ? discovered.workspaceRoot : undefined,
+              primaryProjectCode: hasLocalWsConfig ? discovered.config?.projectCode : undefined,
+              hostFlag,
+            });
+          }
           if (isJson) {
             console.log(JSON.stringify(setRes, null, 2));
             return;
           }
-          console.log(`${colors.green}✔ Updated central configuration: ${key} = ${JSON.stringify(parsedVal)}${colors.reset}`);
+          const isCleared =
+            typeof val === 'string' &&
+            ['none', 'clear', 'null', 'local'].includes(val.trim().toLowerCase()) &&
+            (key.toLowerCase() === 'server.host' ||
+              key.toLowerCase() === 'serverurl' ||
+              key.toLowerCase() === 'host' ||
+              key.toLowerCase().startsWith('remotes.') ||
+              key.toLowerCase().startsWith('remote.'));
+          if (isCleared) {
+            console.log(`${colors.green}✔ Cleared central configuration key: ${key}${colors.reset}`);
+          } else {
+            const actualVal = getGlobalConfigKey(key) ?? parsedVal;
+            console.log(`${colors.green}✔ Updated central configuration: ${key} = ${JSON.stringify(actualVal)}${colors.reset}`);
+          }
           return;
         }
 
@@ -677,9 +1034,19 @@ async function main(): Promise<void> {
           return;
         }
 
+        const configuredHost = globalCfg.server?.host || globalCfg.serverUrl;
+        const resolvedSync = resolveGitSyncConfig(globalCfg);
         console.log(`\n${colors.bold}${colors.cyan}Esedre Central Configuration${colors.reset}`);
-        console.log(`  • Config File:  ${configPath} ${fs.existsSync(configPath) ? colors.green + '(active)' + colors.reset : colors.dim + '(default)' + colors.reset}`);
-        console.log(`  • Default Port: ${globalCfg.port || DEFAULT_ESEDRE_PORT}`);
+        console.log(`  • Config File:   ${configPath} ${fs.existsSync(configPath) ? colors.green + '(active)' + colors.reset : colors.dim + '(default)' + colors.reset}`);
+        console.log(`  • Default Port:  ${globalCfg.port || DEFAULT_ESEDRE_PORT}`);
+        console.log(`  • Remote Host:   ${configuredHost ? colors.cyan + configuredHost + colors.reset : colors.dim + '(local filesystem)' + colors.reset}`);
+        console.log(
+          `  • Git Auto-Sync: ${
+            resolvedSync.enabled
+              ? `${colors.green}${resolvedSync.mode}${colors.reset} (autoCommit: ${resolvedSync.autoCommit}, autoPush: ${resolvedSync.autoPush}, autoPull: ${resolvedSync.autoPull}, remote: ${resolvedSync.remote}, branch: ${resolvedSync.branch}, debounce: ${resolvedSync.debounceSeconds}s, interval: ${resolvedSync.intervalMinutes}m)`
+              : `${colors.dim}off (enable local commit with 'ese configure set sync.autoCommit true' or full sync with 'ese configure set sync.mode commit-and-push')${colors.reset}`
+          }`
+        );
 
         console.log(`\n${colors.bold}Data Hubs (dataDir):${colors.reset}`);
         if (globalCfg.dataDir) {
@@ -700,9 +1067,21 @@ async function main(): Promise<void> {
           console.log(`  ${colors.dim}(none linked: link with 'ese configure add <projectPath>')${colors.reset}`);
         }
 
+        if (globalCfg.remotes && Object.keys(globalCfg.remotes).length > 0) {
+          console.log(`\n${colors.bold}Remote Project Hosts (remotes):${colors.reset}`);
+          for (const [code, hostUrl] of Object.entries(globalCfg.remotes)) {
+            console.log(`  • ${colors.bold}${code}${colors.reset}: ${colors.cyan}${hostUrl}${colors.reset}`);
+          }
+        }
+
         console.log(`\n${colors.bold}Commands:${colors.reset}`);
         console.log(`  • Link external repository: ${colors.cyan}ese configure add <repoPath>${colors.reset}`);
         console.log(`  • Register a data hub:      ${colors.cyan}ese configure add <hubPath>${colors.reset}`);
+        console.log(`  • Set remote server host:   ${colors.cyan}ese configure set server.host http://<host>:5674${colors.reset}`);
+        console.log(`  • Enable local auto-commit: ${colors.cyan}ese configure set sync.autoCommit true${colors.reset}`);
+        console.log(`  • Enable remote auto-push:  ${colors.cyan}ese configure set sync.autoPush true${colors.reset}`);
+        console.log(`  • Set sync mode preset:     ${colors.cyan}ese configure set sync.mode <off|commit-only|pull-only|commit-and-push>${colors.reset}`);
+        console.log(`  • Sync data hub manually:   ${colors.cyan}ese sync [--status | --commit-only | --pull | --push]${colors.reset}`);
         console.log(`  • Create hub project:       ${colors.cyan}ese init --project <code> --name "<name>"${colors.reset}`);
         console.log(`  • Unlink a project or hub:  ${colors.cyan}ese configure remove <code|path>${colors.reset}`);
         console.log(`  • Set setting value:        ${colors.cyan}ese configure set <key> <value>${colors.reset}`);
@@ -713,6 +1092,7 @@ async function main(): Promise<void> {
       case 'upgrade': {
         const isAll = Boolean(flags['all'] || flags['a']);
         const isForce = Boolean(flags['force'] || flags['f']);
+        const targetProjectFlag = (flags['project'] || flags['p']) as string | undefined;
 
         if (isAll) {
           const globalCfg = readGlobalConfig();
@@ -727,7 +1107,7 @@ async function main(): Promise<void> {
             return;
           }
 
-          if (allRes.workspaces.length === 0) {
+          if (allRes.workspaces.length === 0 && allRes.projectMigrations.length === 0) {
             console.log(`${colors.yellow}No registered workspaces found to upgrade.${colors.reset}`);
             return;
           }
@@ -740,6 +1120,15 @@ async function main(): Promise<void> {
               const snapStr = w.totalTickets !== undefined ? ` (${w.totalTickets} tickets projected)` : '';
               console.log(`  • ${colors.bold}${w.name}${colors.reset} (${w.dir}):`);
               console.log(`    - Wrappers updated in .esedre/`);
+              if (w.migration) {
+                console.log(
+                  `    - Data Schema: v${w.migration.currentSchemaVersion} (${
+                    w.migration.appliedMigrations.length > 0
+                      ? `${w.migration.appliedMigrations.length} migration(s) applied`
+                      : 'up to date'
+                  })`
+                );
+              }
               if (w.totalTickets !== undefined) {
                 console.log(`    - Refreshed .esedre/snapshot.json${snapStr}`);
               }
@@ -753,6 +1142,72 @@ async function main(): Promise<void> {
                   console.log(`    - ${colors.yellow}⚠️  ${rw.message}${colors.reset}`);
                 }
               }
+            }
+          }
+          if (allRes.projectMigrations.length > 0) {
+            console.log(`\n${colors.bold}Project Data Schemas (${allRes.projectMigrations.length}):${colors.reset}`);
+            for (const m of allRes.projectMigrations) {
+              const migNote =
+                m.appliedMigrations.length > 0
+                  ? `${colors.green}migrated v${m.previousSchemaVersion} -> v${m.currentSchemaVersion} (${m.appliedMigrations.length} step(s))${colors.reset}`
+                  : `v${m.currentSchemaVersion} (engine v${m.esedreVersion})`;
+              console.log(`  • ${colors.bold}${m.projectCode}${colors.reset}: ${migNote}`);
+            }
+          }
+          return;
+        }
+
+        if (targetProjectFlag && typeof targetProjectFlag === 'string') {
+          const cleanCode = targetProjectFlag.trim();
+          if (!isProjectAuthorized(cleanCode, discovered.config?.allowedProjects)) {
+            throw new EsedreAuthorizationError(cleanCode);
+          }
+          const fsTarget =
+            rawStorage instanceof FilesystemStorageAdapter
+              ? rawStorage
+              : new FilesystemStorageAdapter(discovered.workspaceRoot, discovered.config);
+          const migration = await upgradeProjectData(fsTarget, cleanCode, { forceStamp: isForce });
+          let snapshotTickets: number | undefined;
+          const targetSnapshotDir =
+            discovered.config?.projectCode &&
+            discovered.config.projectCode.toLowerCase() === migration.projectCode.toLowerCase()
+              ? discovered.workspaceRoot
+              : storage.getProjectRepoRoot?.(migration.projectCode);
+          if (targetSnapshotDir) {
+            const snap = await generateProjectSnapshot(storage, migration.projectCode, targetSnapshotDir);
+            snapshotTickets = snap.totalTickets;
+          }
+          if (isJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  project: migration.projectCode,
+                  migration,
+                  ...(snapshotTickets !== undefined ? { snapshot: { totalTickets: snapshotTickets } } : {}),
+                },
+                null,
+                2
+              )
+            );
+          } else {
+            console.log(
+              `${colors.bold}${colors.green}✔ Project '${migration.projectCode}' data schema upgraded!${colors.reset}`
+            );
+            console.log(
+              `  • Data Schema: v${migration.previousSchemaVersion} -> v${migration.currentSchemaVersion} (Esedre v${migration.esedreVersion})`
+            );
+            console.log(
+              `  • Applied Migrations: ${
+                migration.appliedMigrations.length > 0
+                  ? migration.appliedMigrations.map((m) => `v${m.version} (${m.description})`).join(', ')
+                  : '0 (schema metadata stamped)'
+              }`
+            );
+            if (migration.backupPath) {
+              console.log(`  • Pre-Migration Backup: ${migration.backupPath}`);
+            }
+            if (snapshotTickets !== undefined) {
+              console.log(`  • Refreshed .esedre/snapshot.json (${snapshotTickets} tickets projected)`);
             }
           }
           return;
@@ -769,22 +1224,54 @@ async function main(): Promise<void> {
           force: isForce,
         });
 
-        // Also refresh snapshot
+        // Also run project data schema migrations and refresh snapshot
         const projectCode = targetDiscovered.config?.projectCode;
         if (!projectCode) {
           console.error(`${colors.red}Error: "projectCode" is required in esedre.json configuration (no default fallback).${colors.reset}`);
           process.exit(1);
         }
-        const targetStorage = targetDir === discovered.workspaceRoot
-          ? storage
-          : new SecurityFilter(new FilesystemStorageAdapter(targetDir, targetDiscovered.config), targetDiscovered.config);
-        const snapshot = await generateProjectSnapshot(targetStorage, projectCode, targetDir);
+        const targetAdapterBundle =
+          targetDir === discovered.workspaceRoot
+            ? { rawStorage, storage }
+            : createStorageAdapter(targetDiscovered, { hostFlag });
+        const migration =
+          targetAdapterBundle.rawStorage instanceof FilesystemStorageAdapter
+            ? await upgradeProjectData(targetAdapterBundle.rawStorage, projectCode, { forceStamp: isForce })
+            : {
+                projectCode,
+                previousSchemaVersion: CURRENT_DATA_VERSION,
+                currentSchemaVersion: CURRENT_DATA_VERSION,
+                esedreVersion: CURRENT_ESEDRE_VERSION,
+                appliedMigrations: [] as Array<{ version: string; description: string }>,
+                backupPath: undefined,
+              };
+        const snapshot = await generateProjectSnapshot(targetAdapterBundle.storage, projectCode, targetDir);
 
         if (isJson) {
-          console.log(JSON.stringify({ upgrade: res, snapshot: { totalTickets: snapshot.totalTickets } }, null, 2));
+          console.log(
+            JSON.stringify(
+              {
+                upgrade: res,
+                migration,
+                snapshot: { totalTickets: snapshot.totalTickets },
+              },
+              null,
+              2
+            )
+          );
         } else {
           console.log(`${colors.bold}${colors.green}✔ Esedre upgrade completed!${colors.reset}`);
           console.log(`  • Esedre Engine Version: ${CURRENT_ESEDRE_VERSION}`);
+          console.log(
+            `  • Project Data Schema (${migration.projectCode}): v${migration.currentSchemaVersion}${
+              migration.appliedMigrations.length > 0
+                ? ` (${migration.appliedMigrations.length} migration(s) applied from v${migration.previousSchemaVersion})`
+                : ''
+            }`
+          );
+          if (migration.backupPath) {
+            console.log(`  • Pre-Migration Backup: ${migration.backupPath}`);
+          }
           console.log(`  • Wrappers updated in .esedre/`);
           console.log(`  • Refreshed .esedre/snapshot.json (${snapshot.totalTickets} tickets projected)`);
           if (res.skillConfigured) {
@@ -803,16 +1290,169 @@ async function main(): Promise<void> {
 
       case 'refresh':
       case 'snapshot': {
-        const projectCode = (flags['project'] as string) || discovered.config?.projectCode;
+        const includePlans = Boolean(flags['include-plans'] || flags['includePlans']);
+        const isFull = Boolean(flags['full']);
+        const configuredCode =
+          typeof discovered.config?.projectCode === 'string' && discovered.config.projectCode.trim()
+            ? discovered.config.projectCode.trim()
+            : undefined;
+
+        const rawCliProjTokens = collectCliRefValues(multiFlags, flags, ['project', 'p', 'projects']) || [];
+        const hasExplicitProjectsFlag =
+          Boolean(multiFlags['projects']?.length) || typeof flags['projects'] === 'string';
+        const isAllFlag =
+          Boolean(flags['all'] || flags['a']) ||
+          rawCliProjTokens.some((c) => c.toLowerCase() === 'all');
+
+        const dedupedCliCodes: string[] = [];
+        const seenCliLower = new Set<string>();
+        for (const c of rawCliProjTokens) {
+          const lower = c.toLowerCase();
+          if (!seenCliLower.has(lower)) {
+            seenCliLower.add(lower);
+            dedupedCliCodes.push(c);
+          }
+        }
+
+        const runSingleCliSnapshot = async (
+          code: string,
+          allowSkipOnConflict: boolean
+        ): Promise<{
+          projectCode: string;
+          writtenToDisk: boolean;
+          snapshot: Awaited<ReturnType<typeof generateProjectSnapshot>>;
+        }> => {
+          const explicitTargetDir =
+            configuredCode && configuredCode.toLowerCase() === code.trim().toLowerCase()
+              ? discovered.workspaceRoot
+              : storage.getProjectRepoRoot?.(code);
+          const conflictingWorkspaceCode = !explicitTargetDir
+            ? getConflictingWorkspaceProjectCode(discovered.workspaceRoot, code)
+            : null;
+          if (conflictingWorkspaceCode) {
+            if (allowSkipOnConflict || isJson) {
+              const memSnap = await generateProjectSnapshot(storage, code, discovered.workspaceRoot, {
+                includePlans,
+                skipDiskWrite: true,
+              });
+              return { projectCode: memSnap.projectCode, writtenToDisk: false, snapshot: memSnap };
+            }
+            console.error(
+              `${colors.red}Error: Project '${code}' has no registered repository root, and current workspace belongs to '${conflictingWorkspaceCode}' (.esedre/snapshot.json preserved).${colors.reset}`
+            );
+            process.exit(1);
+          }
+          const targetOutputDir = explicitTargetDir || discovered.workspaceRoot;
+          const snap = await generateProjectSnapshot(storage, code, targetOutputDir, { includePlans });
+          return { projectCode: snap.projectCode, writtenToDisk: true, snapshot: snap };
+        };
+
+        if (isAllFlag || hasExplicitProjectsFlag || dedupedCliCodes.length > 1) {
+          const visibleProjects = await storage.getProjects();
+          let targetCodes: string[];
+          if (isAllFlag) {
+            targetCodes = visibleProjects.map((p) => p.code);
+          } else {
+            targetCodes = [];
+            for (const reqCode of dedupedCliCodes) {
+              // Atomic pre-flight authorization check before writing any snapshot
+              await storage.listTickets({ project: reqCode });
+              const matched = visibleProjects.find((p) => p.code.toLowerCase() === reqCode.toLowerCase());
+              if (visibleProjects.length > 0 && !matched) {
+                throw new Error(`Project '${reqCode}' not found.`);
+              }
+              targetCodes.push(matched?.code || reqCode);
+            }
+          }
+
+          const results: Array<Record<string, any>> = [];
+          const refreshedProjects: string[] = [];
+          for (const code of targetCodes) {
+            const single = await runSingleCliSnapshot(code, true);
+            if (single.writtenToDisk) {
+              refreshedProjects.push(single.projectCode);
+            }
+            results.push(
+              isFull
+                ? single.snapshot
+                : {
+                    success: true,
+                    version: single.snapshot.version,
+                    projectCode: single.projectCode,
+                    path: single.writtenToDisk ? '.esedre/snapshot.json' : null,
+                    writtenToDisk: single.writtenToDisk,
+                    totalTickets: single.snapshot.totalTickets,
+                    lastTicketId: single.snapshot.lastTicketId,
+                    activeLeasesCount: single.snapshot.activeLeases?.length ?? 0,
+                    milestonesCount: single.snapshot.milestones?.length ?? 0,
+                    includePlans,
+                    generatedAt: single.snapshot.generatedAt,
+                  }
+            );
+          }
+
+          if (isJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  success: true,
+                  version: CURRENT_ESEDRE_VERSION,
+                  projectCode: isAllFlag ? 'all' : targetCodes.join(','),
+                  writtenToDisk: refreshedProjects.length > 0,
+                  refreshedCount: refreshedProjects.length,
+                  refreshedProjects,
+                  includePlans,
+                  projects: results,
+                  generatedAt: new Date().toISOString(),
+                },
+                null,
+                2
+              )
+            );
+          } else {
+            console.log(
+              `${colors.green}✔ Refreshed ${refreshedProjects.length} project snapshot(s)${
+                refreshedProjects.length > 0 ? `: ${refreshedProjects.join(', ')}` : ''
+              }${colors.reset}`
+            );
+          }
+          return;
+        }
+
+        const projectCode = dedupedCliCodes[0] || configuredCode;
         if (!projectCode) {
           console.error(`${colors.red}Error: Project code is required (--project <code> or configure projectCode in esedre.json).${colors.reset}`);
           process.exit(1);
         }
-        const snapshot = await generateProjectSnapshot(storage, projectCode, discovered.workspaceRoot);
+        const single = await runSingleCliSnapshot(projectCode, false);
+        const snapshot = single.snapshot;
         if (isJson) {
-          console.log(JSON.stringify(snapshot, null, 2));
+          if (isFull) {
+            console.log(JSON.stringify(snapshot, null, 2));
+          } else {
+            console.log(
+              JSON.stringify(
+                {
+                  success: true,
+                  version: snapshot.version,
+                  projectCode: snapshot.projectCode,
+                  path: single.writtenToDisk ? '.esedre/snapshot.json' : null,
+                  writtenToDisk: single.writtenToDisk,
+                  refreshedProjects: single.writtenToDisk ? [snapshot.projectCode] : [],
+                  totalTickets: snapshot.totalTickets,
+                  lastTicketId: snapshot.lastTicketId,
+                  activeLeasesCount: snapshot.activeLeases?.length ?? 0,
+                  milestonesCount: snapshot.milestones?.length ?? 0,
+                  includePlans,
+                  generatedAt: snapshot.generatedAt,
+                },
+                null,
+                2
+              )
+            );
+          }
         } else {
-          console.log(`${colors.green}✔ Generated projection snapshot for project '${projectCode}'${colors.reset}`);
+          console.log(`${colors.green}✔ Generated projection snapshot for project '${snapshot.projectCode}'${colors.reset}`);
           console.log(`  • Location: .esedre/snapshot.json`);
           console.log(`  • Tickets: ${snapshot.totalTickets}`);
           console.log(`  • Timestamp: ${snapshot.generatedAt}`);
@@ -821,8 +1461,22 @@ async function main(): Promise<void> {
       }
 
       case 'mcp': {
-        const mcpServer = new EsedreMcpServer(storage);
+        try {
+          setupGlobalAntigravityMcpConfig();
+        } catch {}
+        const mcpServer = new EsedreMcpServer(storage, {
+          workspaceRoot: discovered.workspaceRoot,
+          config: discovered.config,
+          projectCode: discovered.config?.projectCode,
+          useGlobalContextBridge: true,
+        });
         mcpServer.start();
+        return;
+      }
+
+      case 'hook': {
+        const res = await handleAntigravityPreToolHookCli();
+        process.stdout.write(JSON.stringify(res) + '\n');
         return;
       }
 
@@ -844,20 +1498,20 @@ async function main(): Promise<void> {
         if (isForeground) {
           const cluster = startGatewayCluster({
             gatewayPort: ports.gateway,
-            uiPort: ports.ui,
-            apiPort: ports.api,
+            ...(ports.uiExplicit ? { uiPort: ports.ui } : {}),
+            ...(ports.apiExplicit ? { apiPort: ports.api } : {}),
             storage: serverStorage,
             workspaceRoot: discovered.workspaceRoot,
           });
 
           console.log(`${colors.bold}${colors.green}✔ Esedre Server active on http://localhost:${ports.gateway}${colors.reset}`);
-          console.log(`  • Web UI:      http://localhost:${ports.gateway}/app (internal: ${ports.ui})`);
-          console.log(`  • REST API:    http://localhost:${ports.gateway}/api (internal: ${ports.api})`);
+          console.log(`  • Web UI:      http://localhost:${ports.gateway}/app (internal: ${ports.ui || 'auto'})`);
+          console.log(`  • REST API:    http://localhost:${ports.gateway}/api (internal: ${ports.api || 'auto'})`);
           console.log(`  • Rewrite /:   http://localhost:${ports.gateway}/ -> http://localhost:${ports.gateway}/app/`);
           console.log(`  • Portfolio:   http://localhost:${ports.gateway}/app?project=all`);
           console.log(`  • Press Ctrl+C to stop.`);
 
-          process.on('SIGINT', async () => {
+          const shutdownCluster = async () => { console.log(`\n${colors.dim}Shutting down Esedre cluster...${colors.reset}`); await cluster.close(); process.exit(0); }; process.on('SIGTERM', shutdownCluster); process.on('SIGINT', async () => {
             console.log(`\n${colors.dim}Shutting down Esedre cluster...${colors.reset}`);
             await cluster.close();
             process.exit(0);
@@ -888,22 +1542,78 @@ async function main(): Promise<void> {
         printDuplicateProjectWarnings(storage, isJson);
         const flagPort = flags['port'] ? parseInt(String(flags['port']), 10) : undefined;
         const port = resolvePorts(discovered.config, { port: flagPort }).gateway;
-        const status = await getDaemonStatus({ port, workspaceRoot: discovered.workspaceRoot });
+        const useRemoteStatus = Boolean(remoteHost && flagPort === undefined);
+        const status = useRemoteStatus
+          ? await getRemoteDaemonStatus(remoteHost!)
+          : await getDaemonStatus({ port, workspaceRoot: discovered.workspaceRoot });
         const globalCfg = readGlobalConfig() || discovered.config;
         const outdatedWrappers = findOutdatedWrappers(discovered.workspaceRoot, globalCfg);
+        let visibleProjects: ProjectDescriptor[] = [];
+        if (!useRemoteStatus || status.running) {
+          try {
+            visibleProjects = await storage.getProjects();
+          } catch {}
+        }
+        const pendingSchemaProjects = visibleProjects
+          .map((p) => checkProjectCompatibility(p, { operation: 'read' }))
+          .filter((c) => c.needsUpgrade);
 
         if (isJson) {
-          console.log(JSON.stringify({ ...status, outdatedWrappers }, null, 2));
+          console.log(
+            JSON.stringify(
+              {
+                ...status,
+                dataVersion: CURRENT_DATA_VERSION,
+                outdatedWrappers,
+                pendingSchemaProjects: pendingSchemaProjects.map((c) => ({
+                  projectCode: c.projectCode,
+                  currentSchemaVersion: c.schemaVersion,
+                  targetSchemaVersion: CURRENT_DATA_VERSION,
+                })),
+              },
+              null,
+              2
+            )
+          );
         } else {
-          if (status.running) {
+          if (status.remote) {
+            if (status.running) {
+              console.log(`${colors.bold}${colors.green}● Remote Esedre daemon is RUNNING${colors.reset}`);
+              console.log(`  • Host:        ${status.host}`);
+              console.log(`  • Port:        ${status.port}`);
+              if (status.pid) console.log(`  • Remote PID:  ${status.pid}`);
+              if (status.version) console.log(`  • Version:     v${status.version} (schema v${status.schemaVersion ?? CURRENT_DATA_VERSION})`);
+              if (status.uptimeSeconds !== undefined) console.log(`  • Uptime:      ${status.uptimeSeconds}s`);
+              if (status.startedAt) console.log(`  • Started:     ${status.startedAt}`);
+              if (status.projects?.length) console.log(`  • Projects:    ${status.projects.join(', ')}`);
+              if (status.sync) {
+                const hubCount = status.sync.hubs.length;
+                const pendingTotal = status.sync.hubs.reduce((sum, h) => sum + (h.pendingCommits || 0), 0);
+                const modeLabel = status.sync.config?.mode || (status.sync.enabled ? 'enabled' : 'off');
+                console.log(
+                  `  • Git Sync:    ${status.sync.enabled ? `${colors.green}${modeLabel}${colors.reset}` : `${colors.dim}off${colors.reset}`} (${hubCount} hub(s), ${pendingTotal} pending commit(s))`
+                );
+              }
+            } else {
+              console.log(`${colors.yellow}○ Remote Esedre daemon is OFFLINE (${status.host})${colors.reset}`);
+            }
+          } else if (status.running) {
             console.log(`${colors.bold}${colors.green}● Esedre daemon is RUNNING${colors.reset}`);
             console.log(`  • Port:        ${status.port}`);
             if (status.pid) console.log(`  • PID:         ${status.pid}`);
-            if (status.version) console.log(`  • Version:     v${status.version}`);
+            if (status.version) console.log(`  • Version:     v${status.version} (schema v${CURRENT_DATA_VERSION})`);
             if (status.uptimeSeconds !== undefined) console.log(`  • Uptime:      ${status.uptimeSeconds}s`);
             if (status.startedAt) console.log(`  • Started:     ${status.startedAt}`);
             if (status.projects?.length) console.log(`  • Projects:    ${status.projects.join(', ')}`);
             if (status.logFile) console.log(`  • Logs:        ${status.logFile}`);
+            if (status.sync) {
+              const hubCount = status.sync.hubs.length;
+              const pendingTotal = status.sync.hubs.reduce((sum, h) => sum + (h.pendingCommits || 0), 0);
+              const modeLabel = status.sync.config?.mode || (status.sync.enabled ? 'enabled' : 'off');
+              console.log(
+                `  • Git Sync:    ${status.sync.enabled ? `${colors.green}${modeLabel}${colors.reset}` : `${colors.dim}off${colors.reset}`} (${hubCount} hub(s), ${pendingTotal} pending commit(s))`
+              );
+            }
 
             if (status.staleVersion) {
               console.log(`\n${colors.yellow}⚠️  Warning: Daemon is running v${status.version}, but v${status.installedVersion} is installed.${colors.reset}`);
@@ -919,6 +1629,14 @@ async function main(): Promise<void> {
           if (outdatedWrappers.length > 0) {
             console.log(`\n${colors.yellow}Notice: ${outdatedWrappers.length} workspace(s) have legacy CMD wrappers (${outdatedWrappers.map((o) => o.name).join(', ')}). Run 'ese upgrade --all' to update.${colors.reset}`);
           }
+          if (pendingSchemaProjects.length > 0) {
+            const listStr = pendingSchemaProjects
+              .map((c) => `${c.projectCode} (v${c.schemaVersion} -> v${CURRENT_DATA_VERSION})`)
+              .join(', ');
+            console.log(
+              `\n${colors.yellow}Notice: ${pendingSchemaProjects.length} project(s) have pending data schema migrations: ${listStr}. Run 'ese upgrade --project <code>' or 'ese upgrade --all'.${colors.reset}`
+            );
+          }
         }
         return;
       }
@@ -931,11 +1649,134 @@ async function main(): Promise<void> {
         return;
       }
 
+      case 'sync': {
+        const sub = positionals[0]?.toLowerCase();
+        const isStatusOnly = Boolean(flags['status'] || flags['s'] || sub === 'status');
+        const hubFlag = typeof flags['hub'] === 'string' ? flags['hub'] : undefined;
+
+        if (isStatusOnly) {
+          const report = storage.getSyncStatus
+            ? await storage.getSyncStatus(hubFlag)
+            : await getGitSyncStatusReport(discovered.config || readGlobalConfig(), hubFlag);
+          if (isJson) {
+            console.log(JSON.stringify(report, null, 2));
+            return;
+          }
+          console.log(`\n${colors.bold}${colors.cyan}Esedre Data Hub Git Sync Status${colors.reset}`);
+          console.log(
+            `  • Mode:      ${
+              report.enabled
+                ? `${colors.green}${report.config.mode}${colors.reset}`
+                : `${colors.dim}off${colors.reset}`
+            } (autoCommit: ${report.config.autoCommit}, autoPush: ${report.config.autoPush}, autoPull: ${report.config.autoPull}, remote: ${report.config.remote}, branch: ${report.config.branch}, debounce: ${report.config.debounceSeconds}s, interval: ${report.config.intervalMinutes}m)`
+          );
+          if (report.hubs.length === 0) {
+            console.log(`  • Hubs:      ${colors.dim}(no data hubs configured in dataDir)${colors.reset}`);
+            return;
+          }
+          for (const h of report.hubs) {
+            const stateColor =
+              h.status === 'idle'
+                ? colors.green
+                : h.status === 'disabled'
+                  ? colors.dim
+                  : h.status === 'offline'
+                    ? colors.yellow
+                    : colors.red;
+            console.log(`\n  ${colors.bold}Hub:${colors.reset} ${colors.cyan}${h.hubDir}${colors.reset}`);
+            console.log(`    - State:           ${stateColor}${h.status}${colors.reset} (mode: ${h.mode || report.config.mode})`);
+            console.log(`    - Remote / Branch: ${h.remote} / ${h.branch}`);
+            console.log(`    - Dirty Files:     ${h.dirtyFilesCount ?? 0}`);
+            console.log(`    - Pending Commits: ${h.pendingCommits}`);
+            if (h.lastCommitSha) {
+              console.log(
+                `    - Last Commit:     ${h.lastCommitSha}${h.lastCommitMessage ? ` (${h.lastCommitMessage})` : ''}`
+              );
+            }
+            if (h.lastSyncedAt) {
+              console.log(`    - Last Synced At:  ${h.lastSyncedAt}`);
+            }
+            if (h.lastError) {
+              console.log(`    - Last Error:      ${colors.yellow}${h.lastError}${colors.reset}`);
+            }
+          }
+          return;
+        }
+
+        const activeCfg = discovered.config || readGlobalConfig();
+        const resolvedSync = resolveGitSyncConfig(activeCfg);
+        const { commit, pull, push } = resolveSyncCliStages(flags, sub, resolvedSync);
+
+        const results = storage.syncDataHub
+          ? await storage.syncDataHub({
+              hubDir: hubFlag,
+              pull,
+              push,
+              commit,
+              force: true,
+            })
+          : await globalGitSyncCoordinator.flushAll(activeCfg, {
+              pull,
+              push,
+              commit,
+              force: true,
+            });
+
+        const hasFailure = results.some((r) => r.status === 'error' || r.status === 'conflict');
+        if (isJson) {
+          console.log(
+            JSON.stringify(
+              {
+                success: !hasFailure,
+                results,
+              },
+              null,
+              2
+            )
+          );
+          if (hasFailure) process.exit(1);
+          return;
+        }
+
+        if (results.length === 0) {
+          console.log(`${colors.yellow}No configured data hubs found to synchronize.${colors.reset}`);
+          return;
+        }
+
+        for (const r of results) {
+          if (r.status === 'error' || r.status === 'conflict') {
+            console.error(
+              `${colors.red}✗ Sync ${r.status} for ${r.hubDir}: ${r.error || 'Unknown error'}${colors.reset}`
+            );
+          } else if (r.status === 'offline') {
+            const offlinePrefix = r.committed
+              ? `Synced local commit for ${r.hubDir}`
+              : `Checked ${r.hubDir}`;
+            console.log(
+              `${colors.yellow}⚠️  ${offlinePrefix} (remote offline: ${r.error || 'deferred push'}, pending commits: ${r.pendingCommits})${colors.reset}`
+            );
+          } else {
+            const commitDetail = r.committed
+              ? `committed ${r.commitSha || ''} "${r.commitMessage || ''}"`
+              : commit
+                ? 'working tree clean'
+                : 'commit skipped';
+            console.log(
+              `${colors.green}✔ Synced data hub ${r.hubDir}${colors.reset} (${commitDetail}, pulled: ${r.pulled ? 'yes' : 'no'}, pushed: ${r.pushed ? 'yes' : 'no'}, pending: ${r.pendingCommits})`
+            );
+          }
+        }
+        if (hasFailure) {
+          process.exit(1);
+        }
+        return;
+      }
+
       case 'rename-project': {
         const oldCode = positionals[0];
         const newCode = positionals[1];
         if (!oldCode || !newCode) {
-          console.error(`${colors.red}Error: Both oldCode and newCode are required (e.g. ese rename-project Profe Lab151)${colors.reset}`);
+          console.error(`${colors.red}Error: Both oldCode and newCode are required (e.g. ese rename-project OldApp NewApp)${colors.reset}`);
           process.exit(1);
         }
         const newName = (flags['name'] || flags['n']) as string | undefined;
@@ -962,7 +1803,7 @@ async function main(): Promise<void> {
           const oldCode = positionals[1];
           const newCode = positionals[2];
           if (!oldCode || !newCode) {
-            console.error(`${colors.red}Error: Both oldCode and newCode are required (e.g. ese project rename Profe Lab151)${colors.reset}`);
+            console.error(`${colors.red}Error: Both oldCode and newCode are required (e.g. ese project rename OldApp NewApp)${colors.reset}`);
             process.exit(1);
           }
           const newName = (flags['name'] || flags['n']) as string | undefined;
@@ -980,18 +1821,25 @@ async function main(): Promise<void> {
         if (sub === 'set') {
           const code = positionals[1] || (flags['project'] as string) || (flags['p'] as string);
           if (!code) {
-            console.error(`${colors.red}Error: Project code is required (e.g. ese project set Lab151 --name "Lab 151")${colors.reset}`);
+            console.error(`${colors.red}Error: Project code is required (e.g. ese project set Core --name "Core Service")${colors.reset}`);
             process.exit(1);
           }
           const name = (flags['name'] || flags['n']) as string | undefined;
           const description = (flags['description'] || flags['desc'] || flags['d']) as string | undefined;
-          const updated = await storage.updateProject({ code, name, description });
+          const repoUrl =
+            (flags['repo'] as string | undefined) ??
+            (flags['repo-url'] as string | undefined) ??
+            (flags['repoUrl'] as string | undefined);
+          const updated = await storage.updateProject({ code, name, description, repoUrl });
           if (isJson) {
             console.log(JSON.stringify(updated, null, 2));
           } else {
             console.log(`${colors.green}✔ Updated project "${updated.code}"${colors.reset}`);
             console.log(`  • Name: ${updated.name}`);
             console.log(`  • Description: ${updated.description}`);
+            if (updated.repoUrl) {
+              console.log(`  • Repository: ${updated.repoUrl}`);
+            }
           }
           return;
         }
@@ -1003,7 +1851,11 @@ async function main(): Promise<void> {
         } else {
           console.log(`${colors.bold}Registered Projects:${colors.reset}`);
           for (const p of projects) {
-            console.log(`  • ${colors.bold}${p.code}${colors.reset} (#${p.id}): ${p.name}: ${colors.dim}${p.description}${colors.reset}`);
+            const compat = checkProjectCompatibility(p, { operation: 'read' });
+            const verTag = compat.needsUpgrade
+              ? `${colors.yellow}[schema v${compat.schemaVersion} -> upgrade to v${CURRENT_DATA_VERSION} available]${colors.reset}`
+              : `${colors.dim}[schema v${compat.schemaVersion}]${colors.reset}`;
+            console.log(`  • ${colors.bold}${p.code}${colors.reset} (#${p.id}): ${p.name}: ${colors.dim}${p.description}${colors.reset} ${verTag}`);
           }
         }
         return;
@@ -1017,7 +1869,11 @@ async function main(): Promise<void> {
         } else {
           console.log(`${colors.bold}Registered Projects:${colors.reset}`);
           for (const p of projects) {
-            console.log(`  • ${colors.bold}${p.code}${colors.reset} (#${p.id}): ${p.name}: ${colors.dim}${p.description}${colors.reset}`);
+            const compat = checkProjectCompatibility(p, { operation: 'read' });
+            const verTag = compat.needsUpgrade
+              ? `${colors.yellow}[schema v${compat.schemaVersion} -> upgrade to v${CURRENT_DATA_VERSION} available]${colors.reset}`
+              : `${colors.dim}[schema v${compat.schemaVersion}]${colors.reset}`;
+            console.log(`  • ${colors.bold}${p.code}${colors.reset} (#${p.id}): ${p.name}: ${colors.dim}${p.description}${colors.reset} ${verTag}`);
           }
         }
         return;
@@ -1026,8 +1882,24 @@ async function main(): Promise<void> {
       case 'list': {
         printDuplicateProjectWarnings(storage, isJson);
         const rawProject = flags['project'] as string;
-        const project = rawProject === 'all' ? undefined : (rawProject || discovered.config?.projectCode || undefined);
+        const project =
+          rawProject && rawProject.trim().toLowerCase() === 'all'
+            ? undefined
+            : (rawProject || discovered.config?.projectCode || undefined);
         const status = (flags['status'] as TicketStatus) || undefined;
+        const isCompact = Boolean(flags['compact']);
+        const includeCompleted =
+          flags['include-completed'] !== undefined
+            ? Boolean(flags['include-completed'])
+            : flags['includeCompleted'] !== undefined
+              ? Boolean(flags['includeCompleted'])
+              : true;
+        const rawStatusLower = typeof status === 'string' ? status.trim().toLowerCase() : '';
+        const isExplicitClosedQuery =
+          rawStatusLower === 'completed' ||
+          rawStatusLower === 'complete' ||
+          rawStatusLower === 'rejected' ||
+          rawStatusLower === 'closed';
         const type = ((flags['type'] as TicketType) || (flags['category'] as TicketType)) || undefined;
         const category = type;
         const rawPriority = flags['priority'] as string;
@@ -1047,31 +1919,61 @@ async function main(): Promise<void> {
         }
         const search = (flags['search'] as string) || undefined;
         const milestone = (flags['milestone'] as string) || (flags['m'] as string) || undefined;
-        const isBlocked = flags['blocked'] ? true : undefined;
+        const featureFlag = ((flags['flag'] as string) || (flags['feature-flag'] as string)) || undefined;
+        const isBlocked = flags['blocked'] !== undefined ? Boolean(flags['blocked']) : undefined;
         const linkedTo = (flags['linked-to'] as string) || (flags['linkedTo'] as string) || undefined;
         const leased = flags['leased'] !== undefined ? Boolean(flags['leased']) : undefined;
         const leasedBy = (flags['leased-by'] as string) || (flags['leasedBy'] as string) || undefined;
 
-        const tickets = await storage.listTickets({ project, status, type, category, priority, milestone, search, isBlocked, linkedTo, leased, leasedBy });
+        const rawTickets = await storage.listTickets({ project, status, type, category, priority, milestone, featureFlag, search, isBlocked, linkedTo, leased, leasedBy });
+        const tickets =
+          includeCompleted === false && !isExplicitClosedQuery
+            ? rawTickets.filter((t) => !isTerminalTicketStatus(t.meta.status))
+            : rawTickets;
+        if (discovered.config?.projectCode && !fs.existsSync(path.join(discovered.workspaceRoot, '.esedre', 'snapshot.json'))) {
+          await refreshCliSnapshotAfterMutation(storage, discovered, [discovered.config.projectCode, project]);
+        }
         if (isJson) {
-          console.log(JSON.stringify(tickets.map((t) => ({
-            id: t.meta.id,
-            title: normalizeDashesAndMojibake(t.meta.title),
-            type: t.meta.type || t.meta.category,
-            category: t.meta.type || t.meta.category,
-            status: t.meta.status,
-            priority: t.meta.priority,
-            complexity: normalizeDashesAndMojibake(t.meta.complexity),
-            effort: normalizeDashesAndMojibake(t.meta.estimatedEffort),
-            milestone: t.meta.milestone,
-            featureFlag: t.meta.featureFlag,
-            inheritedFeatureFlag: t.meta.inheritedFeatureFlag,
-            project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
-            sha1: t.sha1 || t.meta.sha1,
-            isBlocked: t.isBlocked,
-            links: t.links,
-            lease: t.lease || null,
-          })), null, 2));
+          console.log(JSON.stringify(tickets.map((t) => {
+            if (isCompact) {
+              return {
+                id: t.meta.id,
+                title: normalizeDashesAndMojibake(t.meta.title),
+                type: t.meta.type || t.meta.category,
+                category: t.meta.type || t.meta.category,
+                status: t.meta.status,
+                ...(t.meta.priority ? { priority: t.meta.priority } : {}),
+                ...(t.meta.complexity ? { complexity: normalizeDashesAndMojibake(t.meta.complexity) } : {}),
+                ...(t.meta.estimatedEffort ? { effort: normalizeDashesAndMojibake(t.meta.estimatedEffort) } : {}),
+                ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+                ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
+                ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
+                project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
+                sha1: t.sha1 || t.meta.sha1,
+                ...(t.isBlocked ? { isBlocked: true } : {}),
+                ...(t.links && t.links.length > 0 ? { linkCount: t.links.length } : {}),
+                ...(t.lease ? { leasedBy: t.lease.holder } : {}),
+              };
+            }
+            return {
+              id: t.meta.id,
+              title: normalizeDashesAndMojibake(t.meta.title),
+              type: t.meta.type || t.meta.category,
+              category: t.meta.type || t.meta.category,
+              status: t.meta.status,
+              priority: t.meta.priority,
+              complexity: normalizeDashesAndMojibake(t.meta.complexity),
+              effort: normalizeDashesAndMojibake(t.meta.estimatedEffort),
+              milestone: t.meta.milestone,
+              featureFlag: t.meta.featureFlag,
+              inheritedFeatureFlag: t.meta.inheritedFeatureFlag,
+              project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
+              sha1: t.sha1 || t.meta.sha1,
+              isBlocked: t.isBlocked,
+              links: t.links,
+              lease: t.lease || null,
+            };
+          }), null, 2));
         } else {
           if (tickets.length === 0) {
             console.log(`${colors.dim}No tickets found matching criteria.${colors.reset}`);
@@ -1094,7 +1996,7 @@ async function main(): Promise<void> {
 
       case 'get': {
         if (positionals.length === 0) {
-          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese get 1 or ese get Profe-1)${colors.reset}`);
+          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese get 1 or ese get Core-1)${colors.reset}`);
           process.exit(1);
         }
         const projectFlag = flags['project'] as string;
@@ -1124,34 +2026,38 @@ async function main(): Promise<void> {
       case 'plan': {
         const idStr = positionals[0];
         if (!idStr) {
-          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese plan 1 or ese plan Profe-1)${colors.reset}`);
+          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese plan 1 or ese plan Core-1)${colors.reset}`);
           process.exit(1);
         }
         const projectFlag = flags['project'] as string;
         const id = projectFlag && /^\d+$/.test(idStr) ? `${projectFlag}-${idStr}` : idStr;
 
-        const setPlan = flags['set'] as string;
+        const setPlan = (flags['set'] ?? flags['content'] ?? flags['text'] ?? flags['plan']) as string | undefined;
         const filePath = flags['file'] as string;
         const isForce = Boolean(flags['force']);
         const lastHash = isForce ? undefined : (flags['last-hash'] as string);
 
-        if (setPlan || filePath) {
-          let content = setPlan;
+        if (setPlan !== undefined || filePath) {
+          let content = setPlan !== undefined ? normalizeCliMultiline(String(setPlan)) : '';
           if (filePath) {
-            if (!fs.existsSync(filePath)) {
+            const resolvedPlanFile = resolveCliFilePath(filePath); if (!fs.existsSync(resolvedPlanFile)) {
               console.error(`${colors.red}Error: Plan file "${filePath}" not found.${colors.reset}`);
               process.exit(1);
             }
-            content = fs.readFileSync(filePath, 'utf-8');
+            content = normalizeDashesAndMojibake(fs.readFileSync(resolveCliFilePath(filePath), 'utf-8')).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
           }
           await storage.savePlan(id, content, lastHash);
+          const updatedAfterPlan = await storage.getTicket(id);
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            updatedAfterPlan?.projectDescriptor?.code || updatedAfterPlan?.meta?.project || projectFlag || discovered.config?.projectCode,
+          ]);
           if (isJson) {
             const updated = await storage.getTicket(id);
             console.log(JSON.stringify({
               success: true,
               ticketId: id,
               project: updated?.projectDescriptor?.code || updated?.meta?.project || 'UNASSIGNED',
-              planMarkdown: content,
+              planMarkdown: isClearSentinel(content) ? null : content,
               sha1: updated?.sha1 || updated?.meta?.sha1,
             }, null, 2));
           } else {
@@ -1180,13 +2086,13 @@ async function main(): Promise<void> {
 
       case 'create': {
         const rawTitle = flags['title'] as string;
-        if (!rawTitle) {
+        if (!rawTitle || !String(rawTitle).trim()) {
           console.error(`${colors.red}Error: --title is required${colors.reset}`);
           process.exit(1);
         }
         const title = normalizeDashesAndMojibake(rawTitle);
 
-        const type = ((flags['type'] as string) || (flags['category'] as string) || 'Feature') as TicketType;
+        const type = validateTicketType((flags['type'] as string) || (flags['category'] as string) || 'Feature');
         const category = type;
         const rawPriority = flags['priority'] as string;
         let priority: TicketPriority | undefined;
@@ -1206,7 +2112,7 @@ async function main(): Promise<void> {
         }
         const complexity = normalizeDashesAndMojibake((flags['complexity'] as string) || 'Medium');
         const estimatedEffort = normalizeDashesAndMojibake((flags['effort'] as string) || '2.0 - 4.0 hours');
-        const summary = flags['summary'] ? normalizeDashesAndMojibake(flags['summary'] as string) : undefined;
+        const summary = flags['summary'] ? normalizeCliMultiline(flags['summary'] as string) : undefined;
         const submittedBy = (flags['author'] as string) || 'Developer';
 
         const val = validateProjectCode(projectCode);
@@ -1218,10 +2124,11 @@ async function main(): Promise<void> {
         const detailArg = flags['detail'] as string;
         const fileArg = flags['file'] as string;
         const milestone = (flags['milestone'] as string) || (flags['m'] as string) || undefined;
+        const featureFlag = ((flags['flag'] as string) || (flags['feature-flag'] as string)) || undefined;
 
-        let detailMarkdown: string | undefined = detailArg;
+        let detailMarkdown: string | undefined = detailArg ? normalizeCliMultiline(detailArg) : undefined;
         if (fileArg) {
-          const filePath = path.resolve(fileArg);
+          const filePath = resolveCliFilePath(fileArg);
           if (!fs.existsSync(filePath)) {
             if (isJson) {
               console.error(JSON.stringify({ error: `Detail file "${fileArg}" not found` }));
@@ -1230,7 +2137,23 @@ async function main(): Promise<void> {
             }
             process.exit(1);
           }
-          detailMarkdown = fs.readFileSync(filePath, 'utf-8');
+          detailMarkdown = normalizeDashesAndMojibake(fs.readFileSync(filePath, 'utf-8'));
+        }
+
+        const planArg = flags['plan'] as string;
+        const planFileArg = (flags['plan-file'] || flags['planFile']) as string;
+        let planMarkdown: string | undefined = planArg ? normalizeCliMultiline(planArg) : undefined;
+        if (planFileArg) {
+          const planFilePath = resolveCliFilePath(planFileArg);
+          if (!fs.existsSync(planFilePath)) {
+            if (isJson) {
+              console.error(JSON.stringify({ error: `Plan file "${planFileArg}" not found` }));
+            } else {
+              console.error(`${colors.red}Error: Plan file "${planFileArg}" not found.${colors.reset}`);
+            }
+            process.exit(1);
+          }
+          planMarkdown = normalizeDashesAndMojibake(fs.readFileSync(planFilePath, 'utf-8'));
         }
 
         const created = await storage.createTicket({
@@ -1245,7 +2168,20 @@ async function main(): Promise<void> {
           submittedBy,
           detail: detailMarkdown,
           detailMarkdown,
+          plan: planMarkdown,
+          planMarkdown,
           milestone,
+          featureFlag,
+          branch: typeof flags['branch'] === 'string' ? flags['branch'] : undefined,
+          commits: collectCliRefValues(multiFlags, flags, ['commit', 'commits']),
+          prs: collectCliRefValues(multiFlags, flags, ['pr', 'prs', 'pull-request', 'pullRequest']),
+          links: parseCreateLinkSpecs(multiFlags, flags),
+        });
+        await refreshCliSnapshotAfterMutation(storage, discovered, [
+          created.projectDescriptor?.code || created.meta.project || projectCode,
+          ...(created.meta.links || []).map((l) => l.targetProject),
+        ]);
+        if (false) ({
         });
 
         if (isJson) {
@@ -1259,18 +2195,18 @@ async function main(): Promise<void> {
       case 'update': {
         const idStr = positionals[0];
         if (!idStr) {
-          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese update 96 --status "Completed" or ese update Profe-96)${colors.reset}`);
+          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese update 12 --status "Completed" or ese update Core-12)${colors.reset}`);
           process.exit(1);
         }
         const projectFlag = flags['project'] as string;
         const lookupKey = projectFlag && /^\d+$/.test(idStr) ? `${projectFlag}-${idStr}` : idStr;
 
         const status = flags['status'] as TicketStatus;
-        const title = flags['title'] ? normalizeDashesAndMojibake(flags['title'] as string) : undefined;
+        const title = flags['title'] !== undefined ? normalizeDashesAndMojibake(String(flags['title'])) : undefined;
         const complexity = flags['complexity'] ? normalizeDashesAndMojibake(flags['complexity'] as string) : undefined;
         const effort = flags['effort'] ? normalizeDashesAndMojibake(flags['effort'] as string) : undefined;
         const inDev = flags['in-dev'] !== undefined ? Boolean(flags['in-dev']) : undefined;
-        const flag = flags['flag'] as string;
+        const flag = (flags['flag'] !== undefined ? flags['flag'] : flags['feature-flag']) as string | undefined;
         const rawMilestone = flags['milestone'] !== undefined ? flags['milestone'] : flags['m'];
         const isForce = Boolean(flags['force']);
         const lastHash = isForce ? undefined : (flags['last-hash'] as string);
@@ -1292,18 +2228,21 @@ async function main(): Promise<void> {
             updates.priority = norm;
           }
         }
-        if (title) updates.title = title;
+        if (title !== undefined) updates.title = title;
         if (complexity) updates.complexity = complexity;
         if (effort) updates.estimatedEffort = effort;
         if (inDev !== undefined) updates.isActivePlanning = inDev;
-        if (flag) updates.featureFlag = flag;
+        if (flag !== undefined) updates.featureFlag = String(flag);
         if (rawMilestone !== undefined) updates.milestone = rawMilestone as string;
+        if (flags['summary'] !== undefined && typeof flags['summary'] === 'string') {
+          updates.summary = normalizeCliMultiline(flags['summary']);
+        }
 
         const detailArg = flags['detail'] as string;
         const fileArg = flags['file'] as string;
-        let detailMarkdown: string | undefined = detailArg ? normalizeDashesAndMojibake(detailArg) : undefined;
+        let detailMarkdown: string | undefined = detailArg ? normalizeCliMultiline(detailArg) : undefined;
         if (fileArg) {
-          const filePath = path.resolve(fileArg);
+          const filePath = resolveCliFilePath(fileArg);
           if (!fs.existsSync(filePath)) {
             if (isJson) {
               console.error(JSON.stringify({ error: `Detail file "${fileArg}" not found` }));
@@ -1316,9 +2255,170 @@ async function main(): Promise<void> {
         }
         if (detailMarkdown !== undefined) updates.detailMarkdown = detailMarkdown;
 
-        const updated = await storage.updateTicket(lookupKey, updates, lastHash);
+        const planArg = flags['plan'] as string;
+        const planFileArg = (flags['plan-file'] || flags['planFile']) as string;
+        let planMarkdown: string | undefined = planArg ? normalizeCliMultiline(planArg) : undefined;
+        if (planFileArg) {
+          const planFilePath = resolveCliFilePath(planFileArg);
+          if (!fs.existsSync(planFilePath)) {
+            if (isJson) {
+              console.error(JSON.stringify({ error: `Plan file "${planFileArg}" not found` }));
+            } else {
+              console.error(`${colors.red}Error: Plan file "${planFileArg}" not found.${colors.reset}`);
+            }
+            process.exit(1);
+          }
+          planMarkdown = normalizeDashesAndMojibake(fs.readFileSync(planFilePath, 'utf-8'));
+        }
+        if (planMarkdown !== undefined) {
+          updates.planMarkdown = planMarkdown;
+          updates.plan = planMarkdown;
+        }
+
+        if (typeof flags['branch'] === 'string') {
+          updates.branch = flags['branch'];
+        }
+        const addCommits = collectCliRefValues(multiFlags, flags, ['commit', 'commits']);
+        const removeCommits = collectCliRefValues(multiFlags, flags, [
+          'unlink-commit',
+          'unlinkCommit',
+          'remove-commit',
+          'removeCommit',
+        ]);
+        const addPrs = collectCliRefValues(multiFlags, flags, [
+          'pr',
+          'prs',
+          'pull-request',
+          'pullRequest',
+        ]);
+        const removePrs = collectCliRefValues(multiFlags, flags, [
+          'unlink-pr',
+          'unlinkPr',
+          'remove-pr',
+          'removePr',
+        ]);
+        if (addCommits) updates.commits = addCommits;
+        if (removeCommits) updates.removeCommits = removeCommits;
+        if (addPrs) updates.prs = addPrs;
+        if (removePrs) updates.removePrs = removePrs;
+        const explicitAuthor =
+          (flags['author'] as string) ||
+          (flags['by'] as string) ||
+          discovered.config?.defaultAuthor ||
+          undefined;
+        if (explicitAuthor && (addCommits || addPrs)) {
+          updates.author = explicitAuthor;
+        }
+
+        const inlineCommentArg = (flags['comment'] ?? flags['notes'] ?? flags['note']) as
+          | string
+          | undefined;
+        const updateLinkSpecs = parseCreateLinkSpecs(multiFlags, flags);
+
+        if (Object.keys(updates).length === 0 && !inlineCommentArg && !updateLinkSpecs) {
+          console.error(`${colors.red}Error: No update fields specified for Ticket #${lookupKey}${colors.reset}`);
+          process.exit(1);
+        }
+
+        let updated =
+          Object.keys(updates).length > 0
+            ? await storage.updateTicket(lookupKey, updates, lastHash)
+            : await storage.getTicket(lookupKey);
+        if (!updated) {
+          console.error(`${colors.red}Error: Ticket #${lookupKey} not found.${colors.reset}`);
+          process.exit(1);
+        }
+
+        const affectedProjects = new Set<string>();
+        const primaryProj =
+          updated.projectDescriptor?.code ||
+          updated.meta.project ||
+          projectFlag ||
+          discovered.config?.projectCode;
+        if (primaryProj) affectedProjects.add(primaryProj);
+
+        if (inlineCommentArg && String(inlineCommentArg).trim()) {
+          const author =
+            (flags['author'] as string) ||
+            (flags['by'] as string) ||
+            discovered.config?.defaultAuthor ||
+            'User';
+          await storage.addComment(lookupKey, {
+            author,
+            text: normalizeCliMultiline(String(inlineCommentArg)),
+          });
+        }
+
+        if (updateLinkSpecs && updateLinkSpecs.length > 0) {
+          const author =
+            (flags['author'] as string) ||
+            (flags['by'] as string) ||
+            discovered.config?.defaultAuthor ||
+            'User';
+          const byRelation = new Map<TicketLinkRelation, string[]>();
+          for (const spec of updateLinkSpecs) {
+            if (!byRelation.has(spec.relation)) byRelation.set(spec.relation, []);
+            byRelation.get(spec.relation)!.push(spec.targetTicketId);
+          }
+          for (const [rel, tIds] of byRelation.entries()) {
+            const linkRes = storage.addTicketLinks
+              ? await storage.addTicketLinks(lookupKey, rel, tIds, { author, project: primaryProj })
+              : await (async () => {
+                  const targets = [];
+                  let lastSrc!: any;
+                  for (const tid of tIds) {
+                    const r = await storage.addTicketLink(lookupKey, rel, tid, {
+                      author,
+                      project: primaryProj,
+                    });
+                    lastSrc = r.source;
+                    if (r.target) targets.push(r.target);
+                  }
+                  return { source: lastSrc, targets };
+                })();
+            for (const t of linkRes.targets) {
+              const tProj = t?.projectDescriptor?.code || t?.meta?.project;
+              if (tProj) affectedProjects.add(tProj);
+            }
+          }
+        }
+
+        if (inlineCommentArg || (updateLinkSpecs && updateLinkSpecs.length > 0)) {
+          updated = (await storage.getTicket(lookupKey)) || updated;
+        }
+
+        await refreshCliSnapshotAfterMutation(storage, discovered, Array.from(affectedProjects));
+
+        const detailModified =
+          flags['summary'] !== undefined ||
+          detailMarkdown !== undefined;
+        const includePlan = Boolean(
+          flags['include-plan'] || flags['includePlan'] || flags['include-plans'] || flags['includePlans']
+        );
+        const includeDetails = Boolean(
+          detailModified ||
+            inlineCommentArg !== undefined ||
+            flags['include-details'] ||
+            flags['includeDetails']
+        );
+        const includeContent = Boolean(
+          flags['include-content'] || flags['includeContent'] || flags['full']
+        );
+        const includeRaw = Boolean(flags['include-raw'] || flags['includeRaw'] || flags['raw']);
+
         if (isJson) {
-          console.log(JSON.stringify(updated, null, 2));
+          console.log(
+            JSON.stringify(
+              formatCompactCliMutationTicket(updated, {
+                includePlan,
+                includeDetails,
+                includeContent,
+                includeRaw,
+              }),
+              null,
+              2
+            )
+          );
         } else {
           console.log(`${colors.green}✔ Updated Ticket #${lookupKey}: ${updated.meta.title} (Status: ${updated.meta.status}${updated.meta.priority ? `, Priority: ${updated.meta.priority}` : ''}${updated.meta.milestone ? `, Milestone: ${updated.meta.milestone}` : ''}, SHA-1: ${updated.sha1?.slice(0, 8)})${colors.reset}`);
         }
@@ -1355,9 +2455,74 @@ async function main(): Promise<void> {
             console.error(`${colors.red}Error: Milestone "${idStr}" not found.${colors.reset}`);
             process.exit(1);
           }
-          const tickets = await storage.listTickets({ project, milestone: String(milestone.id) });
+          const tickets = await storage.listTickets({
+            project: 'all',
+            milestone: `${milestone.project}:${milestone.id}`,
+          });
+          if (discovered.config?.projectCode && !fs.existsSync(path.join(discovered.workspaceRoot, '.esedre', 'snapshot.json'))) {
+            await refreshCliSnapshotAfterMutation(storage, discovered, [discovered.config.projectCode, milestone.project]);
+          }
           if (isJson) {
-            console.log(JSON.stringify({ ...milestone, tickets }, null, 2));
+            const includeDetails = Boolean(flags['include-details'] || flags['includeDetails']);
+            const includePlan = Boolean(flags['include-plan'] || flags['includePlan']);
+            const includeRaw = Boolean(flags['include-raw'] || flags['includeRaw']);
+            const completedTickets = tickets.filter((t) => t.meta.status === 'Completed').length;
+            const totalTickets = tickets.length;
+            const progressPercent = totalTickets > 0 ? Math.round((completedTickets / totalTickets) * 100) : 0;
+            const compactTickets = tickets.map((t) => {
+              const hasPlan = Boolean(t.planMarkdown && t.planMarkdown.trim().length > 0);
+              const projectCode = t.projectDescriptor?.code || t.meta.project || milestone.project;
+              const ticketType = t.meta.type || t.meta.category;
+              const { links: _ml, lease: _mle, ...cleanMeta } = t.meta;
+              return {
+                id: t.meta.id,
+                title: t.meta.title,
+                type: ticketType,
+                category: ticketType,
+                status: t.meta.status,
+                ...(t.meta.priority ? { priority: t.meta.priority } : {}),
+                ...(t.meta.complexity ? { complexity: t.meta.complexity } : {}),
+                ...(t.meta.estimatedEffort ? { effort: t.meta.estimatedEffort } : {}),
+                ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+                ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
+                ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
+                project: projectCode,
+                ...(t.detail?.summary ? { summary: t.detail.summary } : {}),
+                hasPlan,
+                ...(includePlan ? { planMarkdown: t.planMarkdown || null } : {}),
+                ...(includeDetails && t.detail
+                  ? {
+                      detail: includeRaw
+                        ? t.detail
+                        : (() => {
+                            const { raw: _r, ...rest } = t.detail;
+                            return rest;
+                          })(),
+                    }
+                  : includeRaw && t.detail?.raw !== undefined
+                    ? { detail: { raw: t.detail.raw } }
+                    : {}),
+                ...(includeDetails ? { comments: t.comments || [] } : {}),
+                ...(t.lease ? { lease: t.lease } : {}),
+                sha1: t.sha1 || t.meta.sha1,
+                isBlocked: Boolean(t.isBlocked),
+                ...(t.links && t.links.length > 0 ? { links: t.links } : {}),
+                meta: cleanMeta,
+              };
+            });
+            console.log(
+              JSON.stringify(
+                {
+                  ...milestone,
+                  totalTickets,
+                  completedTickets,
+                  progressPercent,
+                  tickets: compactTickets,
+                },
+                null,
+                2
+              )
+            );
           } else {
             console.log(`${colors.bold}${colors.cyan}Milestone #${milestone.id}: ${milestone.title}${colors.reset}`);
             console.log(`${colors.dim}${'='.repeat(60)}${colors.reset}`);
@@ -1387,7 +2552,7 @@ async function main(): Promise<void> {
 
         if (subAction === 'create') {
           const rawTitle = (flags['title'] as string) || positionals.slice(1).join(' ').trim();
-          if (!rawTitle) {
+          if (!rawTitle || !String(rawTitle).trim()) {
             console.error(`${colors.red}Error: --title is required to create a milestone (e.g. ese milestone create --title "v0.2.0")${colors.reset}`);
             process.exit(1);
           }
@@ -1410,6 +2575,7 @@ async function main(): Promise<void> {
             targetDate,
             status,
           });
+          await refreshCliSnapshotAfterMutation(storage, discovered, [created.project || projectCode]);
 
           if (isJson) {
             console.log(JSON.stringify(created, null, 2));
@@ -1426,8 +2592,8 @@ async function main(): Promise<void> {
             process.exit(1);
           }
           const updates: any = {};
-          if (flags['title']) updates.title = flags['title'] as string;
-          if (flags['desc'] || flags['description']) updates.description = (flags['desc'] || flags['description']) as string;
+          if (flags['title'] !== undefined) updates.title = String(flags['title']);
+          if (flags['desc'] !== undefined || flags['description'] !== undefined) updates.description = String(flags['desc'] !== undefined ? flags['desc'] : flags['description']);
           if (flags['status']) updates.status = flags['status'];
           if (flags['flag'] !== undefined || flags['feature-flag'] !== undefined) {
             updates.featureFlag = flags['flag'] !== undefined ? flags['flag'] : flags['feature-flag'];
@@ -1437,6 +2603,7 @@ async function main(): Promise<void> {
           }
 
           const updated = await storage.updateMilestone(idStr, updates, project);
+          await refreshCliSnapshotAfterMutation(storage, discovered, [updated.project || project]);
           if (isJson) {
             console.log(JSON.stringify(updated, null, 2));
           } else {
@@ -1452,6 +2619,10 @@ async function main(): Promise<void> {
             process.exit(1);
           }
           const success = await storage.deleteMilestone(idStr, project);
+          if (success) {
+            const targetMsProject = idStr.includes(':') ? idStr.split(':')[0] : project;
+            await refreshCliSnapshotAfterMutation(storage, discovered, [targetMsProject]);
+          }
           if (isJson) {
             console.log(JSON.stringify({ success, id: idStr }, null, 2));
           } else {
@@ -1470,18 +2641,131 @@ async function main(): Promise<void> {
       }
 
       case 'comment': {
+        const firstPosLower = (positionals[0] || '').toLowerCase();
+        const projectFlag = flags['project'] as string;
+
+        if (firstPosLower === 'delete' || firstPosLower === 'rm' || firstPosLower === 'remove') {
+          const rawTicket = positionals[1];
+          const commentId = ((flags['comment-id'] ?? flags['commentId']) as string) || positionals[2];
+          if (!rawTicket || !commentId) {
+            console.error(
+              `${colors.red}Error: Ticket ID and commentId are required (e.g. ese comment delete Core-12 <commentId>)${colors.reset}`
+            );
+            process.exit(1);
+          }
+          const lookupKey =
+            projectFlag && /^\d+$/.test(rawTicket) ? `${projectFlag}-${rawTicket}` : rawTicket;
+          const deletedRes = await storage.deleteComment(lookupKey, String(commentId));
+          const afterTicket = await storage.getTicket(lookupKey);
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            afterTicket?.projectDescriptor?.code ||
+              afterTicket?.meta?.project ||
+              projectFlag ||
+              discovered.config?.projectCode,
+          ]);
+          if (isJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  success: true,
+                  ticketId: lookupKey,
+                  ...deletedRes,
+                  sha1: afterTicket?.sha1 || afterTicket?.meta?.sha1,
+                },
+                null,
+                2
+              )
+            );
+          } else {
+            console.log(
+              `${colors.green}✔ Deleted comment ${deletedRes.commentId} on Ticket #${lookupKey}${colors.reset}`
+            );
+          }
+          return;
+        }
+
+        if (firstPosLower === 'edit' || firstPosLower === 'update') {
+          const rawTicket = positionals[1];
+          const explicitCommentId = (flags['comment-id'] ?? flags['commentId']) as string | undefined;
+          const commentId = explicitCommentId || positionals[2];
+          if (!rawTicket || !commentId) {
+            console.error(
+              `${colors.red}Error: Ticket ID and commentId are required (e.g. ese comment edit Core-12 <commentId> "Updated note")${colors.reset}`
+            );
+            process.exit(1);
+          }
+          const lookupKey =
+            projectFlag && /^\d+$/.test(rawTicket) ? `${projectFlag}-${rawTicket}` : rawTicket;
+
+          let editText: string | undefined;
+          const filePath = flags['file'] as string | undefined;
+          if (filePath) {
+            const resolvedPath = resolveCliFilePath(filePath);
+            if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+              console.error(`${colors.red}Error: File not found: ${filePath}${colors.reset}`);
+              process.exit(1);
+            }
+            editText = fs.readFileSync(resolvedPath, 'utf-8');
+          } else {
+            const textStartIdx = explicitCommentId ? 2 : 3;
+            const positionalText = positionals.slice(textStartIdx).join(' ').trim();
+            const rawText =
+              ((flags['text'] ?? flags['content'] ?? flags['comment'] ?? flags['message']) as string) ||
+              (positionalText || undefined);
+            editText = rawText ? normalizeCliMultiline(rawText) : undefined;
+          }
+
+          if (!editText || !editText.trim()) {
+            console.error(
+              `${colors.red}Error: Updated comment text or --file is required (e.g. ese comment edit Core-12 <commentId> "Updated note")${colors.reset}`
+            );
+            process.exit(1);
+          }
+
+          const authorFlag = flags['author'] as string | undefined;
+          const updatedComment = await storage.updateComment(
+            lookupKey,
+            String(commentId),
+            editText,
+            authorFlag ? { author: authorFlag } : undefined
+          );
+          const afterTicket = await storage.getTicket(lookupKey);
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            afterTicket?.projectDescriptor?.code ||
+              afterTicket?.meta?.project ||
+              projectFlag ||
+              discovered.config?.projectCode,
+          ]);
+          if (isJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  ...updatedComment,
+                  sha1: afterTicket?.sha1 || afterTicket?.meta?.sha1,
+                },
+                null,
+                2
+              )
+            );
+          } else {
+            console.log(
+              `${colors.green}✔ Updated comment ${updatedComment.id} on Ticket #${lookupKey}${colors.reset}`
+            );
+          }
+          return;
+        }
+
         const idStr = positionals[0];
         if (!idStr) {
-          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese comment 96 --text "..." or ese comment Profe-96)${colors.reset}`);
+          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese comment 12 --text "..." or ese comment Core-12)${colors.reset}`);
           process.exit(1);
         }
-        const projectFlag = flags['project'] as string;
         const lookupKey = projectFlag && /^\d+$/.test(idStr) ? `${projectFlag}-${idStr}` : idStr;
 
         let text: string | undefined;
         const filePath = flags['file'] as string | undefined;
         if (filePath) {
-          const resolvedPath = path.resolve(process.cwd(), filePath);
+          const resolvedPath = resolveCliFilePath(filePath);
           if (!fs.existsSync(resolvedPath)) {
             console.error(`${colors.red}Error: File not found: ${filePath}${colors.reset}`);
             process.exit(1);
@@ -1498,7 +2782,10 @@ async function main(): Promise<void> {
           text = fileContent;
         } else {
           const positionalText = positionals.slice(1).join(' ').trim();
-          text = (flags['text'] as string) || (positionalText || undefined);
+          const rawText =
+            ((flags['text'] ?? flags['content'] ?? flags['comment'] ?? flags['message']) as string) ||
+            (positionalText || undefined);
+          text = rawText ? normalizeCliMultiline(rawText) : undefined;
         }
 
         if (!text) {
@@ -1507,7 +2794,11 @@ async function main(): Promise<void> {
         }
         const author = (flags['author'] as string) || 'User';
 
-        const comment = await storage.addComment(lookupKey, { author, text });
+          const comment = await storage.addComment(lookupKey, { author, text });
+          const commentedTicket = await storage.getTicket(lookupKey);
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            commentedTicket?.projectDescriptor?.code || commentedTicket?.meta?.project || projectFlag || discovered.config?.projectCode,
+          ]);
         if (isJson) {
           console.log(JSON.stringify(comment, null, 2));
         } else {
@@ -1516,7 +2807,269 @@ async function main(): Promise<void> {
         return;
       }
 
+      case 'move':
+      case 'mv': {
+        const rawTargetFlag = (flags['to'] ?? flags['target-project'] ?? flags['targetProject']) as
+          | string
+          | undefined;
+        let targetProject = rawTargetFlag ? String(rawTargetFlag).trim() : '';
+        let rawTicketArgs = [...positionals];
+
+        if (!targetProject && rawTicketArgs.length >= 2) {
+          const lastPos = rawTicketArgs[rawTicketArgs.length - 1].trim();
+          const looksLikeTicketId =
+            /^#?\d+$/.test(lastPos) || /^#?[a-zA-Z0-9]{1,8}[-_:]\d+$/.test(lastPos);
+          if (!looksLikeTicketId && /^[a-zA-Z][a-zA-Z0-9]{0,7}$/.test(lastPos)) {
+            targetProject = lastPos;
+            rawTicketArgs = rawTicketArgs.slice(0, -1);
+          }
+        }
+
+        if (rawTicketArgs.length === 0 || !targetProject) {
+          console.error(
+            `${colors.red}Error: Source ticket ID(s) and target project are required.${colors.reset}`
+          );
+          console.error(
+            `${colors.dim}Usage: ese move <id...> --to <project> [--link | --no-link] [--milestone-mode <clone|select|keep|clear>]${colors.reset}`
+          );
+          console.error(
+            `${colors.dim}   or: ese move <id...> <targetProject>${colors.reset}`
+          );
+          process.exit(1);
+        }
+
+        const sourceProject =
+          ((flags['source-project'] ?? flags['sourceProject'] ?? flags['project']) as string | undefined) ||
+          discovered.config?.projectCode;
+
+        let linkOriginal = true;
+        if (flags['no-link'] === true) {
+          linkOriginal = false;
+        } else if (typeof flags['linkOriginal'] === 'boolean') {
+          linkOriginal = flags['linkOriginal'];
+        } else if (typeof flags['link'] === 'boolean') {
+          linkOriginal = flags['link'];
+        }
+
+        const rawMilestoneFlag = flags['milestone'] as string | undefined;
+        let milestoneMode = (flags['milestone-mode'] ?? flags['milestoneMode']) as
+          | MoveMilestoneMode
+          | undefined;
+        if (!milestoneMode && flags['clone-milestone']) {
+          milestoneMode = 'clone';
+        }
+        if (milestoneMode) {
+          milestoneMode = String(milestoneMode).trim().toLowerCase() as MoveMilestoneMode;
+        }
+
+        // Interactive milestone warning prompt when TTY and milestone handling was not specified
+        if (
+          !isJson &&
+          !flags['yes'] &&
+          process.stdin.isTTY &&
+          process.stdout.isTTY &&
+          rawMilestoneFlag === undefined &&
+          !milestoneMode
+        ) {
+          const milestonesFound: string[] = [];
+          for (const rawId of rawTicketArgs) {
+            const lookup =
+              sourceProject && /^\d+$/.test(rawId.replace(/^#/, ''))
+                ? `${sourceProject}-${rawId.replace(/^#/, '')}`
+                : rawId;
+            try {
+              const t = await storage.getTicket(lookup);
+              if (t?.meta?.milestone) {
+                milestonesFound.push(`${t.meta.project || sourceProject || 'Ticket'}-${t.meta.id} ("${t.meta.milestone}")`);
+              }
+            } catch {}
+          }
+
+          if (milestonesFound.length > 0) {
+            console.error(
+              `${colors.yellow}Warning: ${milestonesFound.join(', ')} is assigned to a milestone. Originals are unlinked from their source milestone when marked Rejected.${colors.reset}`
+            );
+            const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+            try {
+              const answer = (
+                await rl.question(
+                  `Milestone handling in ${targetProject} ([1] Clone milestone into ${targetProject} [default], [2] Clear milestone, [3] Keep cross-project): `
+                )
+              )
+                .trim()
+                .toLowerCase();
+              if (answer === '2' || answer === 'clear' || answer === 'none') {
+                milestoneMode = 'clear';
+              } else if (answer === '3' || answer === 'keep') {
+                milestoneMode = 'keep';
+              } else {
+                milestoneMode = 'clone';
+              }
+            } finally {
+              rl.close();
+            }
+          }
+        }
+
+        const holder =
+          ((flags['holder'] ?? flags['worker-id'] ?? flags['workerId'] ?? flags['by']) as
+            | string
+            | undefined) || undefined;
+        const author =
+          ((flags['author'] ?? holder) as string | undefined) ||
+          discovered.config?.defaultAuthor ||
+          'Developer';
+        const isForce = Boolean(flags['force']);
+        const lastHash = isForce
+          ? undefined
+          : ((flags['last-hash'] ?? flags['hash']) as string | undefined);
+
+        const moveRes = await storage.moveTickets({
+          ticketIds: rawTicketArgs,
+          targetProject,
+          sourceProject,
+          linkOriginal,
+          milestoneMode,
+          milestone: rawMilestoneFlag,
+          author,
+          holder,
+          force: isForce,
+          lastHash,
+        });
+
+        await refreshCliSnapshotAfterMutation(storage, discovered, moveRes.affectedProjects);
+
+        if (isJson) {
+          console.log(
+            JSON.stringify(
+              {
+                success: true,
+                targetProject: moveRes.targetProject,
+                moved: moveRes.moved.map((m) => ({
+                  fromKey: m.fromKey,
+                  fromProject: m.fromProject,
+                  fromId: m.fromId,
+                  toKey: m.toKey,
+                  toProject: m.toProject,
+                  toId: m.toId,
+                  title: m.title,
+                  linkedOriginal: m.linkedOriginal,
+                  milestone: m.milestone ?? null,
+                  clonedMilestone: m.clonedMilestone ?? null,
+                  migratedLinksCount: m.migratedLinksCount,
+                  sourceSha1: m.sourceTicket.sha1,
+                  targetSha1: m.targetTicket.sha1,
+                  targetRevision: m.targetTicket.meta.revision,
+                })),
+                clonedMilestones: moveRes.clonedMilestones,
+                affectedProjects: moveRes.affectedProjects,
+                warnings: moveRes.warnings,
+              },
+              null,
+              2
+            )
+          );
+        } else {
+          for (const warn of moveRes.warnings) {
+            console.error(`${colors.yellow}Warning: ${warn}${colors.reset}`);
+          }
+          for (const cm of moveRes.clonedMilestones) {
+            console.log(
+              `${colors.cyan}• Cloned milestone "${cm.title}" into ${cm.project} (#${cm.id})${colors.reset}`
+            );
+          }
+          for (const m of moveRes.moved) {
+            const linkNote = m.linkedOriginal ? 'linked via relates-to' : 'unlinked (--no-link)';
+            const msNote = m.milestone ? `, milestone: ${m.milestone}` : '';
+            console.log(
+              `${colors.green}✔ Moved ${m.fromKey} -> ${m.toKey}: ${m.title} (${m.fromKey} marked Rejected, ${linkNote}${msNote})${colors.reset}`
+            );
+          }
+        }
+        return;
+      }
+
       case 'link': {
+        let sourceId = positionals[0];
+        let relationArg = flags['relation'] as string;
+        const targetIds: string[] = [];
+        if (typeof flags['to'] === 'string' && flags['to'].trim()) {
+          targetIds.push(...flags['to'].split(',').map((s) => s.trim()).filter(Boolean));
+        }
+
+        const validRels = ['blocks', 'blocked-by', 'relates-to', 'parent-of', 'child-of', 'duplicates', 'duplicated-by'];
+        if (positionals.length >= 2) {
+          const secondNorm = positionals[1].toLowerCase().replace(/_/g, '-');
+          if (!flags['relation'] && validRels.includes(secondNorm)) {
+            relationArg = secondNorm;
+            targetIds.push(...positionals.slice(2));
+          } else {
+            relationArg = relationArg || 'relates-to';
+            targetIds.push(...positionals.slice(1));
+          }
+        }
+
+        if (!sourceId || targetIds.length === 0) {
+          console.error(`${colors.red}Error: Both source and target ticket IDs are required.${colors.reset}`);
+          console.error(`${colors.dim}Usage: ese link <sourceId> <relation> <targetId...> [options]${colors.reset}`);
+          console.error(`${colors.dim}Relations: blocks, blocked-by, relates-to, parent-of, child-of, duplicates, duplicated-by${colors.reset}`);
+          process.exit(1);
+        }
+
+        const relation = (relationArg || 'relates-to').toLowerCase().replace(/_/g, '-') as TicketLinkRelation;
+        const project = (flags['project'] as string) || discovered.config?.projectCode;
+        const author = (flags['author'] as string) || 'User';
+
+        const batchRes = storage.addTicketLinks
+          ? await storage.addTicketLinks(sourceId, relation, targetIds, { author, project })
+          : await (async () => {
+              const targets = [];
+              let lastSource!: any;
+              for (const tId of targetIds) {
+                const r = await storage.addTicketLink(sourceId, relation, tId, { author, project });
+                lastSource = r.source;
+                targets.push(r.target);
+              }
+              return { source: lastSource, targets };
+            })();
+
+        await refreshCliSnapshotAfterMutation(storage, discovered, [
+          batchRes.source.projectDescriptor?.code || batchRes.source.meta.project || project,
+          ...batchRes.targets.map((t) => t?.projectDescriptor?.code || t?.meta?.project),
+        ]);
+
+        if (isJson) {
+          const includeFull = Boolean(
+            flags['include-content'] || flags['includeContent'] || flags['full']
+          );
+          const fmt = (t: any) =>
+            t
+              ? includeFull
+                ? t
+                : formatCompactCliMutationTicket(t, { includeContent: false })
+              : null;
+          console.log(
+            JSON.stringify(
+              {
+                source: fmt(batchRes.source),
+                target: fmt(batchRes.targets[0] ?? null),
+                targets: batchRes.targets.map((t) => fmt(t)),
+                sourceSha1: batchRes.source.sha1,
+                targetSha1: batchRes.targets[0]?.sha1,
+              },
+              null,
+              2
+            )
+          );
+        } else {
+          console.log(
+            `${colors.green}✔ Linked #${batchRes.source.meta.id} (${batchRes.source.meta.project || 'Project'}) -> ${relation} -> ${targetIds.map((t) => `#${t}`).join(', ')}${colors.reset}`
+          );
+        }
+        return;
+      }
+
+      case '__legacy_link__': {
         let sourceId = positionals[0];
         let relationArg = flags['relation'] as string;
         let targetId = (flags['to'] as string) || positionals[1];
@@ -1557,6 +3110,72 @@ async function main(): Promise<void> {
       }
 
       case 'unlink': {
+        const sourceId = positionals[0];
+        const targetIds: string[] = [];
+        if (typeof flags['to'] === 'string' && flags['to'].trim()) {
+          targetIds.push(...flags['to'].split(',').map((s) => s.trim()).filter(Boolean));
+        }
+        if (positionals.length >= 2) {
+          targetIds.push(...positionals.slice(1));
+        }
+
+        if (!sourceId || targetIds.length === 0) {
+          console.error(`${colors.red}Error: Both source and target ticket IDs are required.${colors.reset}`);
+          console.error(`${colors.dim}Usage: ese unlink <sourceId> <targetId...> [options]${colors.reset}`);
+          process.exit(1);
+        }
+
+        const project = (flags['project'] as string) || discovered.config?.projectCode;
+        const batchRes = storage.removeTicketLinks
+          ? await storage.removeTicketLinks(sourceId, targetIds, { project })
+          : await (async () => {
+              const targets = [];
+              let lastSource!: any;
+              for (const tId of targetIds) {
+                const r = await storage.removeTicketLink(sourceId, tId, { project });
+                lastSource = r.source;
+                targets.push(r.target);
+              }
+              return { source: lastSource, targets };
+            })();
+
+        await refreshCliSnapshotAfterMutation(storage, discovered, [
+          batchRes.source.projectDescriptor?.code || batchRes.source.meta.project || project,
+          ...batchRes.targets.map((t) => t?.projectDescriptor?.code || t?.meta?.project),
+        ]);
+
+        if (isJson) {
+          const includeFull = Boolean(
+            flags['include-content'] || flags['includeContent'] || flags['full']
+          );
+          const fmt = (t: any) =>
+            t
+              ? includeFull
+                ? t
+                : formatCompactCliMutationTicket(t, { includeContent: false })
+              : null;
+          console.log(
+            JSON.stringify(
+              {
+                source: fmt(batchRes.source),
+                target: fmt(batchRes.targets[0] ?? null),
+                targets: batchRes.targets.map((t) => fmt(t)),
+                sourceSha1: batchRes.source.sha1,
+                targetSha1: batchRes.targets[0]?.sha1,
+              },
+              null,
+              2
+            )
+          );
+        } else {
+          console.log(
+            `${colors.green}✔ Unlinked #${batchRes.source.meta.id} from ${targetIds.map((t) => `#${t}`).join(', ')}${colors.reset}`
+          );
+        }
+        return;
+      }
+
+      case '__legacy_unlink__': {
         const sourceId = positionals[0];
         const targetId = (flags['to'] as string) || positionals[1];
 
@@ -1628,7 +3247,7 @@ async function main(): Promise<void> {
             agentType,
             sessionId,
             branch,
-            worktree: discovered.workspaceRoot,
+            worktree: ((flags['worktree'] || flags['workspace']) as string)?.trim() || discovered.workspaceRoot,
             configDefaultAuthor: discovered.config?.defaultAuthor,
           });
           const res = await storage.claimTicket({
@@ -1642,6 +3261,11 @@ async function main(): Promise<void> {
             ttlMinutes: ttlRaw,
             force: isForce,
             project,
+          });
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            res.lease?.project || project,
+          ]);
+          if (false) ({
           });
           if (isJson) {
             console.log(JSON.stringify(res, null, 2));
@@ -1668,6 +3292,11 @@ async function main(): Promise<void> {
             force: isForce,
             project,
           });
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            lease.project || project,
+          ]);
+          if (false) ({
+          });
           if (isJson) {
             console.log(JSON.stringify({ success: true, lease }, null, 2));
           } else {
@@ -1683,16 +3312,62 @@ async function main(): Promise<void> {
             console.error(`${colors.red}Error: Ticket ID is required (e.g. ese lease release 69)${colors.reset}`);
             process.exit(1);
           }
-          const finalStatus = (flags['status'] as TicketStatus) || undefined;
+          const finalStatus = ((flags['status'] || flags['final-status'] || flags['finalStatus']) as TicketStatus) || undefined;
           const notes = (flags['notes'] as string) || undefined;
+          const releaseBranch = typeof flags['branch'] === 'string' ? flags['branch'] : undefined;
+          const releaseCommits = collectCliRefValues(multiFlags, flags, ['commit', 'commits']);
+          const releaseRemoveCommits = collectCliRefValues(multiFlags, flags, [
+            'unlink-commit',
+            'unlinkCommit',
+            'remove-commit',
+            'removeCommit',
+          ]);
+          const releasePrs = collectCliRefValues(multiFlags, flags, [
+            'pr',
+            'prs',
+            'pull-request',
+            'pullRequest',
+          ]);
+          const releaseRemovePrs = collectCliRefValues(multiFlags, flags, [
+            'unlink-pr',
+            'unlinkPr',
+            'remove-pr',
+            'removePr',
+          ]);
           const res = await storage.releaseTicket({
             ticketId: targetArg,
             holder,
             force: isForce,
             project,
           });
-          if (finalStatus) {
-            await storage.updateTicket(res.ticketKey || targetArg, { status: finalStatus });
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            res.previousLease?.project || project,
+          ]);
+          if (false) ({
+          });
+          const hasReleaseProvenance = Boolean(
+            releaseBranch !== undefined ||
+              releaseCommits ||
+              releaseRemoveCommits ||
+              releasePrs ||
+              releaseRemovePrs
+          );
+          let updatedTicket;
+          if (finalStatus || hasReleaseProvenance) {
+            const isTerminalStatus = finalStatus === 'Completed' || finalStatus === 'Rejected';
+            updatedTicket = await storage.updateTicket(res.ticketKey || targetArg, {
+              ...(finalStatus ? { status: finalStatus } : {}),
+              ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+              ...(finalStatus === 'Completed' && res.previousLease?.branch
+                ? { defaultBranch: res.previousLease.branch }
+                : {}),
+              ...(releaseBranch !== undefined ? { branch: releaseBranch } : {}),
+              ...(releaseCommits ? { commits: releaseCommits } : {}),
+              ...(releaseRemoveCommits ? { removeCommits: releaseRemoveCommits } : {}),
+              ...(releasePrs ? { prs: releasePrs } : {}),
+              ...(releaseRemovePrs ? { removePrs: releaseRemovePrs } : {}),
+              author: holder || res.previousLease?.holder || discovered.config?.defaultAuthor || 'Developer',
+            });
           }
           if (notes) {
             await storage.addComment(res.ticketKey || targetArg, {
@@ -1700,8 +3375,34 @@ async function main(): Promise<void> {
               text: notes,
             });
           }
+          await refreshCliSnapshotAfterMutation(storage, discovered, [
+            updatedTicket?.projectDescriptor?.code || updatedTicket?.meta?.project || res.previousLease?.project || project,
+          ]);
+          if (false) {
+            ({
+            });
+          }
           if (isJson) {
-            console.log(JSON.stringify(res, null, 2));
+            console.log(
+              JSON.stringify(
+                {
+                  ...res,
+                  ...(updatedTicket
+                    ? {
+                        status: updatedTicket.meta.status,
+                        isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
+                        ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                        ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
+                        ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
+                        ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
+                        sha1: updatedTicket.sha1,
+                      }
+                    : {}),
+                },
+                null,
+                2
+              )
+            );
           } else {
             if (res.released) {
               console.log(
@@ -1741,12 +3442,64 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     if (err instanceof EsedreAuthorizationError || err.name === 'EsedreAuthorizationError') {
-      console.error(`${colors.red}Access Denied: ${err.message}${colors.reset}`);
+      const cleanAuthMsg = String(err.message || '').replace(/^Access Denied:\s*/i, '');
+      console.error(`${colors.red}Access Denied: ${cleanAuthMsg}${colors.reset}`);
+      process.exit(1);
+    }
+    if (err instanceof EsedreVersionError || err.name === 'EsedreVersionError') {
+      if (isJson) {
+        console.error(
+          JSON.stringify(
+            {
+              error: err.message,
+              projectCode: err.projectCode,
+              currentSchemaVersion: err.currentSchemaVersion,
+              requiredSchemaVersion: err.requiredSchemaVersion,
+              reason: err.reason,
+              featureName: err.featureName,
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        console.error(`${colors.red}Version Compatibility Error: ${err.message}${colors.reset}`);
+      }
       process.exit(1);
     }
     console.error(`${colors.red}Fatal Error: ${err.message}${colors.reset}`);
     process.exit(1);
+  } finally {
+    if (command !== 'mcp' && command !== 'start') {
+      try {
+        await globalGitSyncCoordinator.waitForIdle();
+      } catch {}
+    }
   }
 }
 
-main();
+export function createHotMcpDelegate(options: any) {
+  const workspaceRoot = options?.workspaceRoot || process.cwd();
+  const discovered = findEsedreConfig(workspaceRoot, { fallbackToGlobal: true });
+  const effectiveConfig = options?.config || discovered.config;
+  const { storage } = createStorageAdapter(
+    {
+      workspaceRoot: discovered.workspaceRoot,
+      configPath: discovered.configPath,
+      config: effectiveConfig,
+    },
+    { projectCode: options?.projectCode || effectiveConfig?.projectCode }
+  );
+  return new EsedreMcpServer(storage, {
+    ...options,
+    workspaceRoot: discovered.workspaceRoot,
+    config: effectiveConfig,
+    projectCode: options?.projectCode || effectiveConfig?.projectCode,
+    useGlobalContextBridge: true,
+    isHotDelegate: true,
+  });
+}
+
+if (!import.meta.url.includes('?hotReload=')) {
+  main();
+}

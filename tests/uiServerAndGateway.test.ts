@@ -7,6 +7,7 @@ import { resolveWebDir, startGatewayCluster, EsedreServerCluster } from '../src/
 import { startUiServer } from '../src/server/uiServer.js';
 import { FilesystemStorageAdapter } from '../src/storage/filesystem.js';
 import { SecurityFilter } from '../src/securityFilter.js';
+import { resolvePorts } from '../src/config.js';
 
 function httpGet(url: string): Promise<{ status?: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
@@ -179,7 +180,11 @@ describe('UI Server & Gateway Path Resolution', () => {
       expect(res.body).toContain('index.html not found');
     });
 
-    it('protects against directory traversal attempts', async () => {
+    it('protects against directory traversal and sibling-prefix escapes', async () => {
+      const siblingSecretDir = `${webDir}-secret`;
+      fs.mkdirSync(siblingSecretDir, { recursive: true });
+      fs.writeFileSync(path.join(siblingSecretDir, 'secret.txt'), 'TOP_SECRET_SIBLING');
+
       const instance = await createTestUiServer(webDir);
       uiServer = instance.server;
 
@@ -188,6 +193,27 @@ describe('UI Server & Gateway Path Resolution', () => {
       // Should fall back safely to index.html within webDir, NOT expose root filesystem
       expect(res.status).toBe(200);
       expect(res.body).toContain('<title>Mock Esedre</title>');
+
+      // Attempt sibling-prefix directory escape (../web-secret/secret.txt)
+      const parsed = new URL(instance.url);
+      const siblingRes = await new Promise<{ status?: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: '/../web-secret/secret.txt',
+            method: 'GET',
+          },
+          (r) => {
+            let b = '';
+            r.on('data', (c) => (b += c));
+            r.on('end', () => resolve({ status: r.statusCode, body: b }));
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(siblingRes.body).not.toContain('TOP_SECRET_SIBLING');
     });
   });
 
@@ -210,6 +236,105 @@ describe('UI Server & Gateway Path Resolution', () => {
       const res = await httpGet(`http://127.0.0.1:${gPort}/?project=Core&embedded=true`);
       expect(res.status).toBe(200);
       expect(res.body).toContain('<title>Mock Esedre</title>');
+    });
+
+    it('falls back to ephemeral loopback ports when derived gatewayPort + 1 and gatewayPort + 2 are occupied (#Esedre-133)', async () => {
+      const rawStorage = new FilesystemStorageAdapter(tempDir);
+      const storage = new SecurityFilter(rawStorage);
+
+      // Find an available basePort, then intentionally occupy basePort + 1 and basePort + 2
+      let basePort = 0;
+      let blockerUi: http.Server | null = null;
+      let blockerApi: http.Server | null = null;
+
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const probe = http.createServer();
+        const candidate = await new Promise<number>((resolve, reject) => {
+          probe.once('error', reject);
+          probe.listen(0, '0.0.0.0', () => {
+            const addr = probe.address();
+            const p = typeof addr === 'object' && addr ? addr.port : 0;
+            probe.close(() => resolve(p));
+          });
+        });
+        if (!candidate || candidate > 65530) continue;
+
+        const b1 = http.createServer((_req, res) => {
+          res.writeHead(599, { 'Content-Type': 'text/plain' });
+          res.end('BLOCKER_UI');
+        });
+        const b2 = http.createServer((_req, res) => {
+          res.writeHead(599, { 'Content-Type': 'text/plain' });
+          res.end('BLOCKER_API');
+        });
+
+        const bound1 = await new Promise<boolean>((resolve) => {
+          b1.once('error', () => resolve(false));
+          b1.listen(candidate + 1, '127.0.0.1', () => resolve(true));
+        });
+        if (!bound1) {
+          continue;
+        }
+        const bound2 = await new Promise<boolean>((resolve) => {
+          b2.once('error', () => resolve(false));
+          b2.listen(candidate + 2, '127.0.0.1', () => resolve(true));
+        });
+        if (!bound2) {
+          await new Promise<void>((r) => b1.close(() => r()));
+          continue;
+        }
+
+        basePort = candidate;
+        blockerUi = b1;
+        blockerApi = b2;
+        break;
+      }
+
+      expect(basePort).toBeGreaterThan(0);
+
+      try {
+        cluster = startGatewayCluster({
+          gatewayPort: basePort,
+          webDir,
+          storage,
+          workspaceRoot: tempDir,
+        });
+
+        const uiRes = await httpGet(`http://127.0.0.1:${basePort}/`);
+        expect(uiRes.status).toBe(200);
+        expect(uiRes.body).toContain('<title>Mock Esedre</title>');
+        expect(uiRes.body).not.toContain('BLOCKER_UI');
+
+        const apiRes = await httpGet(`http://127.0.0.1:${basePort}/api/planning/projects`);
+        expect(apiRes.status).toBe(200);
+        expect(apiRes.body).not.toContain('BLOCKER_API');
+        expect(Array.isArray(JSON.parse(apiRes.body))).toBe(true);
+
+        const actualUiPort = (cluster.uiServer.address() as any)?.port;
+        const actualApiPort = (cluster.apiServer.address() as any)?.port;
+        expect(actualUiPort).toBeGreaterThan(0);
+        expect(actualApiPort).toBeGreaterThan(0);
+        expect(actualUiPort).not.toBe(basePort + 1);
+        expect(actualApiPort).not.toBe(basePort + 2);
+      } finally {
+        if (blockerUi) await new Promise<void>((r) => blockerUi!.close(() => r()));
+        if (blockerApi) await new Promise<void>((r) => blockerApi!.close(() => r()));
+      }
+    });
+
+    it('clamps derived ui and api ports in resolvePorts when gateway approaches 65535 (#Esedre-133)', () => {
+      const high = resolvePorts(null, { port: 65534 });
+      expect(high.gateway).toBe(65534);
+      expect(high.ui).toBe(65535);
+      expect(high.api).toBe(0);
+      expect(high.uiExplicit).toBe(false);
+      expect(high.apiExplicit).toBe(false);
+
+      const pinned = resolvePorts({ ports: { ui: 6101, api: 6102 } }, { port: 6100 });
+      expect(pinned.ui).toBe(6101);
+      expect(pinned.api).toBe(6102);
+      expect(pinned.uiExplicit).toBe(true);
+      expect(pinned.apiExplicit).toBe(true);
     });
   });
 });

@@ -2,6 +2,7 @@ import {
   EsedreTicket,
   TicketMeta,
   TicketStatus,
+  TicketStatusFilter,
   ProjectDescriptor,
   TicketComment,
   TicketType,
@@ -13,12 +14,36 @@ import {
   CreateMilestoneInput,
   UpdateMilestoneInput,
   TicketLinkRelation,
+  TicketCommitRef,
+  TicketPullRequestRef,
   TicketLease,
   ClaimLeaseInput,
   RenewLeaseInput,
   ReleaseLeaseInput,
   ClaimLeaseResult,
+  GitSyncStatusReport,
+  GitSyncResult,
+  MoveMilestoneMode,
+  MoveTicketsInput,
+  MovedTicketEntry,
+  MoveTicketsResult,
 } from '../types.js';
+
+export type { MoveMilestoneMode, MoveTicketsInput, MovedTicketEntry, MoveTicketsResult };
+
+export interface SyncDataHubCallOptions {
+  hubDir?: string;
+  pull?: boolean;
+  push?: boolean;
+  commit?: boolean;
+  force?: boolean;
+}
+
+export interface CreateTicketLinkInput {
+  relation: TicketLinkRelation;
+  targetTicketId?: number | string;
+  targetId?: number | string;
+}
 
 export interface CreateTicketInput {
   title: string;
@@ -35,17 +60,24 @@ export interface CreateTicketInput {
   summary?: string;
   detail?: string;
   detailMarkdown?: string;
+  plan?: string;
+  planMarkdown?: string;
   milestone?: string;
   featureFlag?: string;
+  branch?: string | null;
+  commits?: Array<string | Partial<TicketCommitRef>>;
+  prs?: Array<string | number | Partial<TicketPullRequestRef>>;
+  links?: CreateTicketLinkInput[];
 }
 
 export interface ListTicketsFilter {
   project?: string;
-  status?: TicketStatus;
+  status?: TicketStatusFilter | string;
   type?: TicketType;
   category?: TicketType;
   priority?: TicketPriority | 'none' | string;
   milestone?: string;
+  featureFlag?: string;
   isBlocked?: boolean;
   linkedTo?: string;
   leased?: boolean;
@@ -57,6 +89,7 @@ export interface RegisterProjectInput {
   code: string;
   name?: string;
   description?: string;
+  repoUrl?: string;
   hub?: string;
   colors?: {
     name?: string;
@@ -72,10 +105,23 @@ export interface DuplicateProjectWarning {
   duplicateHub: string;
 }
 
-export interface UpdateTicketInput extends Omit<Partial<TicketMeta>, 'priority'> {
+export interface UpdateTicketInput
+  extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone' | 'branch' | 'commits' | 'prs'> {
   priority?: TicketPriority | 'none' | null | string;
+  featureFlag?: string | null;
+  milestone?: string | null;
+  branch?: string | null;
+  defaultBranch?: string;
+  commits?: Array<string | Partial<TicketCommitRef>> | null;
+  removeCommits?: string[];
+  prs?: Array<string | number | Partial<TicketPullRequestRef>> | null;
+  removePrs?: Array<string | number>;
+  author?: string;
+  summary?: string;
   detail?: string;
   detailMarkdown?: string;
+  plan?: string | null;
+  planMarkdown?: string | null;
 }
 
 export interface StorageAdapter {
@@ -87,15 +133,37 @@ export interface StorageAdapter {
     updates: UpdateTicketInput,
     lastHash?: string
   ): Promise<EsedreTicket>;
+  moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResult>;
   getPlan(id: number | string): Promise<string | null>;
   savePlan(id: number | string, planMarkdown: string, lastHash?: string): Promise<void>;
   addComment(id: number | string, comment: { author: string; text: string }): Promise<TicketComment>;
+  updateComment(
+    id: number | string,
+    commentId: string,
+    text: string,
+    options?: { author?: string }
+  ): Promise<TicketComment>;
+  deleteComment(
+    id: number | string,
+    commentId: string
+  ): Promise<{ deleted: boolean; commentId: string; removedComment?: TicketComment }>;
   addTicketLink(
     sourceId: number | string,
     relation: TicketLinkRelation,
     targetId: number | string,
     options?: { author?: string; project?: string }
   ): Promise<{ source: EsedreTicket; target?: EsedreTicket }>;
+  addTicketLinks?(
+    sourceId: number | string,
+    relation: TicketLinkRelation,
+    targetIds: Array<number | string>,
+    options?: { author?: string; project?: string }
+  ): Promise<{ source: EsedreTicket; targets: EsedreTicket[] }>;
+  removeTicketLinks?(
+    sourceId: number | string,
+    targetIds: Array<number | string>,
+    options?: { relation?: TicketLinkRelation; project?: string }
+  ): Promise<{ source: EsedreTicket; targets: EsedreTicket[] }>;
   removeTicketLink(
     sourceId: number | string,
     targetId: number | string,
@@ -131,11 +199,18 @@ export interface StorageAdapter {
   ): Promise<{ filename: string; relativePath: string }>;
   getAttachmentPath?(id: number | string, filename: string): string | null;
   getDuplicateProjectWarnings?(): DuplicateProjectWarning[];
+  getWorkspaceRoot?(): string | undefined;
+  getProjectRepoRoot?(projectCode: string): string | undefined;
+  prewarmCache?(options?: { chunkSize?: number }): Promise<void>;
+  getCacheGeneration?(): number;
+  closeWatchers?(): void;
 
   claimTicket(input: ClaimLeaseInput): Promise<ClaimLeaseResult>;
   renewLease(input: RenewLeaseInput): Promise<TicketLease>;
   releaseTicket(input: ReleaseLeaseInput): Promise<{ released: boolean; ticketKey: string; previousLease?: TicketLease }>;
   getTicketLease(id: number | string, projectCode?: string): Promise<TicketLease | null>;
   listLeases(projectCode?: string): Promise<TicketLease[]>;
-}
 
+  getSyncStatus?(hubDir?: string): Promise<GitSyncStatusReport>;
+  syncDataHub?(options?: SyncDataHubCallOptions): Promise<GitSyncResult[]>;
+}

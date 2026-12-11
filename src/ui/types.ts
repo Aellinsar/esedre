@@ -64,6 +64,7 @@ export interface ProjectDescriptor {
   code: string;
   name: string;
   description: string;
+  repoUrl?: string;
   colors: ProjectColors;
   techStack?: Record<string, string> | string[];
   groundingRules?: string[];
@@ -254,6 +255,28 @@ export interface EnrichedTicketLink extends TicketLink {
   isTargetCompleted?: boolean;
 }
 
+export interface TicketCommitRef {
+  sha: string;
+  shortSha?: string;
+  url?: string;
+  message?: string;
+  branch?: string;
+  repo?: string;
+  addedAt?: string;
+  addedBy?: string;
+}
+
+export interface TicketPullRequestRef {
+  id: string;
+  number?: number;
+  url?: string;
+  title?: string;
+  repo?: string;
+  state?: 'open' | 'merged' | 'closed';
+  addedAt?: string;
+  addedBy?: string;
+}
+
 export interface TicketMeta {
   id: number;
   title: string;
@@ -273,6 +296,9 @@ export interface TicketMeta {
   featureFlag?: string;
   milestone?: string;
   inheritedFeatureFlag?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
   projectId?: number;
   project?: string;
   lastHash?: string;
@@ -303,6 +329,7 @@ export interface TicketComment {
   timestamp: string;
   author: string;
   text: string;
+  editedAt?: string;
 }
 
 export interface InlineComment {
@@ -364,9 +391,149 @@ export interface PlannedFeature {
   historySnapshots?: TicketHistorySnapshot[];
   rawMarkdown?: string;
   sha1?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
   links?: EnrichedTicketLink[];
   isBlocked?: boolean;
   lease?: TicketLease | null;
 }
 
 export const KNOWN_FEATURE_FLAGS: readonly string[] = [] as const;
+
+export type GitSyncMode =
+  | 'off'
+  | 'commit-only'
+  | 'pull-only'
+  | 'push-only'
+  | 'commit-and-pull'
+  | 'commit-and-push';
+
+export interface GitSyncConfig {
+  autoCommit?: boolean;
+  autoPush?: boolean;
+  autoPull?: boolean;
+  mode?: GitSyncMode;
+  enabled?: boolean;
+  remote?: string;
+  branch?: string;
+  push?: boolean;
+  pullOnStart?: boolean;
+  debounceSeconds?: number;
+  intervalMinutes?: number;
+}
+
+export interface ResolvedGitSyncConfig {
+  enabled: boolean;
+  mode: GitSyncMode;
+  autoCommit: boolean;
+  autoPush: boolean;
+  autoPull: boolean;
+  remote: string;
+  branch: string;
+  push: boolean;
+  pullOnStart: boolean;
+  debounceSeconds: number;
+  intervalMinutes: number;
+}
+
+export type GitSyncStatusState = 'idle' | 'syncing' | 'offline' | 'conflict' | 'error' | 'disabled';
+
+export interface GitSyncHubMetrics {
+  totalSyncs: number;
+  totalCommits: number;
+  totalPulls: number;
+  totalPushes: number;
+  totalConflicts: number;
+  totalErrors: number;
+  lastDurationMs?: number;
+}
+
+export interface GitSyncHubStatus {
+  hubDir: string;
+  enabled: boolean;
+  mode?: GitSyncMode;
+  autoCommit?: boolean;
+  autoPush?: boolean;
+  autoPull?: boolean;
+  remote: string;
+  branch: string;
+  push: boolean;
+  status: GitSyncStatusState;
+  pendingCommits: number;
+  dirtyFilesCount?: number;
+  lastCommitSha?: string;
+  lastCommitMessage?: string;
+  lastSyncedAt?: string;
+  lastError?: string;
+  projects?: string[];
+  metrics?: GitSyncHubMetrics;
+}
+
+export interface ProjectSyncMode {
+  code: string;
+  name: string;
+  storageMode: 'hub' | 'in-repo';
+  hubDir?: string;
+  autoSyncEligible: boolean;
+}
+
+export interface GitSyncResult {
+  hubDir: string;
+  committed: boolean;
+  pulled: boolean;
+  pushed: boolean;
+  commitSha?: string;
+  commitMessage?: string;
+  pendingCommits: number;
+  status: GitSyncStatusState;
+  error?: string;
+}
+
+export interface GitSyncStatusReport {
+  enabled: boolean;
+  config: ResolvedGitSyncConfig;
+  hubs: GitSyncHubStatus[];
+  projectModes?: ProjectSyncMode[];
+}
+
+export type MoveMilestoneMode = 'clone' | 'select' | 'keep' | 'clear';
+
+export interface MoveTicketsInput {
+  ticketIds: Array<number | string>;
+  targetProject: string;
+  sourceProject?: string;
+  linkOriginal?: boolean;
+  milestoneMode?: MoveMilestoneMode;
+  milestone?: string | null;
+  author?: string;
+  holder?: string;
+  force?: boolean;
+  lastHash?: string;
+}
+
+export interface MovedTicketEntryUI {
+  fromKey: string;
+  fromProject: string;
+  fromId: number;
+  toKey: string;
+  toProject: string;
+  toId: number;
+  title: string;
+  linkedOriginal: boolean;
+  milestone?: string;
+  clonedMilestone?: Milestone;
+  migratedLinksCount: number;
+  sourceTicket?: any;
+  targetTicket?: any;
+}
+
+export interface MoveTicketsResultUI {
+  success: boolean;
+  targetProject: string;
+  moved: MovedTicketEntryUI[];
+  clonedMilestones: Milestone[];
+  affectedProjects: string[];
+  warnings: string[];
+}
+

@@ -11,6 +11,8 @@ import {
   CreateMilestoneInput,
   UpdateMilestoneInput,
   TicketLinkRelation,
+  MoveTicketsInput,
+  MoveTicketsResultUI,
 } from './types';
 
 export interface PlanningServiceProvider {
@@ -28,6 +30,8 @@ export interface PlanningServiceProvider {
   savePlan(ticketId: string | number, planMarkdown: string): Promise<boolean>;
   saveDetail(ticketId: string | number, detailMarkdown: string, metaUpdates?: Partial<TicketMeta>): Promise<{ success: boolean; meta?: TicketMeta; detail?: string }>;
   saveComment(ticketId: string | number, text: string, author?: string): Promise<TicketComment[]>;
+  updateComment?(ticketId: string | number, commentId: string, text: string): Promise<TicketComment[]>;
+  deleteComment?(ticketId: string | number, commentId: string): Promise<TicketComment[]>;
   createTicket(data: {
     title: string;
     type?: TicketType;
@@ -45,7 +49,7 @@ export interface PlanningServiceProvider {
     project?: ProjectName | string | number;
   }): Promise<{ ticketId: string; meta: TicketMeta }>;
   toggleFlag(ticketId: string | number, flagged?: boolean): Promise<TicketMeta>;
-  updateMeta(ticketId: string | number, updates: Partial<TicketMeta>): Promise<TicketMeta>;
+  updateMeta(ticketId: string | number, updates: Partial<TicketMeta> & Record<string, unknown>): Promise<TicketMeta>;
   saveInlineComment(ticketId: string | number, selectedText: string, comment: string, author?: string): Promise<InlineComment[]>;
   listMilestones?(project?: string): Promise<Milestone[]>;
   createMilestone?(data: CreateMilestoneInput): Promise<Milestone>;
@@ -53,12 +57,14 @@ export interface PlanningServiceProvider {
   deleteMilestone?(id: string | number, project?: string): Promise<boolean>;
   linkTicket?(sourceId: string | number, relation: TicketLinkRelation, targetId: string | number, author?: string): Promise<{ success: boolean; source?: any; target?: any; error?: string }>;
   unlinkTicket?(sourceId: string | number, targetId: string | number): Promise<{ success: boolean; source?: any; target?: any; error?: string }>;
+  moveTickets?(input: MoveTicketsInput): Promise<MoveTicketsResultUI>;
   listLeases?(project?: string): Promise<any[]>;
   claimLease?(ticketId: string | number, options?: { holder?: string; ttlMinutes?: number; force?: boolean; project?: string }): Promise<any>;
   renewLease?(ticketId: string | number, options?: { holder?: string; ttlMinutes?: number; force?: boolean; project?: string }): Promise<any>;
   releaseLease?(ticketId: string | number, options?: { holder?: string; force?: boolean; project?: string }): Promise<any>;
   getProjects?(): Promise<ProjectDescriptor[]>;
-  getAll?(): Promise<any>;
+  getTicket?(ticketId: string | number): Promise<any>;
+  getAll?(options?: { summary?: boolean; sinceRevision?: string }): Promise<any>;
 }
 
 function getApiBaseUrl(): string {
@@ -79,9 +85,18 @@ export class EsedreHttpPlanningProvider implements PlanningServiceProvider {
     this.baseUrl = (baseUrl || getApiBaseUrl()).replace(/\/+$/, '');
   }
 
-  async getAll(): Promise<any> {
+  async getTicket(ticketId: string | number): Promise<any> {
+    const cleanId = String(ticketId).replace(/^feature-/, '');
+    return await this.request(`/planning/ticket/${encodeURIComponent(cleanId)}`);
+  }
+
+  async getAll(options?: { summary?: boolean; sinceRevision?: string }): Promise<any> {
     try {
-      return (await this.request('/planning/all')) || {};
+      const params = new URLSearchParams();
+      if (options?.summary) params.set('summary', '1');
+      if (options?.sinceRevision) params.set('sinceRevision', options.sinceRevision);
+      const qs = params.toString();
+      return (await this.request(`/planning/all${qs ? `?${qs}` : ''}`)) || {};
     } catch {
       return {};
     }
@@ -207,6 +222,22 @@ export class EsedreHttpPlanningProvider implements PlanningServiceProvider {
     return res?.comments || [];
   }
 
+  async updateComment(ticketId: string | number, commentId: string, text: string): Promise<TicketComment[]> {
+    const res = await this.request<{ comments: TicketComment[] }>('/planning/update-comment', {
+      method: 'POST',
+      body: JSON.stringify({ ticketId: String(ticketId), commentId, text }),
+    });
+    return res?.comments || [];
+  }
+
+  async deleteComment(ticketId: string | number, commentId: string): Promise<TicketComment[]> {
+    const res = await this.request<{ comments: TicketComment[] }>('/planning/delete-comment', {
+      method: 'POST',
+      body: JSON.stringify({ ticketId: String(ticketId), commentId }),
+    });
+    return res?.comments || [];
+  }
+
   async createTicket(data: any): Promise<{ ticketId: string; meta: TicketMeta }> {
     return await this.request('/planning/tickets', {
       method: 'POST',
@@ -222,7 +253,7 @@ export class EsedreHttpPlanningProvider implements PlanningServiceProvider {
     return res?.meta;
   }
 
-  async updateMeta(ticketId: string | number, updates: Partial<TicketMeta>): Promise<TicketMeta> {
+  async updateMeta(ticketId: string | number, updates: Partial<TicketMeta> & Record<string, unknown>): Promise<TicketMeta> {
     const res = await this.request<{ meta: TicketMeta }>('/planning/update-meta', {
       method: 'POST',
       body: JSON.stringify({ ticketId: String(ticketId), updates }),
@@ -279,6 +310,13 @@ export class EsedreHttpPlanningProvider implements PlanningServiceProvider {
     return await this.request('/planning/unlink', {
       method: 'POST',
       body: JSON.stringify({ sourceId, targetId }),
+    });
+  }
+
+  async moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResultUI> {
+    return await this.request<MoveTicketsResultUI>('/planning/tickets/move', {
+      method: 'POST',
+      body: JSON.stringify(input),
     });
   }
 

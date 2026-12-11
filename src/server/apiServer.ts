@@ -1,10 +1,100 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { StorageAdapter } from '../storage/adapter.js';
 import { SecurityFilter } from '../securityFilter.js';
 import { generateProjectSnapshot } from '../snapshot.js';
-import { validateProjectCode, validateProjectName } from '../config.js';
+import {
+  EsedreConfig,
+  validateProjectCode,
+  validateProjectName,
+  readGlobalConfig,
+  resolveConfiguredCorsOrigins,
+  updateGlobalGitSyncConfig,
+} from '../config.js';
+import { CURRENT_ESEDRE_VERSION, GitSyncStatusReport, ProjectSyncMode } from '../types.js';
+import { CURRENT_DATA_VERSION } from '../migrations/index.js';
+import { globalGitSyncCoordinator, getGitSyncStatusReport, normalizeRealPath } from '../sync/gitSync.js';
+import { evaluateApiRequestSecurity } from './originSecurity.js';
+
+async function buildEnrichedSyncStatusReport(
+  reqStorage: StorageAdapter,
+  hub?: string
+): Promise<GitSyncStatusReport> {
+  const baseReport = reqStorage.getSyncStatus
+    ? await reqStorage.getSyncStatus(hub)
+    : await getGitSyncStatusReport(readGlobalConfig(), hub);
+
+  let projects: any[] = [];
+  try {
+    projects = await reqStorage.getProjects();
+  } catch {}
+
+  const projectModes: ProjectSyncMode[] = projects.map((p) => {
+    const codeLower = String(p.code || '').toLowerCase();
+    const matchedHub = baseReport.hubs.find((h) => {
+      if (Array.isArray(h.projects) && h.projects.some((c) => c.toLowerCase() === codeLower)) {
+        return true;
+      }
+      try {
+        const pDir = path.join(h.hubDir, 'projects', p.code);
+        if (fs.existsSync(pDir)) return true;
+      } catch {}
+      return false;
+    });
+
+    if (matchedHub) {
+      return {
+        code: p.code,
+        name: p.name || p.code,
+        storageMode: 'hub',
+        hubDir: matchedHub.hubDir,
+        autoSyncEligible: true,
+      };
+    }
+
+    return {
+      code: p.code,
+      name: p.name || p.code,
+      storageMode: 'in-repo',
+      autoSyncEligible: false,
+    };
+  });
+
+  return {
+    ...baseReport,
+    projectModes,
+  };
+}
+
+async function resolveAuthorizedSyncHubDir(
+  reqStorage: StorageAdapter,
+  rawHub?: string
+): Promise<string | undefined> {
+  if (!rawHub || typeof rawHub !== 'string' || !rawHub.trim()) return undefined;
+  const trimmed = rawHub.trim();
+  const baseReport = reqStorage.getSyncStatus
+    ? await reqStorage.getSyncStatus()
+    : await getGitSyncStatusReport(readGlobalConfig());
+  const configuredHubs = baseReport.hubs.map((h) => h.hubDir);
+  const resolvedCandidate = normalizeRealPath(trimmed);
+  const matched = configuredHubs.find(
+    (h) =>
+      normalizeRealPath(h) === resolvedCandidate ||
+      path.basename(h).toLowerCase() === trimmed.toLowerCase()
+  );
+  if (!matched) {
+    const err: any = new Error(
+      `Access Denied: Hub '${trimmed}' is not a configured Esedre data hub on this server.`
+    );
+    err.name = 'EsedreAuthorizationError';
+    throw err;
+  }
+  return matched;
+}
+
+const SERVER_STARTED_AT = new Date().toISOString();
 
 const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024; // 10MB payload ceiling
 
@@ -32,26 +122,247 @@ function readJsonBody(req: http.IncomingMessage): Promise<any> {
   });
 }
 
-function sendJson(res: http.ServerResponse, status: number, data: any) {
+const responseCorsHeaders = new WeakMap<http.ServerResponse, Record<string, string>>();
+
+function readWorkspaceConfigSafe(workspaceRoot: string): EsedreConfig | null {
+  if (!workspaceRoot) return null;
+  const cfgPath = path.join(workspaceRoot, '.esedre', 'esedre.json');
+  if (!fs.existsSync(cfgPath)) return null;
+  try {
+    const raw = fs.readFileSync(cfgPath, 'utf-8').replace(/^\uFEFF/, '');
+    return JSON.parse(raw) as EsedreConfig;
+  } catch {
+    return null;
+  }
+}
+
+function sendJson(res: http.ServerResponse, status: number, data: any, extraHeaders?: Record<string, string>) {
+  const corsHeaders = responseCorsHeaders.get(res) || {};
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-esedre-allowed-projects',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-esedre-allowed-projects, If-None-Match',
+    'Access-Control-Expose-Headers': 'ETag',
+    ...corsHeaders,
+    ...(extraHeaders || {}),
   });
   res.end(JSON.stringify(data));
 }
 
 interface CacheEntry {
   data: any;
+  revision: string;
   timestamp: number;
+  storageGeneration: number;
+  apiGeneration: number;
 }
 const cachedAllData = new Map<string, CacheEntry>();
+let apiCacheGeneration = 0;
 const CACHE_TTL_MS = 5000;
 const MAX_CACHE_ENTRIES = 30;
 
 export function invalidateApiCache(): void {
+  apiCacheGeneration++;
   cachedAllData.clear();
+}
+
+globalGitSyncCoordinator.onHubWorkingTreeUpdated(() => {
+  invalidateApiCache();
+});
+
+async function buildPlanningAllPayload(
+  reqStorage: StorageAdapter,
+  baseCacheKey: string,
+  isSummary: boolean
+): Promise<CacheEntry> {
+  const fullCacheKey = `${baseCacheKey}:${isSummary ? 'summary' : 'full'}`;
+  const now = Date.now();
+  const currentStorageGen = reqStorage.getCacheGeneration ? reqStorage.getCacheGeneration() : 0;
+  const cached = cachedAllData.get(fullCacheKey);
+  if (
+    cached &&
+    now - cached.timestamp < CACHE_TTL_MS &&
+    cached.storageGeneration === currentStorageGen &&
+    cached.apiGeneration === apiCacheGeneration
+  ) {
+    return cached;
+  }
+
+  const apiGenBefore = apiCacheGeneration;
+  const storageGenBefore = currentStorageGen;
+
+  const tickets = await reqStorage.listTickets({});
+  const projects = await reqStorage.getProjects();
+
+  const metasMap: Record<string, any> = {};
+  const detailsMap: Record<string, string> = {};
+  const plansMap: Record<string, string> = {};
+  const commentsMap: Record<string, any[]> = {};
+  const answersMap: Record<string, Record<string, string>> = {};
+  const inlineCommentsMap: Record<string, any[]> = {};
+
+  const revHash = crypto.createHash('sha1');
+  revHash.update(isSummary ? 'mode:summary\n' : 'mode:full\n');
+  for (const p of projects) {
+    revHash.update(
+      `proj:${p.id}:${p.code}:${p.name}:${p.description || ''}:${p.colors?.badge || ''}:${p.guidelinesRef || ''}:${p.repoUrl || ''}\n`
+    );
+  }
+
+  for (let idx = 0; idx < tickets.length; idx++) {
+    if (idx > 0 && idx % 50 === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+    const t = tickets[idx];
+    const numKey = String(t.meta.id);
+    const code = t.projectDescriptor?.code || t.meta.project || 'Profe';
+    const prefixedKey = `${code}-${t.meta.id}`;
+
+    const summaryText = t.detail?.summary || '';
+    const breakdownList = t.detail?.breakdown || [];
+    const techList = t.detail?.technicalDetails || [];
+    const openQuestionsList = t.detail?.openQuestions || [];
+    const commitSearchTokens = (t.meta.commits || []).map(
+      (c) => `${c.sha} ${c.shortSha || ''} ${c.message || ''} ${c.repo || ''}`
+    );
+    const prSearchTokens = (t.meta.prs || []).map(
+      (p) => `${p.id} ${p.number !== undefined ? p.number : ''} ${p.title || ''} ${p.repo || ''}`
+    );
+    const searchText = [
+      t.meta.title || '',
+      summaryText,
+      t.meta.branch || '',
+      ...commitSearchTokens,
+      ...prSearchTokens,
+      ...breakdownList,
+      ...techList,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+
+    let lastUpdatedMs = 0;
+    for (const ts of [t.meta.updatedAt, t.meta.timestamp, t.meta.createdAt]) {
+      if (ts) {
+        const parsed = Date.parse(ts);
+        if (!isNaN(parsed) && parsed > lastUpdatedMs) lastUpdatedMs = parsed;
+      }
+    }
+    if (t.comments) {
+      for (const c of t.comments) {
+        if (c.timestamp) {
+          const parsed = Date.parse(c.timestamp);
+          if (!isNaN(parsed) && parsed > lastUpdatedMs) lastUpdatedMs = parsed;
+        }
+      }
+    }
+    if (t.inlineComments) {
+      for (const ic of t.inlineComments) {
+        if (ic.timestamp) {
+          const parsed = Date.parse(ic.timestamp);
+          if (!isNaN(parsed) && parsed > lastUpdatedMs) lastUpdatedMs = parsed;
+        }
+      }
+    }
+
+    const linksList = t.links || t.meta.links || [];
+    const activeLease = t.lease || t.meta.lease || null;
+    const hasPlan = Boolean(t.planMarkdown && t.planMarkdown.trim().length > 0);
+    const commentCount = (t.comments?.length || 0) + (t.inlineComments?.length || 0);
+
+    const metaWithLinks = {
+      ...t.meta,
+      links: linksList,
+      isBlocked: t.isBlocked,
+      lease: activeLease,
+      sha1: t.sha1,
+      summary: summaryText,
+      hasPlan,
+      commentCount,
+      openQuestionCount: openQuestionsList.length,
+      searchText,
+      lastUpdatedMs: lastUpdatedMs || t.meta.id,
+    };
+
+    const linkSig = linksList
+      .map((l: any) => `${l.relation}:${l.targetKey || l.targetId}:${l.targetStatus || ''}:${l.isBlockedByUncompleted ? 1 : 0}`)
+      .join(',');
+    revHash.update(
+      `t:${prefixedKey}:${t.sha1 || ''}:${t.isBlocked ? 1 : 0}:${activeLease?.expiresAt || ''}:${t.meta.inheritedFeatureFlag || ''}:${linkSig}\n`
+    );
+
+    metasMap[prefixedKey] = metaWithLinks;
+    if (!isSummary) {
+      if (!metasMap[numKey] || code.toUpperCase() === 'PROF') {
+        metasMap[numKey] = metaWithLinks;
+      }
+      commentsMap[prefixedKey] = t.comments || [];
+      if (!commentsMap[numKey] || code.toUpperCase() === 'PROF') {
+        commentsMap[numKey] = t.comments || [];
+      }
+
+      if (t.detail?.raw) {
+        detailsMap[prefixedKey] = t.detail.raw;
+        if (!detailsMap[numKey] || code.toUpperCase() === 'PROF') {
+          detailsMap[numKey] = t.detail.raw;
+        }
+      }
+      if (t.planMarkdown) {
+        plansMap[prefixedKey] = t.planMarkdown;
+        if (!plansMap[numKey] || code.toUpperCase() === 'PROF') {
+          plansMap[numKey] = t.planMarkdown;
+        }
+      }
+      if (t.answers && Object.keys(t.answers).length > 0) {
+        answersMap[prefixedKey] = t.answers;
+        if (!answersMap[numKey] || code.toUpperCase() === 'PROF') {
+          answersMap[numKey] = t.answers;
+        }
+      }
+      if (t.inlineComments && t.inlineComments.length > 0) {
+        inlineCommentsMap[prefixedKey] = t.inlineComments;
+        if (!inlineCommentsMap[numKey] || code.toUpperCase() === 'PROF') {
+          inlineCommentsMap[numKey] = t.inlineComments;
+        }
+      }
+    }
+  }
+
+  const revision = revHash.digest('hex');
+  const responsePayload = {
+    success: true,
+    summaryMode: isSummary,
+    revision,
+    projects,
+    metas: metasMap,
+    details: detailsMap,
+    plans: plansMap,
+    comments: commentsMap,
+    answers: answersMap,
+    inlineComments: inlineCommentsMap,
+    planHistory: {},
+    ticketHistory: {},
+  };
+
+  const storageGenAfter = reqStorage.getCacheGeneration ? reqStorage.getCacheGeneration() : 0;
+  const entry: CacheEntry = {
+    data: responsePayload,
+    revision,
+    timestamp: Date.now(),
+    storageGeneration: storageGenAfter,
+    apiGeneration: apiCacheGeneration,
+  };
+
+  // Only commit to cache if no mutation invalidated state while building the payload
+  if (apiCacheGeneration === apiGenBefore && storageGenAfter === storageGenBefore) {
+    if (cachedAllData.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = cachedAllData.keys().next().value;
+      if (oldestKey) cachedAllData.delete(oldestKey);
+    }
+    cachedAllData.set(fullCacheKey, entry);
+  }
+
+  return entry;
 }
 
 function getRequestStorage(baseStorage: StorageAdapter, req: http.IncomingMessage, url: URL): { storage: StorageAdapter; cacheKey: string } {
@@ -77,22 +388,28 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
     const rawUrl = req.url || '/';
     const parsedPath = rawUrl.split('?')[0];
 
-    // Handle CORS preflight for API paths
-    if (req.method === 'OPTIONS') {
-      if (parsedPath.startsWith('/api') || parsedPath.startsWith('/esedre/api')) {
-        res.writeHead(204, {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-esedre-allowed-projects',
-        });
-        res.end();
-        return true;
-      }
+    if (!parsedPath.startsWith('/api') && !parsedPath.startsWith('/esedre/api')) {
       return false;
     }
 
-    if (!parsedPath.startsWith('/api') && !parsedPath.startsWith('/esedre/api')) {
-      return false;
+    const configuredOrigins = resolveConfiguredCorsOrigins(readWorkspaceConfigSafe(workspaceRoot));
+    const security = evaluateApiRequestSecurity(req, configuredOrigins);
+    if (!security.allowed) {
+      sendJson(res, security.status, { error: security.error });
+      return true;
+    }
+
+    responseCorsHeaders.set(res, security.corsHeaders);
+
+    // Handle CORS preflight for API paths
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-esedre-allowed-projects, If-None-Match',
+        ...security.corsHeaders,
+      });
+      res.end();
+      return true;
     }
 
     const url = new URL(rawUrl, 'http://127.0.0.1');
@@ -106,7 +423,15 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
     try {
       if (req.method === 'GET') {
         if (pathname === '/api/ping') {
-          sendJson(res, 200, { status: 'ok', esedre: true });
+          sendJson(res, 200, {
+            status: 'ok',
+            esedre: true,
+            pid: process.pid,
+            version: CURRENT_ESEDRE_VERSION,
+            schemaVersion: CURRENT_DATA_VERSION,
+            startedAt: SERVER_STARTED_AT,
+            uptimeSeconds: Math.floor(process.uptime()),
+          });
           return true;
         }
 
@@ -122,14 +447,38 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           const type = ((url.searchParams.get('type') || url.searchParams.get('category')) as any) || undefined;
           const category = type;
           const priority = (url.searchParams.get('priority') as any) || undefined;
+          const milestone = url.searchParams.get('milestone') || undefined;
+          const featureFlag = url.searchParams.get('featureFlag') || undefined;
+          const isBlockedRaw = url.searchParams.get('isBlocked');
+          const isBlocked =
+            isBlockedRaw === 'true' || isBlockedRaw === '1'
+              ? true
+              : isBlockedRaw === 'false' || isBlockedRaw === '0'
+                ? false
+                : undefined;
+          const linkedTo = url.searchParams.get('linkedTo') || undefined;
+          const leasedRaw = url.searchParams.get('leased');
+          const leased =
+            leasedRaw === 'true' || leasedRaw === '1'
+              ? true
+              : leasedRaw === 'false' || leasedRaw === '0'
+                ? false
+                : undefined;
+          const leasedBy = url.searchParams.get('leasedBy') || undefined;
           const search = url.searchParams.get('search') || undefined;
 
           const tickets = await reqStorage.listTickets({
-            project: project === 'all' ? undefined : project,
+            project: project && project.trim().toLowerCase() === 'all' ? undefined : project,
             status,
             type,
             category,
             priority,
+            milestone,
+            featureFlag,
+            isBlocked,
+            linkedTo,
+            leased,
+            leasedBy,
             search,
           });
           sendJson(res, 200, tickets);
@@ -137,8 +486,12 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
         }
 
         if (pathname.startsWith('/api/planning/ticket/')) {
-          const idStr = pathname.slice('/api/planning/ticket/'.length);
-          if (!idStr || !/^([a-zA-Z0-9]{1,8}-)?\d+$/.test(idStr)) {
+          const rawIdStr = pathname.slice('/api/planning/ticket/'.length);
+          let idStr = rawIdStr;
+          try {
+            idStr = decodeURIComponent(rawIdStr);
+          } catch {}
+          if (!idStr || !/^([a-zA-Z0-9_-]{1,24}-)?\d+$/.test(idStr)) {
             sendJson(res, 400, { error: 'Invalid ticket ID' });
             return true;
           }
@@ -152,82 +505,44 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
         }
 
         if (pathname === '/api/planning/all') {
-          const now = Date.now();
-          const cached = cachedAllData.get(cacheKey);
-          if (cached && now - cached.timestamp < CACHE_TTL_MS) {
-            sendJson(res, 200, cached.data);
+          const summaryParam = url.searchParams.get('summary');
+          const modeParam = url.searchParams.get('mode');
+          const isSummary = summaryParam === '1' || summaryParam === 'true' || modeParam === 'summary';
+          const sinceRevision = url.searchParams.get('sinceRevision')?.trim();
+          const rawIfNoneMatch = req.headers['if-none-match'];
+          const ifNoneMatch =
+            typeof rawIfNoneMatch === 'string'
+              ? rawIfNoneMatch.replace(/^W\/|^"|"$/g, '').trim()
+              : '';
+
+          const entry = await buildPlanningAllPayload(reqStorage, cacheKey, isSummary);
+
+          if (sinceRevision && sinceRevision === entry.revision) {
+            sendJson(
+              res,
+              200,
+              {
+                success: true,
+                unchanged: true,
+                revision: entry.revision,
+                summaryMode: isSummary,
+              },
+              { ETag: `"${entry.revision}"` }
+            );
             return true;
           }
 
-          const tickets = await reqStorage.listTickets({});
-          const metasMap: Record<string, any> = {};
-          const detailsMap: Record<string, string> = {};
-          const plansMap: Record<string, string> = {};
-          const commentsMap: Record<string, any[]> = {};
-          const answersMap: Record<string, Record<string, string>> = {};
-          const inlineCommentsMap: Record<string, any[]> = {};
-
-          for (const t of tickets) {
-            const numKey = String(t.meta.id);
-            const code = t.projectDescriptor?.code || t.meta.project || 'Profe';
-            const prefixedKey = `${code}-${t.meta.id}`;
-
-            const metaWithLinks = { ...t.meta, links: t.links || t.meta.links || [], isBlocked: t.isBlocked, lease: t.lease || t.meta.lease || null };
-            metasMap[prefixedKey] = metaWithLinks;
-            if (!metasMap[numKey] || code.toUpperCase() === 'PROF') {
-              metasMap[numKey] = metaWithLinks;
-            }
-            commentsMap[prefixedKey] = t.comments || [];
-            if (!commentsMap[numKey] || code.toUpperCase() === 'PROF') {
-              commentsMap[numKey] = t.comments || [];
-            }
-
-            if (t.detail?.raw) {
-              detailsMap[prefixedKey] = t.detail.raw;
-              if (!detailsMap[numKey] || code.toUpperCase() === 'PROF') {
-                detailsMap[numKey] = t.detail.raw;
-              }
-            }
-            if (t.planMarkdown) {
-              plansMap[prefixedKey] = t.planMarkdown;
-              if (!plansMap[numKey] || code.toUpperCase() === 'PROF') {
-                plansMap[numKey] = t.planMarkdown;
-              }
-            }
-            if (t.answers && Object.keys(t.answers).length > 0) {
-              answersMap[prefixedKey] = t.answers;
-              if (!answersMap[numKey] || code.toUpperCase() === 'PROF') {
-                answersMap[numKey] = t.answers;
-              }
-            }
-            if (t.inlineComments && t.inlineComments.length > 0) {
-              inlineCommentsMap[prefixedKey] = t.inlineComments;
-              if (!inlineCommentsMap[numKey] || code.toUpperCase() === 'PROF') {
-                inlineCommentsMap[numKey] = t.inlineComments;
-              }
-            }
+          if (!sinceRevision && ifNoneMatch && ifNoneMatch === entry.revision) {
+            res.writeHead(304, {
+              'Access-Control-Expose-Headers': 'ETag',
+              ETag: `"${entry.revision}"`,
+              ...security.corsHeaders,
+            });
+            res.end();
+            return true;
           }
 
-          const projects = await reqStorage.getProjects();
-          const responsePayload = {
-            success: true,
-            projects,
-            metas: metasMap,
-            details: detailsMap,
-            plans: plansMap,
-            comments: commentsMap,
-            answers: answersMap,
-            inlineComments: inlineCommentsMap,
-            planHistory: {},
-            ticketHistory: {},
-          };
-
-          if (cachedAllData.size >= MAX_CACHE_ENTRIES) {
-            const oldestKey = cachedAllData.keys().next().value;
-            if (oldestKey) cachedAllData.delete(oldestKey);
-          }
-          cachedAllData.set(cacheKey, { data: responsePayload, timestamp: now });
-          sendJson(res, 200, responsePayload);
+          sendJson(res, 200, entry.data, { ETag: `"${entry.revision}"` });
           return true;
         }
 
@@ -363,6 +678,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             'Content-Type': contentType,
             'Content-Length': stat.size,
             'Cache-Control': 'public, max-age=86400',
+            ...security.corsHeaders,
           });
           fs.createReadStream(filePath).pipe(res);
           return true;
@@ -379,7 +695,8 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             sendJson(res, 400, { error: 'Project query parameter is required for snapshot generation (no default fallback).' });
             return true;
           }
-          const snapshot = await generateProjectSnapshot(reqStorage, projectCode, workspaceRoot);
+          const targetDir = reqStorage.getProjectRepoRoot?.(projectCode) || workspaceRoot;
+          const snapshot = await generateProjectSnapshot(reqStorage, projectCode, targetDir);
           sendJson(res, 200, snapshot);
           return true;
         }
@@ -391,12 +708,57 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           return true;
         }
 
+        if (pathname.startsWith('/api/planning/milestone/')) {
+          const rawIdStr = pathname.slice('/api/planning/milestone/'.length);
+          let idStr = rawIdStr;
+          try {
+            idStr = decodeURIComponent(rawIdStr);
+          } catch {}
+          const project = url.searchParams.get('project') || undefined;
+          const milestone = await reqStorage.getMilestone(idStr, project);
+          if (!milestone) {
+            sendJson(res, 404, { error: 'Milestone not found', notFound: true });
+            return true;
+          }
+          sendJson(res, 200, { milestone });
+          return true;
+        }
+
         if (pathname === '/api/planning/leases') {
           const project = url.searchParams.get('project') || undefined;
           const leases = await reqStorage.listLeases(project);
           sendJson(res, 200, { leases });
           return true;
         }
+
+        if (pathname === '/api/planning/sync/status') {
+          const rawHub = url.searchParams.get('hub') || undefined;
+          const hub = await resolveAuthorizedSyncHubDir(reqStorage, rawHub);
+          const statusReport = await buildEnrichedSyncStatusReport(reqStorage, hub);
+          sendJson(res, 200, statusReport);
+          return true;
+        }
+      }
+
+      if ((req.method === 'POST' || req.method === 'PUT') && pathname === '/api/planning/sync/config') {
+        const body = await readJsonBody(req);
+        try {
+          const updatedConfig = updateGlobalGitSyncConfig(body);
+          if ( (reqStorage as any).refreshConfig ) {
+            try { (reqStorage as any).refreshConfig(); } catch {}
+          }
+          globalGitSyncCoordinator.startDaemonBackgroundLoop(() => readGlobalConfig());
+          invalidateApiCache();
+          const statusReport = await buildEnrichedSyncStatusReport(reqStorage);
+          sendJson(res, 200, {
+            success: true,
+            config: updatedConfig,
+            status: statusReport,
+          });
+        } catch (validationErr: any) {
+          sendJson(res, 400, { error: validationErr.message || 'Invalid Git sync configuration.' });
+        }
+        return true;
       }
 
       if (req.method === 'POST') {
@@ -405,12 +767,12 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
         if (pathname === '/api/planning/tickets') {
           invalidateApiCache();
           const created = await reqStorage.createTicket(body);
-          sendJson(res, 201, { ticketId: String(created.meta.id), meta: created.meta });
+          sendJson(res, 201, { ticketId: String(created.meta.id), meta: created.meta, ticket: created });
           return true;
         }
 
         if (pathname === '/api/planning/create-project') {
-          const { code, name, description, colors, hub } = body;
+          const { code, name, description, repoUrl, colors, hub } = body;
           if (!code || !name) {
             sendJson(res, 400, { error: 'Both code and name are required to register a project.' });
             return true;
@@ -430,6 +792,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             code,
             name,
             description,
+            repoUrl,
             colors,
             hub,
           });
@@ -438,7 +801,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
         }
 
         if (pathname === '/api/planning/update-project') {
-          const { code, name, description, colors, techStack, groundingRules, guidelinesRef } = body;
+          const { code, name, description, repoUrl, colors, techStack, groundingRules, guidelinesRef } = body;
           if (!code) {
             sendJson(res, 400, { error: 'Project code is required.' });
             return true;
@@ -455,6 +818,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             code,
             name,
             description,
+            repoUrl,
             colors,
             techStack,
             groundingRules,
@@ -498,8 +862,13 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             sendJson(res, 400, { error: 'ticketId is required.' });
             return true;
           }
+          const planContent = planMarkdown ?? body.plan ?? body.content ?? body.text;
+          if (typeof planContent !== 'string') {
+            sendJson(res, 400, { error: 'planMarkdown, plan, or content is required.' });
+            return true;
+          }
           invalidateApiCache();
-          await reqStorage.savePlan(ticketId, planMarkdown, lastHash);
+          await reqStorage.savePlan(ticketId, planContent, lastHash);
           sendJson(res, 200, { success: true });
           return true;
         }
@@ -510,22 +879,62 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             sendJson(res, 400, { error: 'ticketId is required.' });
             return true;
           }
+          const commentText = text ?? body.content ?? body.comment ?? body.message ?? body.body;
           invalidateApiCache();
-          await reqStorage.addComment(ticketId, { author: author || 'Developer', text });
+          const createdComment = await reqStorage.addComment(ticketId, { author: author || 'Developer', text: commentText });
           const ticket = await reqStorage.getTicket(ticketId);
-          sendJson(res, 200, { comments: ticket?.comments || [] });
+          sendJson(res, 200, { comment: createdComment, comments: ticket?.comments || [] });
+          return true;
+        }
+
+        if (pathname === '/api/planning/update-comment') {
+          const { ticketId, commentId, text, author } = body || {};
+          if (!ticketId || !commentId || text === undefined) {
+            sendJson(res, 400, { error: 'ticketId, commentId, and text are required.' });
+            return true;
+          }
+          invalidateApiCache();
+          const updatedComment = await reqStorage.updateComment(
+            ticketId,
+            String(commentId),
+            String(text),
+            author ? { author: String(author) } : undefined
+          );
+          const ticket = await reqStorage.getTicket(ticketId);
+          sendJson(res, 200, {
+            success: true,
+            comment: updatedComment,
+            comments: ticket?.comments || [],
+          });
+          return true;
+        }
+
+        if (pathname === '/api/planning/delete-comment') {
+          const { ticketId, commentId } = body || {};
+          if (!ticketId || !commentId) {
+            sendJson(res, 400, { error: 'ticketId and commentId are required.' });
+            return true;
+          }
+          invalidateApiCache();
+          const deletedRes = await reqStorage.deleteComment(ticketId, String(commentId));
+          const ticket = await reqStorage.getTicket(ticketId);
+          sendJson(res, 200, {
+            success: true,
+            ...deletedRes,
+            comments: ticket?.comments || [],
+          });
           return true;
         }
 
         if (pathname === '/api/planning/update-meta') {
-          const { ticketId, updates, lastHash } = body;
+          const { ticketId, updates, lastHash, force } = body;
           if (!ticketId) {
             sendJson(res, 400, { error: 'ticketId is required.' });
             return true;
           }
           invalidateApiCache();
-          const updated = await reqStorage.updateTicket(ticketId, updates, lastHash);
-          sendJson(res, 200, { meta: updated.meta });
+          const updated = await reqStorage.updateTicket(ticketId, updates, force ? undefined : lastHash);
+          sendJson(res, 200, { meta: updated.meta, ticket: updated });
           return true;
         }
 
@@ -626,27 +1035,109 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           return true;
         }
 
-        if (pathname === '/api/planning/link') {
+        if (pathname === '/api/planning/tickets/move') {
           invalidateApiCache();
-          const { sourceId, relation, targetId, author, project } = body;
-          if (!sourceId || !relation || !targetId) {
-            sendJson(res, 400, { error: 'sourceId, relation, and targetId are required.' });
+          const {
+            ticketId,
+            ticketIds,
+            targetProject,
+            to,
+            sourceProject,
+            project,
+            linkOriginal,
+            link,
+            milestoneMode,
+            milestone,
+            author,
+            holder,
+            force,
+            lastHash,
+          } = body || {};
+          const effectiveIds =
+            Array.isArray(ticketIds) && ticketIds.length > 0
+              ? ticketIds
+              : ticketId !== undefined && ticketId !== null && String(ticketId).trim() !== ''
+                ? [ticketId]
+                : [];
+          const effectiveTarget = String(targetProject || to || '').trim();
+          if (effectiveIds.length === 0 || !effectiveTarget) {
+            sendJson(res, 400, { error: 'ticketId (or ticketIds) and targetProject are required.' });
             return true;
           }
-          const result = await reqStorage.addTicketLink(sourceId, relation, targetId, { author, project });
-          sendJson(res, 200, { success: true, source: result.source, target: result.target });
+          const result = await reqStorage.moveTickets({
+            ticketIds: effectiveIds,
+            targetProject: effectiveTarget,
+            sourceProject: sourceProject || project,
+            linkOriginal:
+              linkOriginal !== undefined
+                ? Boolean(linkOriginal)
+                : link !== undefined
+                  ? Boolean(link)
+                  : true,
+            milestoneMode,
+            milestone,
+            author,
+            holder,
+            force: Boolean(force),
+            lastHash,
+          });
+          sendJson(res, 200, result);
+          return true;
+        }
+
+        if (pathname === '/api/planning/link') {
+          invalidateApiCache();
+          const { sourceId, relation, targetId, targetIds, author, project } = body;
+          if (!sourceId || !relation || (!targetId && (!Array.isArray(targetIds) || targetIds.length === 0))) {
+            sendJson(res, 400, { error: 'sourceId, relation, and targetId (or targetIds) are required.' });
+            return true;
+          }
+          if (Array.isArray(targetIds) && targetIds.length > 0 && reqStorage.addTicketLinks) {
+            const batchResult = await reqStorage.addTicketLinks(sourceId, relation, targetIds, { author, project });
+            sendJson(res, 200, {
+              success: true,
+              source: batchResult.source,
+              target: batchResult.targets[0],
+              targets: batchResult.targets,
+            });
+            return true;
+          }
+          const singleTarget = targetId ?? (Array.isArray(targetIds) ? targetIds[0] : undefined);
+          const result = await reqStorage.addTicketLink(sourceId, relation, singleTarget, { author, project });
+          sendJson(res, 200, {
+            success: true,
+            source: result.source,
+            target: result.target,
+            targets: result.target ? [result.target] : [],
+          });
           return true;
         }
 
         if (pathname === '/api/planning/unlink') {
           invalidateApiCache();
-          const { sourceId, targetId, relation, project } = body;
-          if (!sourceId || !targetId) {
-            sendJson(res, 400, { error: 'sourceId and targetId are required.' });
+          const { sourceId, targetId, targetIds, relation, project } = body;
+          if (!sourceId || (!targetId && (!Array.isArray(targetIds) || targetIds.length === 0))) {
+            sendJson(res, 400, { error: 'sourceId and targetId (or targetIds) are required.' });
             return true;
           }
-          const result = await reqStorage.removeTicketLink(sourceId, targetId, { relation, project });
-          sendJson(res, 200, { success: true, source: result.source, target: result.target });
+          if (Array.isArray(targetIds) && targetIds.length > 0 && reqStorage.removeTicketLinks) {
+            const batchResult = await reqStorage.removeTicketLinks(sourceId, targetIds, { relation, project });
+            sendJson(res, 200, {
+              success: true,
+              source: batchResult.source,
+              target: batchResult.targets[0],
+              targets: batchResult.targets,
+            });
+            return true;
+          }
+          const singleTarget = targetId ?? (Array.isArray(targetIds) ? targetIds[0] : undefined);
+          const result = await reqStorage.removeTicketLink(sourceId, singleTarget, { relation, project });
+          sendJson(res, 200, {
+            success: true,
+            source: result.source,
+            target: result.target,
+            targets: result.target ? [result.target] : [],
+          });
           return true;
         }
 
@@ -693,7 +1184,25 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
 
         if (pathname === '/api/planning/leases/release') {
           invalidateApiCache();
-          const { ticketId, holder, force, project } = body;
+          const {
+            ticketId,
+            holder,
+            force,
+            project,
+            finalStatus,
+            status,
+            notes,
+            branch,
+            commit,
+            commits,
+            unlinkCommit,
+            removeCommits,
+            pr,
+            prs,
+            pullRequest,
+            unlinkPr,
+            removePrs,
+          } = body || {};
           if (!ticketId) {
             sendJson(res, 400, { error: 'ticketId is required.' });
             return true;
@@ -704,7 +1213,121 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             force: Boolean(force),
             project,
           });
-          sendJson(res, 200, { success: true, ...result });
+          const targetStatus = (finalStatus || status) as any;
+          const commitsList =
+            commits === null
+              ? null
+              : [
+                  ...(Array.isArray(commits) ? commits : commits !== undefined ? [commits] : []),
+                  ...(Array.isArray(commit) ? commit : commit !== undefined ? [commit] : []),
+                ];
+          const removeCommitsList = [
+            ...(Array.isArray(removeCommits) ? removeCommits : []),
+            ...(Array.isArray(unlinkCommit) ? unlinkCommit : unlinkCommit !== undefined ? [unlinkCommit] : []),
+          ];
+          const prsList =
+            prs === null
+              ? null
+              : [
+                  ...(Array.isArray(prs) ? prs : prs !== undefined ? [prs] : []),
+                  ...(Array.isArray(pr) ? pr : pr !== undefined ? [pr] : []),
+                  ...(Array.isArray(pullRequest)
+                    ? pullRequest
+                    : pullRequest !== undefined
+                      ? [pullRequest]
+                      : []),
+                ];
+          const removePrsList = [
+            ...(Array.isArray(removePrs) ? removePrs : []),
+            ...(Array.isArray(unlinkPr) ? unlinkPr : unlinkPr !== undefined ? [unlinkPr] : []),
+          ];
+
+          const hasProvenanceUpdates =
+            branch !== undefined ||
+            commitsList === null ||
+            (Array.isArray(commitsList) && commitsList.length > 0) ||
+            removeCommitsList.length > 0 ||
+            prsList === null ||
+            (Array.isArray(prsList) && prsList.length > 0) ||
+            removePrsList.length > 0;
+
+          let updatedTicket;
+          if (targetStatus || hasProvenanceUpdates) {
+            const isTerminalStatus = targetStatus === 'Completed' || targetStatus === 'Rejected';
+            updatedTicket = await reqStorage.updateTicket(result.ticketKey || ticketId, {
+              ...(targetStatus ? { status: targetStatus } : {}),
+              ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+              ...(targetStatus === 'Completed' && result.previousLease?.branch
+                ? { defaultBranch: result.previousLease.branch }
+                : {}),
+              ...(branch !== undefined ? { branch } : {}),
+              ...(commitsList === null || (Array.isArray(commitsList) && commitsList.length > 0)
+                ? { commits: commitsList }
+                : {}),
+              ...(removeCommitsList.length > 0 ? { removeCommits: removeCommitsList } : {}),
+              ...(prsList === null || (Array.isArray(prsList) && prsList.length > 0)
+                ? { prs: prsList }
+                : {}),
+              ...(removePrsList.length > 0 ? { removePrs: removePrsList } : {}),
+              ...(holder || result.previousLease?.holder
+                ? { author: holder || result.previousLease?.holder }
+                : {}),
+            });
+          }
+          if (notes) {
+            await reqStorage.addComment(result.ticketKey || ticketId, {
+              author: holder || result.previousLease?.holder || 'Developer',
+              text: notes,
+            });
+          }
+          sendJson(res, 200, {
+            success: true,
+            ...result,
+            ...(updatedTicket
+              ? {
+                  status: updatedTicket.meta.status,
+                  isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
+                  ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                  ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
+                  ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
+                  ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
+                  sha1: updatedTicket.sha1,
+                  ticket: updatedTicket,
+                }
+              : {}),
+          });
+          return true;
+        }
+
+        if (pathname === '/api/planning/sync') {
+          if (body?.notifyOnly && body?.event && typeof body.event.hubDir === 'string') {
+            const authorizedHub = await resolveAuthorizedSyncHubDir(reqStorage, body.event.hubDir);
+            globalGitSyncCoordinator.enqueueMutation(
+              { ...body.event, hubDir: authorizedHub || body.event.hubDir },
+              readGlobalConfig()
+            );
+            sendJson(res, 200, { success: true, queued: true });
+            return true;
+          }
+          const authorizedHubDir = await resolveAuthorizedSyncHubDir(
+            reqStorage,
+            typeof body?.hubDir === 'string' ? body.hubDir : undefined
+          );
+          const syncOptions = {
+            hubDir: authorizedHubDir,
+            pull: body?.pull !== undefined ? Boolean(body.pull) : undefined,
+            push: body?.push !== undefined ? Boolean(body.push) : undefined,
+            commit: body?.commit !== undefined ? Boolean(body.commit) : undefined,
+            force: body?.force !== undefined ? Boolean(body.force) : true,
+          };
+          const results = reqStorage.syncDataHub
+            ? await reqStorage.syncDataHub(syncOptions)
+            : syncOptions.hubDir
+              ? [await globalGitSyncCoordinator.flushHub(syncOptions.hubDir, readGlobalConfig(), syncOptions)]
+              : await globalGitSyncCoordinator.flushAll(readGlobalConfig(), syncOptions);
+          invalidateApiCache();
+          const statusReport = await buildEnrichedSyncStatusReport(reqStorage, syncOptions.hubDir);
+          sendJson(res, 200, { success: true, results, status: statusReport });
           return true;
         }
       }
@@ -713,11 +1336,32 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
       return true;
     } catch (err: any) {
       if (err.name === 'EsedreAuthorizationError' || err.message?.includes('outside this workspace\'s authorized scope') || err.message?.includes('Access Denied')) {
-        sendJson(res, 403, { error: err.message });
+        sendJson(res, 403, { error: err.message, projectCode: err.projectCode });
+        return true;
+      }
+      if (err.name === 'EsedreConflictError') {
+        sendJson(res, 409, {
+          error: err.message,
+          code: 'CONFLICT',
+          ticketId: err.ticketId,
+          currentHash: err.currentHash,
+          lastHash: err.lastHash,
+        });
         return true;
       }
       if (err.name === 'EsedreLeaseConflictError') {
         sendJson(res, 409, { error: err.message, ticketKey: err.ticketKey, activeLease: err.activeLease });
+        return true;
+      }
+      if (err.name === 'EsedreVersionError') {
+        sendJson(res, 409, {
+          error: err.message,
+          projectCode: err.projectCode,
+          currentSchemaVersion: err.currentSchemaVersion,
+          requiredSchemaVersion: err.requiredSchemaVersion,
+          reason: err.reason,
+          featureName: err.featureName,
+        });
         return true;
       }
       console.error('[Esedre API Error]:', err);
@@ -727,7 +1371,12 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
   };
 }
 
-export function startApiServer(port: number, storage: StorageAdapter, workspaceRoot: string): http.Server {
+export function startApiServer(
+  port: number,
+  storage: StorageAdapter,
+  workspaceRoot: string,
+  options?: { fallbackToEphemeral?: boolean }
+): http.Server {
   const handler = createApiHandler(storage, workspaceRoot);
 
   const server = http.createServer(async (req, res) => {
@@ -737,17 +1386,62 @@ export function startApiServer(port: number, storage: StorageAdapter, workspaceR
     }
   });
 
-  server.listen(port, '127.0.0.1', () => {
-    // Listening
+  let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
+  let initializedListeners = false;
+  let retriedEphemeral = false;
+
+  server.on('listening', () => {
+    if (initializedListeners) return;
+    initializedListeners = true;
+    globalGitSyncCoordinator.startDaemonBackgroundLoop(() => readGlobalConfig());
+
+    // Asynchronously pre-warm storage and summary/full API caches on startup
+    prewarmTimer = setTimeout(async () => {
+      prewarmTimer = null;
+      if (!server.listening) return;
+      try {
+        if (storage.prewarmCache) {
+          await storage.prewarmCache({ chunkSize: 8 });
+        } else {
+          await storage.listTickets({});
+        }
+        if (!server.listening) return;
+        await buildPlanningAllPayload(storage, '*', true);
+      } catch {
+        // Ignore errors if workspace directory is torn down during server startup/teardown
+      }
+    }, 250);
+    if (typeof prewarmTimer.unref === 'function') {
+      prewarmTimer.unref();
+    }
+  });
+
+  server.on('close', () => {
+    globalGitSyncCoordinator.stopDaemonBackgroundLoop();
+    if (prewarmTimer) {
+      clearTimeout(prewarmTimer);
+      prewarmTimer = null;
+    }
+    if (storage.closeWatchers) {
+      storage.closeWatchers();
+    }
   });
 
   server.on('error', (err: any) => {
+    if (err.code === 'EADDRINUSE' && options?.fallbackToEphemeral && port !== 0 && !retriedEphemeral) {
+      retriedEphemeral = true;
+      server.listen(0, '127.0.0.1');
+      return;
+    }
     if (err.code === 'EADDRINUSE') {
       console.error(`\x1b[31mError: Internal API port ${port} is already in use.\x1b[0m`);
     } else {
       console.error(`\x1b[31mAPI Server Error: ${err.message}\x1b[0m`);
     }
   });
+
+  const initialPort = port >= 0 && port <= 65535 ? port : 0;
+  server.listen(initialPort, '127.0.0.1');
 
   return server;
 }
