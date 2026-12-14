@@ -216,9 +216,14 @@ async function main() {
         tunnelId,
       ];
 
+  // Skip cloudflared 2026.10+ startup UDP QUIC pre-checks by default (we pin --protocol http2; set TUNNEL_NO_PRECHECKS=false to diagnose travel networks)
   const tunnel = spawn(cloudflaredPath, tunnelArgs, {
     stdio: 'inherit',
     shell: false,
+    env: {
+      ...process.env,
+      TUNNEL_NO_PRECHECKS: process.env.TUNNEL_NO_PRECHECKS ?? 'true',
+    },
   });
   tunnel.on('error', (err) => {
     console.error(`⚠️ [Esedre] Failed to start cloudflared (${err.message}). Vite dev server remains active locally.`);
