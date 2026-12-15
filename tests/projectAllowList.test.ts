@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -114,5 +114,66 @@ describe('Esedre Agent Project Allow-List (SecurityFilter)', () => {
     await expect(
       adapter.addComment(2, { text: 'Injected Comment', author: 'Attacker' })
     ).rejects.toThrow(EsedreAuthorizationError);
+  });
+
+  it('pushes allowedProjects down to storage so unauthorized multi-hub project directories are skipped during cross-project search (Ticket #137)', async () => {
+    const hubRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'esedre-hub-pushdown-'));
+    try {
+      for (const [id, code] of [
+        [1, 'Lab151'],
+        [2, 'SecretOps'],
+      ] as const) {
+        const ticketsDir = path.join(hubRoot, 'projects', code, 'tickets');
+        fs.mkdirSync(ticketsDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(hubRoot, 'projects', code, 'project.json'),
+          JSON.stringify({ id, code, name: code }, null, 2)
+        );
+      }
+
+      const seedRaw = new FilesystemStorageAdapter(hubRoot, { dataDir: hubRoot, allowedProjects: ['*'] });
+      await seedRaw.createTicket({
+        title: 'MissingNo Completed Fix',
+        projectCode: 'Lab151',
+        status: 'Completed',
+        summary: 'Resolved MissingNo theme crash in Sleep.',
+      });
+      await seedRaw.createTicket({
+        title: 'Secret MissingNo Reference',
+        projectCode: 'SecretOps',
+        status: 'Completed',
+        summary: 'Unauthorized project ticket.',
+      });
+
+      const scopedRaw = new FilesystemStorageAdapter(hubRoot, {
+        dataDir: hubRoot,
+        projectCode: 'Lab151',
+        allowedProjects: ['Lab151'],
+      });
+      const scoped = new SecurityFilter(scopedRaw, {
+        projectCode: 'Lab151',
+        allowedProjects: ['Lab151'],
+      });
+
+      const readdirSpy = vi.spyOn(fs, 'readdirSync');
+      try {
+        const results = await scoped.listTickets({
+          project: 'all',
+          search: 'MissingNo',
+        });
+        expect(results).toHaveLength(1);
+        expect(results[0].meta.project).toBe('Lab151');
+
+        const secretTicketsPath = path.resolve(hubRoot, 'projects', 'SecretOps', 'tickets');
+        const scannedSecret = readdirSpy.mock.calls.some(
+          (call) => path.resolve(String(call[0])) === secretTicketsPath
+        );
+        expect(scannedSecret).toBe(false);
+      } finally {
+        readdirSpy.mockRestore();
+      }
+    } finally {
+      fs.rmSync(hubRoot, { recursive: true, force: true });
+    }
   });
 });

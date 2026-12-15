@@ -31,7 +31,7 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 | `esedre_get_ticket` | Full specification, summary, comments, links, lease, `hasPlan`, revision & sha1 (omits `planMarkdown` and `detail.raw` by default; use `esedre_get_plan` or `includePlan: true` for plans, and `detail.hasUnparsedMarkdown: true` hints code blocks/tables) | `ticketId` (numeric e.g. `12` or compound e.g. `Core-12`), `project`, `includePlan`, `includeRaw` |
 | `esedre_get_plan` | Read active implementation plan markdown (preferred tool when inspecting a ticket plan) | `ticketId` (numeric or compound), `project` |
 | `esedre_save_plan` | Save implementation plan markdown with OCC | `ticketId`, `planMarkdown`/`plan`/`content`, `lastHash` |
-| `esedre_create_ticket` | Mint a new ticket with auto sequential ID (returns `hasPlan`; omits `planMarkdown` echo unless `includePlan`/`includeContent: true`) | `title` (max 48 chars), `type`, `project`, `priority`, `milestone`, `featureFlag`, `effort`, `summary`, `detail`, `plan`, `branch`, `commit`/`commits`, `pr`/`prs`, `links` (`[{ relation, targetTicketId }]`), `includePlan`, `includeContent`, `includeRaw` |
+| `esedre_create_ticket` | Mint a new ticket with auto sequential ID (supports retro-ticketing `status` and initial `comment`/`notes` at revision 1; returns `hasPlan`; omits `planMarkdown` echo unless `includePlan`/`includeContent: true`) | `title` (max 48 chars), `type`, `project`, `status`, `priority`, `milestone`, `featureFlag`, `effort`, `summary`, `detail`, `plan`, `comment`/`notes`, `branch`, `commit`/`commits`, `pr`/`prs`, `links` (`[{ relation, targetTicketId }]`), `includePlan`, `includeContent`, `includeRaw` |
 | `esedre_update_ticket` | Update ticket attributes & Git provenance with OCC (supports inline `comment`/`notes` & `links`; omits `planMarkdown` and unchanged `detail`/`comments` by default unless `includeContent: true`) | `ticketId`, `status`, `type`, `priority`, `milestone`, `title`, `summary`, `detail`, `detailMarkdown`, `plan`, `branch`, `commit`/`commits`, `unlinkCommit`, `pr`/`prs`, `unlinkPr`, `comment`, `links`, `complexity`, `effort`, `inDevelopment`, `featureFlag`, `lastHash`, `includePlan`, `includeDetails`, `includeContent`, `includeRaw` |
 | `esedre_claim_ticket` | Claim an ephemeral TTL lease on a ticket (`In Development`, returns updated `sha1` & `revision` and preserves OCC `lastHash` continuity) | `ticketId`, `holder`/`workerId`, `agentType`/`system`, `ttlMinutes`, `branch`, `force` |
 | `esedre_renew_lease` | Extend an active ticket lease TTL | `ticketId`, `holder`/`workerId`, `system`, `ttlMinutes` |
@@ -72,7 +72,7 @@ Both `esedre` and `ese` work interchangeably. On POSIX shells use `.esedre/ese <
 
 ### Create a Ticket
 ```bash
-.esedre/ese create --title "..." [-p|--project <code>] [-t|--type Feature] [-P|--priority High] [-m|--milestone <name>] [--flag <flag>] [--complexity Medium] [--effort "2.0 - 4.0 hours"] [--detail "<md>"] [--file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--link <relation>:<targetId>] [--json]
+.esedre/ese create --title "..." [-p|--project <code>] [-s|--status <status>] [-t|--type Feature] [-P|--priority High] [-m|--milestone <name>] [--flag <flag>] [--complexity Medium] [--effort "2.0 - 4.0 hours"] [--detail "<md>"] [--file <path>] [--comment "..."] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--link <relation>:<targetId>] [--json]
 ```
 
 ### Update Ticket Status & Attributes

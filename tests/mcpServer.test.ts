@@ -2242,6 +2242,60 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       expect(fullUpdated.comments).toHaveLength(1);
       expect(fullUpdated.planMarkdown).toContain('## Detailed Implementation Plan');
     });
+
+    it('supports retro-ticketing status and initial comment/notes in esedre_create_ticket and includeCompleted pushdown in esedre_list_tickets (Tickets #137, #138)', async () => {
+      const createCompletedRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1380,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            title: 'Retro Completed via MCP',
+            project: 'Conquest',
+            type: 'Bug',
+            status: 'Completed',
+            summary: 'Fixed MissingNo sprite palette fallback.',
+            notes: 'Retro-filed after commit verification.',
+            author: 'Agent',
+          },
+        },
+      });
+
+      expect(createCompletedRes.error).toBeUndefined();
+      const created = JSON.parse(createCompletedRes.result.content[0].text);
+      expect(created.meta.status).toBe('Completed');
+      expect(created.meta.completedAt).toBeDefined();
+      expect(created.meta.revision).toBe(1);
+      expect(created.meta.isActivePlanning).toBe(false);
+      expect(created.comments).toHaveLength(1);
+      expect(created.comments[0].text).toBe('Retro-filed after commit verification.');
+
+      const listWithCompleted = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1381,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_list_tickets',
+          arguments: { project: 'all', includeCompleted: true, search: 'MissingNo' },
+        },
+      });
+      const hitsWithCompleted = JSON.parse(listWithCompleted.result.content[0].text);
+      expect(hitsWithCompleted).toHaveLength(1);
+      expect(hitsWithCompleted[0].id).toBe(created.meta.id);
+
+      const listWithoutCompleted = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1382,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_list_tickets',
+          arguments: { project: 'all', includeCompleted: false, search: 'MissingNo' },
+        },
+      });
+      const hitsWithoutCompleted = JSON.parse(listWithoutCompleted.result.content[0].text);
+      expect(hitsWithoutCompleted).toHaveLength(0);
+    });
   });
 });
 

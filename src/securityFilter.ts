@@ -176,7 +176,13 @@ export class SecurityFilter implements StorageAdapter {
     ) {
       throw new EsedreAuthorizationError(filter.project);
     }
-    const tickets = await this.target.listTickets(filter);
+    const pushdownFilter: ListTicketsFilter | undefined =
+      this.config.allowedProjects &&
+      this.config.allowedProjects.length > 0 &&
+      !this.config.allowedProjects.includes('*')
+        ? { ...(filter || {}), allowedProjects: this.config.allowedProjects }
+        : filter;
+    const tickets = await this.target.listTickets(pushdownFilter);
     if (!this.config.allowedProjects || this.config.allowedProjects.length === 0) {
       return tickets.map((t) => this.redactLinks(t));
     }

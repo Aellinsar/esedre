@@ -7,7 +7,7 @@ import { FilesystemStorageAdapter } from '../src/storage/filesystem.js';
 import { StorageAdapter, MoveMilestoneMode } from '../src/storage/adapter.js';
 import { createStorageAdapter } from '../src/storage/index.js';
 import { SecurityFilter } from '../src/securityFilter.js';
-import { formatTicketListTable, formatTicketDetail, formatMilestoneListTable, formatLeaseListTable, colors, normalizeDashesAndMojibake, normalizePriority, isClearSentinel, validateTicketType } from '../src/utils/formatter.js';
+import { formatTicketListTable, formatTicketDetail, formatMilestoneListTable, formatLeaseListTable, colors, normalizeDashesAndMojibake, normalizePriority, isClearSentinel, validateTicketType, validateTicketStatus } from '../src/utils/formatter.js';
 import { parseCliArgs, ParsedCliArgs } from '../src/utils/cliArgs.js';
 import { EsedreMcpServer } from '../src/mcp/server.js';
 import { handleAntigravityPreToolHookCli } from '../src/mcp/antigravityHook.js';
@@ -90,7 +90,7 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}plan${colors.reset}        <id> [--file <path> | --set "<markdown>"] [--last-hash <sha1>] [--json]
                View or update implementation plan with optimistic concurrency control.
 
-  ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--link <rel>:<targetId>] [--json]
+  ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--comment "..."] [--link <rel>:<targetId>] [--json]
                Mint a new roadmap ticket with sequential numeric ID.
 
   ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b|none>] [--commit <sha|HEAD|url>] [--unlink-commit <sha|all>] [--pr <n|url>] [--unlink-pr <n|all>] [--comment "..."] [--link <rel>:<targetId>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--include-content] [--json]
@@ -1925,7 +1925,21 @@ async function main(): Promise<void> {
         const leased = flags['leased'] !== undefined ? Boolean(flags['leased']) : undefined;
         const leasedBy = (flags['leased-by'] as string) || (flags['leasedBy'] as string) || undefined;
 
-        const rawTickets = await storage.listTickets({ project, status, type, category, priority, milestone, featureFlag, search, isBlocked, linkedTo, leased, leasedBy });
+        const rawTickets = await storage.listTickets({
+          project,
+          status,
+          type,
+          category,
+          priority,
+          milestone,
+          featureFlag,
+          search,
+          isBlocked,
+          linkedTo,
+          leased,
+          leasedBy,
+          ...(!isExplicitClosedQuery ? { includeCompleted } : {}),
+        });
         const tickets =
           includeCompleted === false && !isExplicitClosedQuery
             ? rawTickets.filter((t) => !isTerminalTicketStatus(t.meta.status))
@@ -2094,6 +2108,17 @@ async function main(): Promise<void> {
 
         const type = validateTicketType((flags['type'] as string) || (flags['category'] as string) || 'Feature');
         const category = type;
+        const rawStatusArg = flags['status'] as string | undefined;
+        const status =
+          rawStatusArg !== undefined && String(rawStatusArg).trim() !== ''
+            ? validateTicketStatus(String(rawStatusArg))
+            : undefined;
+        const inDevelopment = flags['in-dev'] !== undefined ? Boolean(flags['in-dev']) : undefined;
+        const rawCreateComment = flags['comment'] ?? flags['notes'] ?? flags['note'];
+        const initialComment =
+          typeof rawCreateComment === 'string' && rawCreateComment.trim()
+            ? normalizeCliMultiline(rawCreateComment)
+            : undefined;
         const rawPriority = flags['priority'] as string;
         let priority: TicketPriority | undefined;
         if (rawPriority) {
@@ -2172,6 +2197,9 @@ async function main(): Promise<void> {
           planMarkdown,
           milestone,
           featureFlag,
+          ...(status !== undefined ? { status } : {}),
+          ...(inDevelopment !== undefined ? { inDevelopment } : {}),
+          ...(initialComment !== undefined ? { comment: initialComment } : {}),
           branch: typeof flags['branch'] === 'string' ? flags['branch'] : undefined,
           commits: collectCliRefValues(multiFlags, flags, ['commit', 'commits']),
           prs: collectCliRefValues(multiFlags, flags, ['pr', 'prs', 'pull-request', 'pullRequest']),
@@ -2187,7 +2215,7 @@ async function main(): Promise<void> {
         if (isJson) {
           console.log(JSON.stringify(created, null, 2));
         } else {
-          console.log(`${colors.green}✔ Created Ticket #${created.meta.id}: ${created.meta.title}${colors.reset} [${created.projectDescriptor?.code || created.meta.project || 'UNASSIGNED'}]${created.meta.priority ? ` [${created.meta.priority}]` : ''} (SHA-1: ${created.sha1?.slice(0, 8)})`);
+          console.log(`${colors.green}✔ Created Ticket #${created.meta.id}: ${created.meta.title}${colors.reset} [${created.projectDescriptor?.code || created.meta.project || 'UNASSIGNED'}]${created.meta.priority ? ` [${created.meta.priority}]` : ''}${created.meta.status && created.meta.status !== 'Planned' ? ` [${created.meta.status}]` : ''} (SHA-1: ${created.sha1?.slice(0, 8)})`);
         }
         return;
       }

@@ -53,6 +53,8 @@ export class EsedreMcpServer {
   private bundlePath?: string;
   private loadedBundleMtimeMs = 0;
   private hotDelegate: { mtimeMs: number; server: any } | null = null;
+  private fsAdapterCache = new Map<string, FilesystemStorageAdapter>();
+  private prewarmTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(storage: StorageAdapter, options: EsedreMcpServerOptions = {}) {
     this.baseStorage = storage;
@@ -119,7 +121,15 @@ export class EsedreMcpServer {
             ctxDiscovered?.localConfig || null
           )
         ) {
-          targetRaw = new FilesystemStorageAdapter(effectiveRoot, this.activeConfig);
+          const cacheKey = `${path.resolve(effectiveRoot).toLowerCase()}::${this.activeConfig?.projectCode || ''}::${JSON.stringify(this.activeConfig?.dataDir || '')}::${JSON.stringify(this.activeConfig?.projects || {})}`;
+          let cachedFs = this.fsAdapterCache.get(cacheKey);
+          if (!cachedFs) {
+            cachedFs = new FilesystemStorageAdapter(effectiveRoot, this.activeConfig);
+            this.fsAdapterCache.set(cacheKey, cachedFs);
+          } else {
+            cachedFs.ensureFreshConfig();
+          }
+          targetRaw = cachedFs;
         }
         this.storage = new SecurityFilter(targetRaw, this.activeConfig);
       }
@@ -147,6 +157,18 @@ export class EsedreMcpServer {
 
     // Write diagnostic info strictly to stderr to prevent stdio stream corruption
     process.stderr.write('[Esedre MCP Server] Initialized. Awaiting JSON-RPC messages on stdin...\n');
+
+    if (typeof this.rawStorage.prewarmCache === 'function') {
+      this.prewarmTimer = setTimeout(() => {
+        this.prewarmTimer = null;
+        try {
+          Promise.resolve(this.rawStorage.prewarmCache?.({ chunkSize: 20 })).catch(() => {});
+        } catch {}
+      }, 100);
+      if (typeof this.prewarmTimer.unref === 'function') {
+        this.prewarmTimer.unref();
+      }
+    }
 
     let writeQueue: Promise<void> = Promise.resolve();
 
@@ -176,6 +198,16 @@ export class EsedreMcpServer {
     });
 
     rl.on('close', () => {
+      if (this.prewarmTimer) {
+        clearTimeout(this.prewarmTimer);
+        this.prewarmTimer = null;
+      }
+      if (typeof this.rawStorage.closeWatchers === 'function') {
+        try { this.rawStorage.closeWatchers(); } catch {}
+      }
+      for (const adapter of this.fsAdapterCache.values()) {
+        try { adapter.closeWatchers(); } catch {}
+      }
       process.stderr.write('[Esedre MCP Server] Stdio closed. Exiting.\n');
       process.exit(0);
     });
@@ -976,6 +1008,14 @@ export class EsedreMcpServer {
             planMarkdown: { type: 'string', description: 'Initial implementation plan markdown content (alias for plan)' },
             milestone: { type: 'string', description: 'Assign ticket to milestone' },
             featureFlag: { type: 'string', description: 'Optional feature flag name' },
+            status: {
+              type: 'string',
+              enum: ['Planned', 'In Development', 'Completed', 'Rejected'],
+              description: 'Initial ticket status (default: "Planned"; pass "Completed" when retro-ticketing already-implemented work to stamp completedAt at revision 1)',
+            },
+            inDevelopment: { type: 'boolean', description: 'Optional active development flag at creation' },
+            comment: { type: 'string', description: 'Optional initial comment or verification note saved atomically at creation (revision 1)' },
+            notes: { type: 'string', description: 'Alias for comment: optional initial note saved atomically at creation (revision 1)' },
             branch: { type: 'string', description: 'Optional Git branch name associated with this ticket' },
             commit: {
               type: ['string', 'object'],
@@ -1889,6 +1929,7 @@ export class EsedreMcpServer {
           linkedTo: args.linkedTo,
           leased: args.leased !== undefined ? Boolean(args.leased) : undefined,
           leasedBy: args.leasedBy,
+          ...(!isExplicitClosedQuery ? { includeCompleted } : {}),
         });
         const visibleTickets =
           includeCompleted === false && !isExplicitClosedQuery
@@ -2076,9 +2117,13 @@ export class EsedreMcpServer {
           planMarkdown: args.planMarkdown || args.plan,
           milestone: args.milestone,
           featureFlag: args.featureFlag,
+          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.inDevelopment !== undefined ? { inDevelopment: Boolean(args.inDevelopment) } : {}),
           ...(args.branch !== undefined ? { branch: args.branch } : {}),
           ...(createCommits.length > 0 ? { commits: createCommits } : {}),
           ...(createPrs.length > 0 ? { prs: createPrs } : {}),
+          ...(args.comment !== undefined ? { comment: args.comment } : {}),
+          ...(args.notes !== undefined ? { notes: args.notes } : {}),
           submittedBy: args.author || 'Agent',
           links: initialLinks,
         });

@@ -430,6 +430,28 @@ describe('Remote Server Host, HttpStorageAdapter & 5-Tier Resolution (Esedre-51)
       await expect(storage.listTickets({ project: 'Secret' })).rejects.toThrow(
         EsedreAuthorizationError
       );
+
+      // 10. Retro-ticketing status and initial comment over HTTP + includeCompleted filter
+      const retroTicket = await storage.createTicket({
+        projectCode: 'Esedre',
+        title: 'Retro Completed HTTP Ticket',
+        type: 'Bug',
+        status: 'Completed',
+        summary: 'Already deployed fix.',
+        comment: 'Filed after hotfix deploy.',
+        submittedBy: 'RemoteAgent',
+      });
+      expect(retroTicket.meta.status).toBe('Completed');
+      expect(retroTicket.meta.completedAt).toBeDefined();
+      expect(retroTicket.meta.revision).toBe(1);
+      expect(retroTicket.comments).toHaveLength(1);
+      expect(retroTicket.comments![0].text).toBe('Filed after hotfix deploy.');
+
+      const httpActiveOnly = await storage.listTickets({
+        project: 'Esedre',
+        includeCompleted: false,
+      });
+      expect(httpActiveOnly.some((t) => t.meta.id === retroTicket.meta.id)).toBe(false);
     });
 
     it('proxies MCP tool calls over HttpStorageAdapter and refreshes local .esedre/snapshot.json on client machine', async () => {
