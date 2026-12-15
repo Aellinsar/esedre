@@ -161,6 +161,9 @@
 7. **Automatic Data Hub Git Sync (`src/sync/`, `ese sync`)**:
    - Opt-in via `ese configure set sync.autoCommit true` (local `commit-only`) or `ese configure set sync.mode commit-and-push` (`sync` in `~/.esedre/config.json`: `autoCommit`, `autoPush`, `autoPull`, `mode` preset `off|commit-only|pull-only|push-only|commit-and-pull|commit-and-push`, `remote`, `branch`, `pullOnStart`, `debounceSeconds`, `intervalMinutes`; legacy `enabled` and `push` supported) and on-demand via `ese sync [--status] [--commit-only] [--pull | --no-pull] [--push | --no-push] [--commit | --no-commit] [--all] [--hub <path>]`.
    - Enforces hard data-hub boundary verification (`verifyDataHubGitRepo`: only syncs top-level Git data hubs, never source or workspace repos), serializes local working-tree mutations and Git index operations via cross-process `<gitDir>/esedre-worktree.lock`, excludes ephemeral `lease.json`, `*.tmp.*`, and `*.bak` files, formats clean `[#<ProjectCode>-<id>] <Imperative Summary>` commits with zero conventional prefixes and zero em dashes, and runs network-decoupled `fetch`/`push` with locked `rebase --autostash` and automatic `rebase --abort` on conflict.
+8. **Search Performance & Retro-Ticketing (`create` `status`/`comment`)**:
+   - `SecurityFilter` pushes `allowedProjects` (and callers push `includeCompleted`) to `FilesystemStorageAdapter.listTickets`, which caches per-location indices (`searchText` + file `stats`) under `~/.esedre/cache/tickets-v1/` (honoring `ESEDRE_GLOBAL_DIR`).
+   - `createTicket` / `esedre_create_ticket` / `ese create` accept optional `status` (`Completed` stamps `completedAt` at `revision: 1`) and initial `comment`/`notes`.
 
 ---
 

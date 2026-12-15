@@ -269,6 +269,7 @@ export class HttpStorageAdapter implements StorageAdapter {
     if (filter?.linkedTo) params.set('linkedTo', String(filter.linkedTo));
     if (filter?.leased !== undefined) params.set('leased', String(filter.leased));
     if (filter?.leasedBy) params.set('leasedBy', String(filter.leasedBy));
+    if (filter?.includeCompleted !== undefined) params.set('includeCompleted', String(filter.includeCompleted));
     if (filter?.search) params.set('search', String(filter.search));
 
     const qs = params.toString();

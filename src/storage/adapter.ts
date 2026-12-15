@@ -64,6 +64,11 @@ export interface CreateTicketInput {
   planMarkdown?: string;
   milestone?: string;
   featureFlag?: string;
+  status?: TicketStatus | string;
+  inDevelopment?: boolean;
+  isActivePlanning?: boolean;
+  comment?: string;
+  notes?: string;
   branch?: string | null;
   commits?: Array<string | Partial<TicketCommitRef>>;
   prs?: Array<string | number | Partial<TicketPullRequestRef>>;
@@ -72,6 +77,8 @@ export interface CreateTicketInput {
 
 export interface ListTicketsFilter {
   project?: string;
+  allowedProjects?: string[];
+  includeCompleted?: boolean;
   status?: TicketStatusFilter | string;
   type?: TicketType;
   category?: TicketType;

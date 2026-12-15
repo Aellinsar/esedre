@@ -465,6 +465,13 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
                 ? false
                 : undefined;
           const leasedBy = url.searchParams.get('leasedBy') || undefined;
+          const includeCompletedRaw = url.searchParams.get('includeCompleted');
+          const includeCompleted =
+            includeCompletedRaw === 'true' || includeCompletedRaw === '1'
+              ? true
+              : includeCompletedRaw === 'false' || includeCompletedRaw === '0'
+                ? false
+                : undefined;
           const search = url.searchParams.get('search') || undefined;
 
           const tickets = await reqStorage.listTickets({
@@ -479,6 +486,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             linkedTo,
             leased,
             leasedBy,
+            includeCompleted,
             search,
           });
           sendJson(res, 200, tickets);

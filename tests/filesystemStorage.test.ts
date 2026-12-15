@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { FilesystemStorageAdapter } from '../src/storage/filesystem.js';
+import { generateProjectSnapshot } from '../src/snapshot.js';
 
 describe('FilesystemStorageAdapter', () => {
   let tempDir: string;
@@ -902,6 +903,148 @@ describe('FilesystemStorageAdapter', () => {
     expect(updatedStandaloneSummary.detail?.summary).toBe(
       'Standalone summary update replaces the existing summary section.'
     );
+  });
+
+  it('supports retro-ticketing status and initial comment/notes atomically at revision 1 (Ticket #138)', async () => {
+    const completed = await adapter.createTicket({
+      title: 'Already Shipped Hotfix',
+      type: 'Bug',
+      projectCode: 'Core',
+      status: 'Completed',
+      summary: 'Patched MissingNo theme fallback crash.',
+      detail: '### Summary\nPatched MissingNo theme fallback crash.\n\n### Fix Breakdown\n1. Added fallback palette.',
+      comment: 'Implemented in abc1234\\nVerified all unit tests pass.',
+      submittedBy: 'Agent',
+    });
+
+    expect(completed.meta.status).toBe('Completed');
+    expect(completed.meta.completedAt).toBeDefined();
+    expect(completed.meta.revision).toBe(1);
+    expect(completed.meta.isActivePlanning).toBe(false);
+    expect(completed.detail?.raw).toContain('**Status**: Completed');
+    expect(completed.comments).toHaveLength(1);
+    expect(completed.comments![0].author).toBe('Agent');
+    expect(completed.comments![0].text).toBe('Implemented in abc1234\nVerified all unit tests pass.');
+
+    // Terminal snapshot compacts summary, while full-text search still finds it in storage
+    const snapshot = await generateProjectSnapshot(adapter, 'Core', tempDir, { skipDiskWrite: true });
+    expect(snapshot.tickets[0].summary).toBeUndefined();
+    const searchHits = await adapter.listTickets({ project: 'Core', search: 'MissingNo' });
+    expect(searchHits).toHaveLength(1);
+    expect(searchHits[0].meta.id).toBe(completed.meta.id);
+
+    // Creating with In Development enables isActivePlanning at revision 1
+    const inDev = await adapter.createTicket({
+      title: 'Active Work Item',
+      type: 'Feature',
+      projectCode: 'Core',
+      status: 'In Development',
+      notes: 'Started immediately.',
+    });
+    expect(inDev.meta.status).toBe('In Development');
+    expect(inDev.meta.isActivePlanning).toBe(true);
+    expect(inDev.meta.completedAt).toBeUndefined();
+    expect(inDev.meta.revision).toBe(1);
+    expect(inDev.comments).toHaveLength(1);
+    expect(inDev.comments![0].text).toBe('Started immediately.');
+
+    // Invalid status fails cleanly before creating ticket files
+    await expect(
+      adapter.createTicket({
+        title: 'Invalid Status Ticket',
+        projectCode: 'Core',
+        status: 'BogusStatus',
+      })
+    ).rejects.toThrow(/Invalid ticket status/);
+  });
+
+  it('persists derived per-location disk cache and detects external disk changes (Ticket #137)', async () => {
+    const isolatedGlobalDir = path.join(tempDir, 'isolated-global');
+    fs.mkdirSync(isolatedGlobalDir, { recursive: true });
+    const prevGlobalDir = process.env.ESEDRE_GLOBAL_DIR;
+    process.env.ESEDRE_GLOBAL_DIR = isolatedGlobalDir;
+
+    try {
+      const hubDir = path.join(tempDir, 'hub');
+      fs.mkdirSync(path.join(hubDir, 'projects', 'Lab151', 'tickets'), { recursive: true });
+      fs.writeFileSync(
+        path.join(hubDir, 'projects', 'Lab151', 'project.json'),
+        JSON.stringify({ id: 1, code: 'Lab151', name: 'Lab 151' }, null, 2)
+      );
+
+      const firstAdapter = new FilesystemStorageAdapter(hubDir, { dataDir: hubDir, allowedProjects: ['*'] });
+      await firstAdapter.createTicket({
+        title: 'Day Theme Polish',
+        type: 'Feature',
+        projectCode: 'Lab151',
+        status: 'Completed',
+        summary: 'Refined contrast tokens across 18 types and MissingNo.',
+        detail: '### Summary\nRefined contrast tokens across 18 types and MissingNo.\n\n### Feature Breakdown\n1. Updated CSS vars.',
+      });
+      await firstAdapter.createTicket({
+        title: 'Active Roadmap Task',
+        type: 'Tools',
+        projectCode: 'Lab151',
+        status: 'Planned',
+        summary: 'Still planned.',
+      });
+
+      // Populate disk cache via listTickets
+      const initialHits = await firstAdapter.listTickets({ project: 'all', search: 'MissingNo' });
+      expect(initialHits).toHaveLength(1);
+
+      const cacheDir = path.join(isolatedGlobalDir, 'cache', 'tickets-v1');
+      expect(fs.existsSync(cacheDir)).toBe(true);
+      const cacheFiles = fs.readdirSync(cacheDir);
+      expect(cacheFiles.some((f) => f.startsWith('Lab151-'))).toBe(true);
+
+      // Fresh cold adapter should hydrate from disk cache without reading unchanged detail.md files
+      const secondAdapter = new FilesystemStorageAdapter(hubDir, { dataDir: hubDir, allowedProjects: ['*'] });
+      const readSpy = vi.spyOn(fs, 'readFileSync');
+      try {
+        const cachedHits = await secondAdapter.listTickets({ project: 'all', search: 'MissingNo' });
+        expect(cachedHits).toHaveLength(1);
+        expect(cachedHits[0].meta.title).toBe('Day Theme Polish');
+
+        const detailReads = readSpy.mock.calls.filter((call) =>
+          String(call[0]).endsWith(`${path.sep}detail.md`)
+        );
+        expect(detailReads).toHaveLength(0);
+      } finally {
+        readSpy.mockRestore();
+      }
+
+      // includeCompleted: false pushdown omits terminal tickets unless status explicitly asks for closed
+      const activeOnly = await secondAdapter.listTickets({ project: 'Lab151', includeCompleted: false });
+      expect(activeOnly).toHaveLength(1);
+      expect(activeOnly[0].meta.title).toBe('Active Roadmap Task');
+
+      const explicitCompleted = await secondAdapter.listTickets({
+        project: 'Lab151',
+        status: 'Completed',
+        includeCompleted: false,
+      });
+      expect(explicitCompleted).toHaveLength(1);
+
+      // External modification on disk invalidates the cached entry immediately
+      const t1DetailPath = path.join(hubDir, 'projects', 'Lab151', 'tickets', '1', 'detail.md');
+      fs.writeFileSync(
+        t1DetailPath,
+        '# Ticket #1: Day Theme Polish\n**Type**: Feature  \n**Status**: Completed  \n\n### Summary\nUpdated externally to Zapdos theme.\n'
+      );
+      const futureTime = new Date(Date.now() + 5000);
+      fs.utimesSync(t1DetailPath, futureTime, futureTime);
+
+      const updatedHits = await secondAdapter.listTickets({ project: 'all', search: 'Zapdos' });
+      expect(updatedHits).toHaveLength(1);
+      expect(updatedHits[0].meta.id).toBe(1);
+    } finally {
+      if (prevGlobalDir !== undefined) {
+        process.env.ESEDRE_GLOBAL_DIR = prevGlobalDir;
+      } else {
+        delete process.env.ESEDRE_GLOBAL_DIR;
+      }
+    }
   });
 });
 

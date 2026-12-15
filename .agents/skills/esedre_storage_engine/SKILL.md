@@ -229,6 +229,9 @@ Tickets with uncompleted `blocked-by` links have `isBlocked: true` projected dyn
 3. **Workspace Guard & Per-Worktree Isolation**:
    - `getConflictingWorkspaceProjectCode` prevents workspace-less hub project snapshots from overwriting another project's `.esedre/snapshot.json` (`skipDiskWrite` also bypasses disk writes when streaming standalone JSON).
    - Because `.esedre/snapshot.json` is `.gitignored`, each clone or `git worktree` owns an independent file on disk: MCP mutations refresh the active workspace and canonical registered repository, fresh worktrees lazily hydrate on first MCP read, and existing secondary worktrees refresh on demand via `esedre_snapshot` or `ese snapshot`.
+4. **Derived Per-Location Disk Index Cache (`~/.esedre/cache/tickets-v1/`) & Filter Pushdown**:
+   - `SecurityFilter.listTickets` pushes `allowedProjects` (and callers push `includeCompleted`) down to `FilesystemStorageAdapter.listTickets` so unauthorized projects and excluded terminal tickets skip disk scanning.
+   - `FilesystemStorageAdapter` maintains a derived per-location index in `<getGlobalConfigDir()>/cache/tickets-v1/` (with per-ticket file `stats`, `milestones.json` mtime validation, and precomputed `searchText` covering summaries, breakdowns, flags, branches, commits, and PRs), uses `readdirSync` + `statSync({ throwIfNoEntry: false })` instead of 8x `ENOENT` probes, and enriches links memory-first in O(1).
 
 ## 14. Git Provenance (`src/utils/gitRefs.ts`) & Cross-Project Ticket Movement (`moveTickets`)
 

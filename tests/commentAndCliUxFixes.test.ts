@@ -315,5 +315,26 @@ describe('Comment Lifecycle, Escaped Newline Fix, CLI UX & Legacy Inline Comment
     expect(linkJson.source.links).toHaveLength(1);
     expect(linkJson.source.planMarkdown).toBeUndefined();
     expect(linkJson.target.planMarkdown).toBeUndefined();
+
+    // 5. ese create --status Completed --comment "..." lands atomically at revision 1
+    const retroCreated = JSON.parse(
+      run([
+        'create',
+        '--title',
+        'Retro CLI Ticket',
+        '--project',
+        'Core',
+        '--status',
+        'Completed',
+        '--comment',
+        'Retro verification note',
+        '--json',
+      ])
+    );
+    expect(retroCreated.meta.status).toBe('Completed');
+    expect(retroCreated.meta.completedAt).toBeDefined();
+    expect(retroCreated.meta.revision).toBe(1);
+    expect(retroCreated.comments).toHaveLength(1);
+    expect(retroCreated.comments[0].text).toBe('Retro verification note');
   });
 });
