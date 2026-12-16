@@ -60,7 +60,7 @@ This skill documents how to maintain, extend, and debug the Esedre CLI executabl
 - `-m` / `--milestone`: Milestone filter or assignment (`-m none` to unlink).
 - `-p` / `--project`: Project code selector.
 - `-s` / `--status`: Ticket status filter or assignment (`Planned`, `In Development`, `Completed`, `Rejected`, or list filter shorthands `active`/`open` and `closed`).
-- `-q` / `--search`: Substring search query.
+- `-q` / `--search`: Case-insensitive substring search across title, ID/key, summary, breakdown, technical details, feature flags, branch, commits, and PRs.
 
 ## 3. Machine-Readable `--json` Mode
 
