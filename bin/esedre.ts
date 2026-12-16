@@ -38,7 +38,7 @@ import {
 } from '../src/config.js';
 import { globalGitSyncCoordinator, getGitSyncStatusReport } from '../src/sync/gitSync.js';
 import { detectProjectManifest } from '../src/utils/manifestDetector.js';
-import { generateProjectSnapshot, getConflictingWorkspaceProjectCode } from '../src/snapshot.js';
+import { attachMilestoneProgress, generateProjectSnapshot, getConflictingWorkspaceProjectCode } from '../src/snapshot.js';
 import {
   configureWorkspace,
   initWorkspace,
@@ -2460,9 +2460,9 @@ async function main(): Promise<void> {
 
         if (subAction === 'list') {
           const milestones = await storage.listMilestones(project);
-          const allTickets = await storage.listTickets({ project });
+          const allTickets = milestones.length > 0 ? await storage.listTickets({ project: 'all' }) : [];
           if (isJson) {
-            console.log(JSON.stringify(milestones, null, 2));
+            console.log(JSON.stringify(attachMilestoneProgress(milestones, allTickets), null, 2));
           } else {
             console.log(formatMilestoneListTable(milestones, allTickets));
             if (milestones.length > 0) {

@@ -389,4 +389,70 @@ describe('Git Commit, Pull Request & Branch Provenance (#Esedre-131)', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('resolves attached commit branch from local Git instead of stamping older meta.branch (#Esedre-140)', async () => {
+    const hubDir = path.join(tmpRoot, 'branch-hub');
+    const repoDir = path.join(tmpRoot, 'branch-repo');
+    fs.mkdirSync(path.join(hubDir, 'projects'), { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    runGit(repoDir, ['init']);
+    runGit(repoDir, ['config', 'user.email', 'dev@example.com']);
+    runGit(repoDir, ['config', 'user.name', 'Dev']);
+    runGit(repoDir, ['checkout', '-b', 'ticket/Sleep-185-context-engine-wave1']);
+    runGit(repoDir, ['remote', 'add', 'origin', 'https://github.com/TestOrg/sleep-repo.git']);
+    fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const a = 1;\n', 'utf-8');
+    runGit(repoDir, ['add', 'a.ts']);
+    runGit(repoDir, ['commit', '-m', '[#Sleep-185] Wave 1 commit']);
+    const wave1Sha = runGit(repoDir, ['rev-parse', 'HEAD']).toLowerCase();
+
+    // Create release/upcoming branch and make a new commit there
+    runGit(repoDir, ['checkout', '-b', 'release/upcoming']);
+    fs.writeFileSync(path.join(repoDir, 'b.ts'), 'export const b = 2;\n', 'utf-8');
+    runGit(repoDir, ['add', 'b.ts']);
+    runGit(repoDir, ['commit', '-m', '[#Sleep-257] Follow-up commit on release/upcoming']);
+    const upcomingSha = runGit(repoDir, ['rev-parse', 'HEAD']).toLowerCase();
+
+    const storage = new FilesystemStorageAdapter(repoDir, {
+      dataDir: hubDir,
+      projectCode: 'Sleep',
+      allowedProjects: ['Sleep'],
+    });
+    await storage.registerProject({ code: 'Sleep', name: 'Sleep' });
+
+    const ticket = await storage.createTicket({
+      projectCode: 'Sleep',
+      title: 'Sleep Follow-up Ticket',
+      branch: 'ticket/Sleep-185-context-engine-wave1',
+      commits: [wave1Sha.slice(0, 8)],
+    });
+    expect(ticket.meta.branch).toBe('ticket/Sleep-185-context-engine-wave1');
+
+    // Attach new commit from release/upcoming WITHOUT passing branch in updateTicket
+    const updated = await storage.updateTicket('Sleep-1', {
+      commits: [upcomingSha.slice(0, 8)],
+    });
+    // Durable meta.branch stays intact
+    expect(updated.meta.branch).toBe('ticket/Sleep-185-context-engine-wave1');
+    const attachedUpcoming = updated.meta.commits?.find((c) => c.sha === upcomingSha);
+    expect(attachedUpcoming).toBeDefined();
+    // Attached commit resolves its actual Git branch, NOT the older meta.branch
+    expect(attachedUpcoming!.branch).toBe('release/upcoming');
+
+    // Attaching an unknown/external SHA without passing branch does NOT stamp stale meta.branch
+    const updatedUnknown = await storage.updateTicket('Sleep-1', {
+      commits: ['deadbeef1234'],
+    });
+    const attachedUnknown = updatedUnknown.meta.commits?.find((c) => c.sha === 'deadbeef1234');
+    expect(attachedUnknown).toBeDefined();
+    expect(attachedUnknown!.branch).toBeUndefined();
+
+    // Explicitly passing branch in updateTicket DOES stamp the explicit branch
+    const updatedExplicit = await storage.updateTicket('Sleep-1', {
+      branch: 'hotfix/explicit-override',
+      commits: ['cafebabe5678'],
+    });
+    const attachedExplicit = updatedExplicit.meta.commits?.find((c) => c.sha === 'cafebabe5678');
+    expect(attachedExplicit?.branch).toBe('hotfix/explicit-override');
+  });
 });

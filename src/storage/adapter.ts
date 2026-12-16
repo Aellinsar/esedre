@@ -135,6 +135,7 @@ export interface StorageAdapter {
   listTickets(filter?: ListTicketsFilter): Promise<EsedreTicket[]>;
   getTicket(id: number | string): Promise<EsedreTicket | null>;
   createTicket(input: CreateTicketInput): Promise<EsedreTicket>;
+  createTickets?(inputs: CreateTicketInput[]): Promise<EsedreTicket[]>;
   updateTicket(
     id: number | string,
     updates: UpdateTicketInput,

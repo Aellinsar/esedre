@@ -135,6 +135,7 @@ describe('Esedre MCP Server Security & Project Isolation', () => {
     expect(res.error.message).toMatch(/Access Denied.*Web/i);
   });
 
+
   it('esedre_get_ticket rejects probing unauthorized ticket IDs', async () => {
     const res = await callRpc(server, {
       jsonrpc: '2.0',
@@ -149,6 +150,7 @@ describe('Esedre MCP Server Security & Project Isolation', () => {
     expect(res.error).toBeDefined();
     expect(res.error.message).toMatch(/Access Denied.*Web/i);
   });
+
 
   it('esedre_create_ticket rejects creating ticket in unauthorized project', async () => {
     const res = await callRpc(server, {
@@ -169,6 +171,42 @@ describe('Esedre MCP Server Security & Project Isolation', () => {
     expect(res.error.message).toMatch(/Access Denied.*Web/i);
   });
 
+  it('esedre_create_ticket batch mode rejects atomically when any item targets an unauthorized project', async () => {
+    const beforeRes = await callRpc(server, {
+      jsonrpc: '2.0',
+      id: 70,
+      method: 'tools/call',
+      params: { name: 'esedre_list_tickets', arguments: { project: 'Core' } },
+    });
+    const beforeTickets = JSON.parse(beforeRes.result.content[0].text);
+    const res = await callRpc(server, {
+      jsonrpc: '2.0',
+      id: 71,
+      method: 'tools/call',
+      params: {
+        name: 'esedre_create_ticket',
+        arguments: {
+          tickets: [
+            { title: 'Authorized Core Item', project: 'Core' },
+            { title: 'Unauthorized Web Item', project: 'Web' },
+          ],
+        },
+      },
+    });
+
+    expect(res.error).toBeDefined();
+    expect(res.error.message).toMatch(/Access Denied.*Web/i);
+    const afterRes = await callRpc(server, {
+      jsonrpc: '2.0',
+      id: 72,
+      method: 'tools/call',
+      params: { name: 'esedre_list_tickets', arguments: { project: 'Core' } },
+    });
+    const afterTickets = JSON.parse(afterRes.result.content[0].text);
+    expect(afterTickets).toHaveLength(beforeTickets.length);
+  });
+
+
   it('esedre_update_ticket rejects modifying tickets belonging to unauthorized projects', async () => {
     const res = await callRpc(server, {
       jsonrpc: '2.0',
@@ -186,6 +224,7 @@ describe('Esedre MCP Server Security & Project Isolation', () => {
     expect(res.error).toBeDefined();
     expect(res.error.message).toMatch(/Access Denied.*Web/i);
   });
+
 
   it('esedre_save_plan rejects modifying plan of unauthorized tickets', async () => {
     const res = await callRpc(server, {
@@ -205,6 +244,7 @@ describe('Esedre MCP Server Security & Project Isolation', () => {
     expect(res.error.message).toMatch(/Access Denied.*Web/i);
   });
 
+
   it('esedre_add_comment rejects adding notes to unauthorized tickets', async () => {
     const res = await callRpc(server, {
       jsonrpc: '2.0',
@@ -222,6 +262,7 @@ describe('Esedre MCP Server Security & Project Isolation', () => {
     expect(res.error).toBeDefined();
     expect(res.error.message).toMatch(/Access Denied.*Web/i);
   });
+
 
   it('does NOT expose esedre_list_projects in tool definitions', async () => {
     const res = await callRpc(server, {

@@ -249,7 +249,7 @@ export class SecurityFilter implements StorageAdapter {
   }
 
   public async createTicket(input: CreateTicketInput): Promise<EsedreTicket> {
-    const targetCode = input.projectCode || this.config.projectCode;
+    const targetCode = input.projectCode || input.project || this.config.projectCode;
     if (targetCode && !isProjectAuthorized(targetCode, this.config.allowedProjects)) {
       throw new EsedreAuthorizationError(targetCode);
     }
@@ -258,6 +258,32 @@ export class SecurityFilter implements StorageAdapter {
       ...(targetCode ? { projectCode: targetCode } : {}),
     });
     return this.redactLinks(created);
+  }
+
+  public async createTickets(inputs: CreateTicketInput[]): Promise<EsedreTicket[]> {
+    if (!Array.isArray(inputs) || inputs.length === 0) {
+      return [];
+    }
+    const prepared: CreateTicketInput[] = inputs.map((item) => {
+      const targetCode = item.projectCode || item.project || this.config.projectCode;
+      if (targetCode && !isProjectAuthorized(targetCode, this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(targetCode);
+      }
+      return {
+        ...item,
+        ...(targetCode ? { projectCode: targetCode } : {}),
+      };
+    });
+    if (this.target.createTickets) {
+      const createdList = await this.target.createTickets(prepared);
+      return createdList.map((t) => this.redactLinks(t));
+    }
+    const results: EsedreTicket[] = [];
+    for (const item of prepared) {
+      const created = await this.target.createTicket(item);
+      results.push(this.redactLinks(created));
+    }
+    return results;
   }
 
   public async updateTicket(id: number | string, updates: UpdateTicketInput, lastHash?: string): Promise<EsedreTicket> {

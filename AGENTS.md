@@ -110,6 +110,7 @@
 
 1. **Mandatory Build & Test Verification (Zero Exceptions)**:
    - **SUPER DAMN REQUIRED**: Always run `npm test` and `npm run build` (`npm run lint` + `npm run build:ui` + `npm run build:cli`) any time you modify code or configuration. Confirm zero TypeScript, lint, or test errors.
+   - **In-Tree Build Freshness**: The in-repo wrapper (`.esedre/ese`) executes compiled `dist/esedre.mjs`; always run `npm run build:cli` (or `npm run build`) before exercising in-tree CLI changes.
 2. **Assertion Integrity & Root Cause Analysis**:
    - **Zero Silent Test Weakening**: Never weaken, delete, or relax unit test assertions to force a pass.
    - **Root Cause Analysis**: Diagnose bugs at their architectural source; never apply superficial band-aids or regex hacks.
@@ -161,9 +162,9 @@
 7. **Automatic Data Hub Git Sync (`src/sync/`, `ese sync`)**:
    - Opt-in via `ese configure set sync.autoCommit true` (local `commit-only`) or `ese configure set sync.mode commit-and-push` (`sync` in `~/.esedre/config.json`: `autoCommit`, `autoPush`, `autoPull`, `mode` preset `off|commit-only|pull-only|push-only|commit-and-pull|commit-and-push`, `remote`, `branch`, `pullOnStart`, `debounceSeconds`, `intervalMinutes`; legacy `enabled` and `push` supported) and on-demand via `ese sync [--status] [--commit-only] [--pull | --no-pull] [--push | --no-push] [--commit | --no-commit] [--all] [--hub <path>]`.
    - Enforces hard data-hub boundary verification (`verifyDataHubGitRepo`: only syncs top-level Git data hubs, never source or workspace repos), serializes local working-tree mutations and Git index operations via cross-process `<gitDir>/esedre-worktree.lock`, excludes ephemeral `lease.json`, `*.tmp.*`, and `*.bak` files, formats clean `[#<ProjectCode>-<id>] <Imperative Summary>` commits with zero conventional prefixes and zero em dashes, and runs network-decoupled `fetch`/`push` with locked `rebase --autostash` and automatic `rebase --abort` on conflict.
-8. **Search Performance & Retro-Ticketing (`create` `status`/`comment`)**:
+8. **Search Performance, Batch Create, Milestone Progress & Commit Branch Resolution**:
    - `SecurityFilter` pushes `allowedProjects` (and callers push `includeCompleted`) to `FilesystemStorageAdapter.listTickets`, which caches per-location indices (`searchText` + file `stats`) under `~/.esedre/cache/tickets-v1/` (honoring `ESEDRE_GLOBAL_DIR`).
-   - `createTicket` / `esedre_create_ticket` / `ese create` accept optional `status` (`Completed` stamps `completedAt` at `revision: 1`) and initial `comment`/`notes`.
+   - `createTicket`/`createTickets` (`esedre_create_ticket` with `tickets[]` array mode, `POST /api/planning/tickets`) support optional `status` (`Completed` stamps `completedAt` at `revision: 1`), initial `comment`/`notes`, and atomic sequential batch creation with a single snapshot refresh; `esedre_list_milestones` and `ese milestone list --json` include `totalTickets`, `completedTickets`, and `progressPercent`; `updateTicket` resolves attached commit branches from local Git (`detectCommitBranch`) without falling back to stale `meta.branch`.
 
 ---
 
@@ -180,20 +181,3 @@
 4. **Planning Mode & Workspace-Relative Paths**:
    - When in Planning Mode or asked "Ideas?" / "What do you think?", never modify code until the user gives explicit approval.
    - Never hardcode machine-specific absolute paths (`C:\Users\...` or `file:///...`) in repository documentation, comments, or commit messages.
-
----
-
-## 10. Esedre Dogfooding & Bootstrapping Mandate
-
-<!-- ESEDRE_DOGFOODING_START -->
-1. **Self-Bootstrapping Engine Mandate**:
-   - You are working directly inside the source engine repository of Esedre. All roadmap management, task tracking, plan authoring, lease claims, and verification records for this repository MUST strictly dogfood Esedre itself.
-   - **Crucially, PREFER MCP tools (`esedre_*`) over CLI execution whenever MCP is available in the session**, using the in-repo CLI wrapper (`.esedre/ese`) purely as a secondary fallback.
-2. **In-Tree Build Freshness Invariant**:
-   - In this repository, the CLI wrapper (`.esedre/ese`) executes compiled artifacts in `dist/esedre.mjs`.
-   - When dogfooding or testing in-tree CLI changes, always compile via `npm run build:cli` (or `npm run build`) first so the toolchain exercises active source modifications rather than stale bundled artifacts.
-3. **Immediate Root-Cause Escalation & In-Source Repair**:
-   - Whenever you encounter any friction, bug, formatting limitation, concurrency quirk, missing CLI flag/option/tool, or output anomaly in Esedre, prominently and explicitly surface it to the developer, diagnose the architectural root cause, and propose a source fix or mint an official roadmap ticket.
-   - If an issue is raised and unacknowledged, persistently follow up in subsequent turns until confirmed. Never let an internal defect or friction point slip by unaddressed.
-<!-- ESEDRE_DOGFOODING_END -->
-

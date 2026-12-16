@@ -514,6 +514,28 @@ describe('Remote Server Host, HttpStorageAdapter & 5-Tier Resolution (Esedre-51)
       expect(snapshot.projectCode).toBe('Profe');
       expect(snapshot.totalTickets).toBe(1);
       expect(snapshot.tickets[0].title).toBe('Created from Laptop MCP over HTTP');
+
+      // Batch creation over HttpStorageAdapter via POST /api/planning/tickets
+      const batchRes = await mcp.handleRequest({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            project: 'Profe',
+            tickets: [
+              { title: 'HTTP Batch Ticket One', priority: 'High' },
+              { title: 'HTTP Batch Ticket Two', status: 'Completed' },
+            ],
+          },
+        },
+      });
+      expect(batchRes?.error).toBeUndefined();
+      const batchPayload = JSON.parse(batchRes!.result.content[0].text);
+      expect(batchPayload.count).toBe(2);
+      expect(batchPayload.tickets.map((t: any) => t.meta.id)).toEqual([2, 3]);
+      expect(batchPayload.tickets[1].meta.status).toBe('Completed');
     });
   });
 });
