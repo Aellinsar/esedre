@@ -368,6 +368,38 @@ export class HttpStorageAdapter implements StorageAdapter {
     return { meta: data.meta, comments: [] };
   }
 
+  public async createTickets(inputs: CreateTicketInput[]): Promise<EsedreTicket[]> {
+    if (!Array.isArray(inputs) || inputs.length === 0) {
+      return [];
+    }
+    const prepared: CreateTicketInput[] = inputs.map((input) => {
+      const targetProject = input.projectCode || input.project || this.config.projectCode;
+      return {
+        ...input,
+        projectCode: targetProject,
+        ...(Array.isArray(input.commits)
+          ? {
+              commits: this.preResolveLocalCommits(
+                input.commits,
+                targetProject,
+                input.submittedBy,
+                input.branch
+              ) as Array<string | Partial<TicketCommitRef>>,
+            }
+          : {}),
+      };
+    });
+    const { data } = await this.request<{ tickets?: EsedreTicket[]; count?: number }>(
+      'POST',
+      '/api/planning/tickets',
+      { tickets: prepared }
+    );
+    if (Array.isArray(data?.tickets)) {
+      return data.tickets;
+    }
+    return [];
+  }
+
   public async updateTicket(
     id: number | string,
     updates: UpdateTicketInput,

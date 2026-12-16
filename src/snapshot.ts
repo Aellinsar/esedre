@@ -23,6 +23,76 @@ export interface GenerateSnapshotOptions {
   skipDiskWrite?: boolean;
 }
 
+export interface MilestoneWithProgress extends Milestone {
+  totalTickets: number;
+  completedTickets: number;
+  progressPercent: number;
+}
+
+/**
+ * Computes totalTickets, completedTickets, and progressPercent for each milestone
+ * across a ticket list in a single pass. Matches same-project unqualified refs
+ * ("1", "v1.0") and cross-project qualified refs ("Core:1", "Core:v1.0") case-insensitively
+ * without allowing unqualified IDs to collide across projects.
+ */
+export function attachMilestoneProgress(
+  milestones: Milestone[],
+  tickets: EsedreTicket[]
+): MilestoneWithProgress[] {
+  if (milestones.length === 0) return [];
+
+  const totals = new Array<number>(milestones.length).fill(0);
+  const completed = new Array<number>(milestones.length).fill(0);
+  const qualifiedKeyToIdx = new Map<string, number>();
+  const scopedKeyToIdx = new Map<string, number>();
+
+  for (let i = 0; i < milestones.length; i++) {
+    const m = milestones[i];
+    const mProj = (m.project || '').trim().toLowerCase();
+    const mId = String(m.id).trim().toLowerCase();
+    const mTitle = (m.title || '').trim().toLowerCase();
+    if (mProj) {
+      qualifiedKeyToIdx.set(`${mProj}:${mId}`, i);
+      if (mTitle) qualifiedKeyToIdx.set(`${mProj}:${mTitle}`, i);
+      scopedKeyToIdx.set(`${mProj}\0${mId}`, i);
+      if (mTitle) scopedKeyToIdx.set(`${mProj}\0${mTitle}`, i);
+    }
+  }
+
+  for (const t of tickets) {
+    const rawMs = t.meta?.milestone;
+    if (!rawMs || typeof rawMs !== 'string') continue;
+    const msLower = rawMs.trim().toLowerCase();
+    if (!msLower) continue;
+
+    let idx = qualifiedKeyToIdx.get(msLower);
+    if (idx === undefined) {
+      const tProj = (t.projectDescriptor?.code || t.meta.project || '').trim().toLowerCase();
+      if (tProj) {
+        idx = scopedKeyToIdx.get(`${tProj}\0${msLower}`);
+      }
+    }
+    if (idx === undefined) continue;
+
+    totals[idx]++;
+    if (t.meta.status === 'Completed' || (t.meta.status as string) === 'Complete') {
+      completed[idx]++;
+    }
+  }
+
+  return milestones.map((m, i) => {
+    const totalTickets = totals[i];
+    const completedTickets = completed[i];
+    const progressPercent = totalTickets > 0 ? Math.round((completedTickets / totalTickets) * 100) : 0;
+    return {
+      ...m,
+      totalTickets,
+      completedTickets,
+      progressPercent,
+    };
+  });
+}
+
 export function getConflictingWorkspaceProjectCode(
   outputDir: string,
   targetProjectCode: string

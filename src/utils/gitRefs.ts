@@ -247,6 +247,93 @@ export interface ResolvedGitCommitDetails {
   branch?: string;
 }
 
+export function detectCommitBranch(repoDir: string, sha: string): string | undefined {
+  if (!repoDir || !sha) return undefined;
+  const resolvedDir = path.resolve(repoDir);
+  if (!fs.existsSync(resolvedDir) || !findGitCommonDir(resolvedDir)) {
+    return undefined;
+  }
+
+  const runGitLines = (args: string[]): string[] => {
+    try {
+      const out = execFileSync('git', args, {
+        cwd: resolvedDir,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf-8',
+        timeout: 1500,
+        windowsHide: true,
+      });
+      return out
+        .replace(/\r\n/g, '\n')
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('('));
+    } catch {
+      return [];
+    }
+  };
+
+  const containingBranches = runGitLines([
+    'branch',
+    '--contains',
+    sha,
+    '--format=%(refname:short)',
+  ]);
+
+  if (containingBranches.length === 1) {
+    return containingBranches[0];
+  }
+
+  if (containingBranches.length > 1) {
+    const currentBranch = detectGitBranch(resolvedDir);
+    const pointingBranches = runGitLines([
+      'branch',
+      '--points-at',
+      sha,
+      '--format=%(refname:short)',
+    ]);
+    if (currentBranch && pointingBranches.includes(currentBranch)) {
+      return currentBranch;
+    }
+    if (pointingBranches.length === 1) {
+      return pointingBranches[0];
+    }
+    if (currentBranch && containingBranches.includes(currentBranch)) {
+      return currentBranch;
+    }
+    const nameRevLines = runGitLines([
+      'name-rev',
+      '--name-only',
+      '--no-undefined',
+      '--refs=refs/heads/*',
+      sha,
+    ]);
+    if (nameRevLines.length > 0) {
+      const candidate = nameRevLines[0].replace(/[~^].*$/, '').trim();
+      if (candidate && containingBranches.includes(candidate)) {
+        return candidate;
+      }
+    }
+    return containingBranches[0];
+  }
+
+  // Fallback for detached HEAD or remote-only commits
+  const remoteBranches = runGitLines([
+    'branch',
+    '-r',
+    '--contains',
+    sha,
+    '--format=%(refname:short)',
+  ])
+    .filter((b) => !b.endsWith('/HEAD'))
+    .map((b) => b.replace(/^origin\//, ''));
+  if (remoteBranches.length > 0) {
+    return remoteBranches[0];
+  }
+
+  return undefined;
+}
+
 export function resolveLocalCommitInfo(
   repoDir?: string,
   rev: string = 'HEAD'
@@ -274,7 +361,10 @@ export function resolveLocalCommitInfo(
     const cleanMsg = subjectRaw
       ? normalizeDashesAndMojibake(subjectRaw).trim().slice(0, 140)
       : undefined;
-    const branch = rev === 'HEAD' || rev === '@' ? detectGitBranch(resolvedDir) : undefined;
+    const branch =
+      rev === 'HEAD' || rev === '@'
+        ? detectGitBranch(resolvedDir) || detectCommitBranch(resolvedDir, sha)
+        : detectCommitBranch(resolvedDir, sha);
     return {
       sha,
       shortSha: shortSha || sha.slice(0, 7),
@@ -475,12 +565,13 @@ export function parseCommitRefInput(
           ? resolveLocalCommitInfo(options.repoDir, parsedCommitUrl.sha)
           : null;
       const finalSha = localMatch?.sha || parsedCommitUrl.sha;
+      const resolvedBranch = cleanBranchOpt || localMatch?.branch;
       return {
         sha: finalSha,
         shortSha: finalSha.slice(0, 7),
         url: buildCommitWebUrl(parsedCommitUrl.repoWebUrl, finalSha),
         ...(localMatch?.message ? { message: localMatch.message } : {}),
-        ...(cleanBranchOpt ? { branch: cleanBranchOpt } : {}),
+        ...(resolvedBranch ? { branch: resolvedBranch } : {}),
         ...(parsedCommitUrl.repo ? { repo: parsedCommitUrl.repo } : {}),
         addedAt: now,
         ...(cleanAuthor ? { addedBy: cleanAuthor } : {}),
@@ -529,12 +620,13 @@ export function parseCommitRefInput(
     const localInfo = resolveLocalCommitInfo(options.repoDir, inputSha);
     const finalSha = localInfo?.sha || inputSha;
     const repo = extractRepoSlug(effectiveRepoUrl);
+    const resolvedBranch = cleanBranchOpt || localInfo?.branch;
     return {
       sha: finalSha,
       shortSha: finalSha.slice(0, 7),
       ...(effectiveRepoUrl ? { url: buildCommitWebUrl(effectiveRepoUrl, finalSha) } : {}),
       ...(localInfo?.message ? { message: localInfo.message } : {}),
-      ...(cleanBranchOpt ? { branch: cleanBranchOpt } : {}),
+      ...(resolvedBranch ? { branch: resolvedBranch } : {}),
       ...(repo ? { repo } : {}),
       addedAt: now,
       ...(cleanAuthor ? { addedBy: cleanAuthor } : {}),

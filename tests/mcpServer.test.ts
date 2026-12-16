@@ -2296,6 +2296,151 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       const hitsWithoutCompleted = JSON.parse(listWithoutCompleted.result.content[0].text);
       expect(hitsWithoutCompleted).toHaveLength(0);
     });
+
+    it('includes totalTickets, completedTickets, and progressPercent in esedre_list_milestones without dumping tickets[] (Ticket #139)', async () => {
+      const m1Res = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1390,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_milestone',
+          arguments: { project: 'Conquest', title: 'Wave 1 Delivery', status: 'Active' },
+        },
+      });
+      const m1 = JSON.parse(m1Res.result.content[0].text);
+
+      const m2Res = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1391,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_milestone',
+          arguments: { project: 'Conquest', title: 'Empty Future Wave', status: 'Planned' },
+        },
+      });
+      const m2 = JSON.parse(m2Res.result.content[0].text);
+
+      await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1392,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            project: 'Conquest',
+            milestone: m1.title,
+            tickets: [
+              { title: 'Wave 1 Completed Task', status: 'Completed' },
+              { title: 'Wave 1 Open Task', status: 'Planned' },
+            ],
+          },
+        },
+      });
+
+      const listRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1393,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_list_milestones',
+          arguments: { project: 'Conquest' },
+        },
+      });
+      expect(listRes.error).toBeUndefined();
+      const milestones = JSON.parse(listRes.result.content[0].text);
+      const found1 = milestones.find((m: any) => m.id === m1.id);
+      const found2 = milestones.find((m: any) => m.id === m2.id);
+
+      expect(found1).toBeDefined();
+      expect(found1.totalTickets).toBe(2);
+      expect(found1.completedTickets).toBe(1);
+      expect(found1.progressPercent).toBe(50);
+      expect(found1.tickets).toBeUndefined();
+
+      expect(found2).toBeDefined();
+      expect(found2.totalTickets).toBe(0);
+      expect(found2.completedTickets).toBe(0);
+      expect(found2.progressPercent).toBe(0);
+      expect(found2.tickets).toBeUndefined();
+    });
+
+    it('creates sibling tickets atomically in deterministic order via esedre_create_ticket tickets[] with single snapshot refresh (Ticket #141)', async () => {
+      const batchRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1410,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            project: 'Conquest',
+            type: 'Feature',
+            priority: 'High',
+            author: 'BatchAgent',
+            tickets: [
+              { title: 'Batch Sibling One', summary: 'First sibling' },
+              { title: 'Batch Sibling Two', priority: 'Low', status: 'Completed', notes: 'Already done' },
+              { title: 'Batch Sibling Three', type: 'Bug' },
+            ],
+          },
+        },
+      });
+
+      expect(batchRes.error).toBeUndefined();
+      const payload = JSON.parse(batchRes.result.content[0].text);
+      expect(payload.count).toBe(3);
+      expect(payload.tickets).toHaveLength(3);
+      expect(payload.snapshotRefreshed).toBe(true);
+      expect(payload.refreshedProjects).toContain('Conquest');
+
+      const [t1, t2, t3] = payload.tickets;
+      expect(t1.meta.title).toBe('Batch Sibling One');
+      expect(t2.meta.title).toBe('Batch Sibling Two');
+      expect(t3.meta.title).toBe('Batch Sibling Three');
+      expect(t2.meta.id).toBe(t1.meta.id + 1);
+      expect(t3.meta.id).toBe(t2.meta.id + 1);
+
+      // Inherited defaults and per-item overrides
+      expect(t1.meta.priority).toBe('High');
+      expect(t1.meta.submittedBy).toBe('BatchAgent');
+      expect(t2.meta.priority).toBe('Low');
+      expect(t2.meta.status).toBe('Completed');
+      expect(t2.meta.completedAt).toBeDefined();
+      expect(t2.comments).toHaveLength(1);
+      expect(t3.meta.type).toBe('Bug');
+
+      // Atomic validation failure: second item has empty title -> zero tickets written
+      const beforeListRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 14110,
+        method: 'tools/call',
+        params: { name: 'esedre_list_tickets', arguments: { project: 'Conquest' } },
+      });
+      const beforeList = JSON.parse(beforeListRes.result.content[0].text);
+      const badBatchRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1411,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            project: 'Conquest',
+            tickets: [
+              { title: 'Should Not Be Written' },
+              { title: '   ' },
+            ],
+          },
+        },
+      });
+      expect(badBatchRes.error).toBeDefined();
+      const afterListRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 14112,
+        method: 'tools/call',
+        params: { name: 'esedre_list_tickets', arguments: { project: 'Conquest' } },
+      });
+      const afterList = JSON.parse(afterListRes.result.content[0].text);
+      expect(afterList).toHaveLength(beforeList.length);
+    });
   });
 });
 

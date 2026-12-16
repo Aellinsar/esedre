@@ -3648,13 +3648,15 @@ ${statusLine}${priorityLine}${milestoneLine}**Complexity**: ${effectiveComplexit
 ${body.trim()}\n`;
   }
 
-  public async createTicket(input: CreateTicketInput): Promise<EsedreTicket> {
-    const locations = this.resolveProjectLocations();
+  private resolveCreateTicketTargetAndValidate(
+    input: CreateTicketInput,
+    locations: ResolvedProjectLocation[]
+  ): { targetLoc: ResolvedProjectLocation; prelimLinkLocs: ResolvedProjectLocation[] } {
     if (locations.length === 0) {
       throw new Error('No projects registered in workspace. Please configure projects before creating tickets.');
     }
 
-    const requestedIdentifier = input.projectCode || input.projectId || this.config.projectCode;
+    const requestedIdentifier = input.projectCode || input.project || input.projectId || this.config.projectCode;
     let targetLoc: ResolvedProjectLocation | undefined;
 
     if (requestedIdentifier) {
@@ -3676,6 +3678,24 @@ ${body.trim()}\n`;
     }
 
     assertProjectCompatible(targetLoc.project, { operation: 'write' });
+
+    const cleanTitle = normalizeDashesAndMojibake(input.title || '').trim().slice(0, 48).trim();
+    if (!cleanTitle) {
+      throw new Error('Ticket title is required and cannot be empty.');
+    }
+    const rawTypeInput = input.type || input.category;
+    if (rawTypeInput) {
+      validateTicketType(String(rawTypeInput));
+    }
+    if (input.status !== undefined && String(input.status).trim() !== '') {
+      validateTicketStatus(String(input.status));
+    }
+    if (input.priority !== undefined && !isClearSentinel(input.priority)) {
+      const cleanPriority = normalizePriority(input.priority);
+      if (!cleanPriority) {
+        throw new Error(`Invalid priority "${input.priority}". Allowed values: Critical, High, Medium, Low`);
+      }
+    }
 
     const prelimLinkLocs: ResolvedProjectLocation[] = [];
     if (Array.isArray(input.links) && input.links.length > 0) {
@@ -3700,8 +3720,50 @@ ${body.trim()}\n`;
       }
     }
 
-    const chosenTargetLoc = targetLoc;
-    return this.withLocationsLock([chosenTargetLoc, ...prelimLinkLocs], async () => {
+    return { targetLoc, prelimLinkLocs };
+  }
+
+  public async createTickets(inputs: CreateTicketInput[]): Promise<EsedreTicket[]> {
+    if (!Array.isArray(inputs) || inputs.length === 0) {
+      return [];
+    }
+    if (inputs.length === 1) {
+      return [await this.createTicket(inputs[0])];
+    }
+
+    const locations = this.resolveProjectLocations();
+    const resolvedItems: Array<{ input: CreateTicketInput; targetLoc: ResolvedProjectLocation }> = [];
+    const lockLocs: ResolvedProjectLocation[] = [];
+
+    for (const item of inputs) {
+      const { targetLoc, prelimLinkLocs } = this.resolveCreateTicketTargetAndValidate(item, locations);
+      resolvedItems.push({ input: item, targetLoc });
+      lockLocs.push(targetLoc, ...prelimLinkLocs);
+    }
+
+    return this.withLocationsLock(lockLocs, async () => {
+      const createdTickets: EsedreTicket[] = [];
+      for (const { input, targetLoc } of resolvedItems) {
+        const created = await this.createTicketLocked(input, targetLoc);
+        createdTickets.push(created);
+      }
+      return createdTickets;
+    });
+  }
+
+  public async createTicket(input: CreateTicketInput): Promise<EsedreTicket> {
+    const locations = this.resolveProjectLocations();
+    const { targetLoc, prelimLinkLocs } = this.resolveCreateTicketTargetAndValidate(input, locations);
+
+    return this.withLocationsLock([targetLoc, ...prelimLinkLocs], async () => {
+      return this.createTicketLocked(input, targetLoc);
+    });
+  }
+
+  private async createTicketLocked(
+    input: CreateTicketInput,
+    chosenTargetLoc: ResolvedProjectLocation
+  ): Promise<EsedreTicket> {
       if (!fs.existsSync(chosenTargetLoc.ticketsDir)) {
         fs.mkdirSync(chosenTargetLoc.ticketsDir, { recursive: true });
       }
@@ -4002,7 +4064,6 @@ ${cleanSummary || 'Summary to be defined.'}
       });
     }
     return created!;
-    });
   }
 
   public async updateTicket(id: number | string, updates: UpdateTicketInput, lastHash?: string): Promise<EsedreTicket> {
@@ -4260,6 +4321,10 @@ ${cleanSummary || 'Summary to be defined.'}
         ) {
           nextCommits = [];
         } else if (Array.isArray(updates.commits) && updates.commits.length > 0) {
+          const explicitCommitBranch =
+            'branch' in updates && updates.branch !== undefined && !isClearSentinel(updates.branch)
+              ? updatedMeta.branch
+              : undefined;
           const parsedCommits = updates.commits
             .filter((c) => c !== undefined && c !== null && !isClearSentinel(c))
             .map((c) =>
@@ -4267,7 +4332,7 @@ ${cleanSummary || 'Summary to be defined.'}
                 repoUrl: repoCtx.repoUrl,
                 repoDir: repoCtx.repoDir,
                 author: effectiveAuthor,
-                branch: updatedMeta.branch,
+                branch: explicitCommitBranch,
                 now,
               })
             );

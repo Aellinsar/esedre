@@ -261,6 +261,7 @@ export const HISTORIC_SKILL_HASHES: string[] = [
   'f85188ccf5600d0ecc59c51406a34c7ac54a165f',
   'c63e3a0925ecd62e7cc6239a20e3f0441d9c98f1',
   '927dbed0a657200ca5f5103862af85b8c0dbbf21',
+  '8d5b7c4b01d5a72421c243f136ca09ee46f1d039',
 ];
 
 
@@ -297,7 +298,7 @@ When Esedre MCP is active in your agent session (\`.agents/mcp.json\` or \`.agen
 | \`esedre_get_ticket\` | Full specification, summary, comments, links, lease, \`hasPlan\`, revision & sha1 (omits \`planMarkdown\` and \`detail.raw\` by default; use \`esedre_get_plan\` or \`includePlan: true\` for plans, and \`detail.hasUnparsedMarkdown: true\` hints code blocks/tables) | \`ticketId\` (numeric e.g. \`12\` or compound e.g. \`Core-12\`), \`project\`, \`includePlan\`, \`includeRaw\` |
 | \`esedre_get_plan\` | Read active implementation plan markdown (preferred tool when inspecting a ticket plan) | \`ticketId\` (numeric or compound), \`project\` |
 | \`esedre_save_plan\` | Save implementation plan markdown with OCC | \`ticketId\`, \`planMarkdown\`/\`plan\`/\`content\`, \`lastHash\` |
-| \`esedre_create_ticket\` | Mint a new ticket with auto sequential ID (supports retro-ticketing \`status\` and initial \`comment\`/\`notes\` at revision 1; returns \`hasPlan\`; omits \`planMarkdown\` echo unless \`includePlan\`/\`includeContent: true\`) | \`title\` (max 48 chars), \`type\`, \`project\`, \`status\`, \`priority\`, \`milestone\`, \`featureFlag\`, \`effort\`, \`summary\`, \`detail\`, \`plan\`, \`comment\`/\`notes\`, \`branch\`, \`commit\`/\`commits\`, \`pr\`/\`prs\`, \`links\` (\`[{ relation, targetTicketId }]\`), \`includePlan\`, \`includeContent\`, \`includeRaw\` |
+| \`esedre_create_ticket\` | Mint one or more tickets with auto sequential IDs (supports \`tickets[]\` atomic batch mode with single snapshot refresh, retro-ticketing \`status\`, and initial \`comment\`/\`notes\` at revision 1; omits \`planMarkdown\` echo unless \`includePlan\`/\`includeContent: true\`) | \`title\` (max 48 chars) or \`tickets[]\`, \`type\`, \`project\`, \`status\`, \`priority\`, \`milestone\`, \`featureFlag\`, \`effort\`, \`summary\`, \`detail\`, \`plan\`, \`comment\`/\`notes\`, \`branch\`, \`commit\`/\`commits\`, \`pr\`/\`prs\`, \`links\` (\`[{ relation, targetTicketId }]\`), \`includePlan\`, \`includeContent\`, \`includeRaw\` |
 | \`esedre_update_ticket\` | Update ticket attributes & Git provenance with OCC (supports inline \`comment\`/\`notes\` & \`links\`; omits \`planMarkdown\` and unchanged \`detail\`/\`comments\` by default unless \`includeContent: true\`) | \`ticketId\`, \`status\`, \`type\`, \`priority\`, \`milestone\`, \`title\`, \`summary\`, \`detail\`, \`detailMarkdown\`, \`plan\`, \`branch\`, \`commit\`/\`commits\`, \`unlinkCommit\`, \`pr\`/\`prs\`, \`unlinkPr\`, \`comment\`, \`links\`, \`complexity\`, \`effort\`, \`inDevelopment\`, \`featureFlag\`, \`lastHash\`, \`includePlan\`, \`includeDetails\`, \`includeContent\`, \`includeRaw\` |
 | \`esedre_claim_ticket\` | Claim an ephemeral TTL lease on a ticket (\`In Development\`, returns updated \`sha1\` & \`revision\` and preserves OCC \`lastHash\` continuity) | \`ticketId\`, \`holder\`/\`workerId\`, \`agentType\`/\`system\`, \`ttlMinutes\`, \`branch\`, \`force\` |
 | \`esedre_renew_lease\` | Extend an active ticket lease TTL | \`ticketId\`, \`holder\`/\`workerId\`, \`system\`, \`ttlMinutes\` |
@@ -306,7 +307,7 @@ When Esedre MCP is active in your agent session (\`.agents/mcp.json\` or \`.agen
 | \`esedre_link_ticket\` | Establish bi-directional ticket relationship(s) | \`sourceTicketId\`/\`id\`, \`relation\` (\`relates-to\` \\| \`blocks\` \\| \`parent-of\` \\| \`duplicates\`), \`targetTicketId\`/\`targetTicketIds\`, \`author\` |
 | \`esedre_unlink_ticket\` | Remove bi-directional ticket relationship(s) | \`sourceTicketId\`/\`id\`, \`targetTicketId\`/\`targetTicketIds\`, \`relation\` |
 | \`esedre_move_ticket\` | Move ticket(s) to another project (clones spec/plan/notes/attachments & migrates links; marks original \`Rejected\` & unlinks source milestone) | \`ticketId\`/\`ticketIds\`, \`targetProject\`/\`to\`, \`linkOriginal\` (default \`true\`), \`milestoneMode\` (\`clone\` \\| \`select\` \\| \`keep\` \\| \`clear\`), \`milestone\`, \`force\` |
-| \`esedre_list_milestones\` | List project milestones and deliverables progress | \`project\` |
+| \`esedre_list_milestones\` | List project milestones and deliverables progress (\`totalTickets\`, \`completedTickets\`, \`progressPercent\`) | \`project\` |
 | \`esedre_get_milestone\` | Get milestone specs, umbrella flag, and compact member tickets | \`milestoneId\` (numeric or title), \`project\`, \`includeDetails\`, \`includePlan\`, \`includeRaw\` |
 | \`esedre_create_milestone\` | Create a project milestone with optional umbrella flag | \`title\`, \`project\`, \`featureFlag\`, \`status\`, \`targetDate\`, \`description\` |
 | \`esedre_update_milestone\` | Update milestone status, umbrella flag, or title | \`milestoneId\`, \`project\`, \`title\`, \`featureFlag\`, \`status\`, \`targetDate\`, \`description\` |

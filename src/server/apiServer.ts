@@ -13,7 +13,7 @@ import {
   resolveConfiguredCorsOrigins,
   updateGlobalGitSyncConfig,
 } from '../config.js';
-import { CURRENT_ESEDRE_VERSION, GitSyncStatusReport, ProjectSyncMode } from '../types.js';
+import { CURRENT_ESEDRE_VERSION, EsedreTicket, GitSyncStatusReport, ProjectSyncMode } from '../types.js';
 import { CURRENT_DATA_VERSION } from '../migrations/index.js';
 import { globalGitSyncCoordinator, getGitSyncStatusReport, normalizeRealPath } from '../sync/gitSync.js';
 import { evaluateApiRequestSecurity } from './originSecurity.js';
@@ -774,6 +774,28 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
 
         if (pathname === '/api/planning/tickets') {
           invalidateApiCache();
+          const batchInputs = Array.isArray(body)
+            ? body
+            : Array.isArray(body?.tickets)
+              ? body.tickets
+              : null;
+          if (batchInputs) {
+            if (batchInputs.length === 0) {
+              sendJson(res, 400, { error: 'tickets array must contain at least one ticket.' });
+              return true;
+            }
+            let createdList: EsedreTicket[];
+            if (reqStorage.createTickets) {
+              createdList = await reqStorage.createTickets(batchInputs);
+            } else {
+              createdList = [];
+              for (const item of batchInputs) {
+                createdList.push(await reqStorage.createTicket(item));
+              }
+            }
+            sendJson(res, 201, { count: createdList.length, tickets: createdList });
+            return true;
+          }
           const created = await reqStorage.createTicket(body);
           sendJson(res, 201, { ticketId: String(created.meta.id), meta: created.meta, ticket: created });
           return true;

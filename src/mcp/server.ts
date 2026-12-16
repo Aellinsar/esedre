@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { StorageAdapter } from '../storage/adapter.js';
+import { StorageAdapter, CreateTicketInput } from '../storage/adapter.js';
 import { EsedreTicket, TicketDetail, TicketLease, TicketType, TicketCategory, TicketStatus, TicketPriority, ProjectDescriptor, EsedreConflictError, EsedreLeaseConflictError, CURRENT_ESEDRE_VERSION, isTerminalTicketStatus } from '../types.js';
 import { EsedreVersionError } from '../migrations/index.js';
 import { resolveWorkerIdentity, isPathInside, isWorkspaceOrGitDir } from '../utils/identity.js';
-import { generateProjectSnapshot, getConflictingWorkspaceProjectCode, ProjectSnapshot } from '../snapshot.js';
+import { attachMilestoneProgress, generateProjectSnapshot, getConflictingWorkspaceProjectCode, ProjectSnapshot } from '../snapshot.js';
 import { findEsedreConfig, readGlobalConfig, expandHome, EsedreConfig, resolveRemoteHost, isSelfContainedLocalWorkspace, isProjectAuthorized } from '../config.js';
 import { SecurityFilter } from '../securityFilter.js';
 import { HttpStorageAdapter } from '../storage/http.js';
@@ -991,11 +991,60 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_create_ticket',
-        description: 'Create a new roadmap ticket in Esedre with optional implementation plan.',
+        description: 'Create one or more roadmap tickets in Esedre with optional implementation plans. Pass title for a single ticket, or pass tickets[] for atomic batch creation with deterministic sequential ID ordering and a single snapshot refresh.',
         inputSchema: {
           type: 'object',
           properties: {
-            title: { type: 'string', description: 'Ticket title (max 48 characters)' },
+            title: { type: 'string', description: 'Ticket title (max 48 characters). Required for single-ticket creation when tickets[] is not provided.' },
+            tickets: {
+              type: 'array',
+              description: 'Optional batch array of ticket objects to create atomically in input order with deterministic sequential IDs and a single snapshot refresh. Top-level project, milestone, featureFlag, type, priority, complexity, effort, status, branch, and author act as defaults for items that omit them.',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string', description: 'Ticket title (max 48 characters)' },
+                  project: { type: 'string', description: 'Target project code (defaults to top-level project)' },
+                  type: { type: 'string', enum: ['Feature', 'Platform', 'Tools', 'Idea', 'Bug'] },
+                  category: { type: 'string', enum: ['Feature', 'Platform', 'Tools', 'Idea', 'Bug'] },
+                  priority: { type: 'string', enum: ['Critical', 'High', 'Medium', 'Low'] },
+                  complexity: { type: 'string' },
+                  effort: { type: 'string' },
+                  summary: { type: 'string' },
+                  detail: { type: 'string' },
+                  detailMarkdown: { type: 'string' },
+                  plan: { type: 'string' },
+                  planMarkdown: { type: 'string' },
+                  milestone: { type: 'string' },
+                  featureFlag: { type: 'string' },
+                  status: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'] },
+                  inDevelopment: { type: 'boolean' },
+                  comment: { type: 'string' },
+                  notes: { type: 'string' },
+                  branch: { type: 'string' },
+                  commit: { type: ['string', 'object'] },
+                  commits: { type: 'array', items: { type: ['string', 'object'] } },
+                  pr: { type: ['number', 'integer', 'string', 'object'] },
+                  prs: { type: 'array', items: { type: ['number', 'integer', 'string', 'object'] } },
+                  author: { type: 'string' },
+                  links: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        relation: {
+                          type: 'string',
+                          enum: ['relates-to', 'blocks', 'blocked-by', 'parent-of', 'child-of', 'duplicates', 'duplicated-by'],
+                        },
+                        targetTicketId: { type: ['number', 'integer', 'string'] },
+                        targetId: { type: ['number', 'integer', 'string'] },
+                      },
+                      required: ['relation'],
+                    },
+                  },
+                },
+                required: ['title'],
+              },
+            },
             project: { type: 'string', description: 'Target project code (e.g. CORE, WEB, DOCS)' },
             type: { type: 'string', enum: ['Feature', 'Platform', 'Tools', 'Idea', 'Bug'], description: 'Ticket type' },
             category: { type: 'string', enum: ['Feature', 'Platform', 'Tools', 'Idea', 'Bug'], description: 'Ticket category' },
@@ -1056,7 +1105,6 @@ export class EsedreMcpServer {
             includeContent: { type: 'boolean', description: 'When true, echoes full detail and planMarkdown in the response (default: false)' },
             includeRaw: { type: 'boolean', description: 'When true, includes raw unparsed markdown in ticket.detail.raw (default: false)' },
           },
-          required: ['title'],
         },
       },
       {
@@ -1195,7 +1243,7 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_list_milestones',
-        description: 'List roadmap milestones with optional project filter.',
+        description: 'List roadmap milestones and deliverables progress (totalTickets, completedTickets, progressPercent) with optional project filter.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -2080,53 +2128,99 @@ export class EsedreMcpServer {
         };
       }
 
-      case 'create_ticket': {
-        const initialLinks = Array.isArray(args.links)
-          ? args.links.map((l: any) => ({
-              relation: String(l.relation || 'relates-to').toLowerCase().replace(/_/g, '-') as any,
-              targetTicketId: l.targetTicketId ?? l.targetId,
-              targetId: l.targetId ?? l.targetTicketId,
-            }))
-          : undefined;
-        const createCommits = [
-          ...(Array.isArray(args.commits) ? args.commits : args.commits !== undefined && args.commits !== null ? [args.commits] : []),
-          ...(Array.isArray(args.commit) ? args.commit : args.commit !== undefined && args.commit !== null ? [args.commit] : []),
-        ];
-        const createPrs = [
-          ...(Array.isArray(args.prs) ? args.prs : args.prs !== undefined && args.prs !== null ? [args.prs] : []),
-          ...(Array.isArray(args.pr) ? args.pr : args.pr !== undefined && args.pr !== null ? [args.pr] : []),
-          ...(Array.isArray(args.pullRequest)
-            ? args.pullRequest
-            : args.pullRequest !== undefined && args.pullRequest !== null
-              ? [args.pullRequest]
-              : []),
-        ];
-        const type = (args.type || args.category || 'Feature') as TicketType;
-        const created = await this.storage.createTicket({
-          title: args.title,
-          type,
-          category: type,
-          priority: args.priority,
-          projectCode: args.project,
-          complexity: args.complexity,
-          estimatedEffort: args.effort,
-          summary: args.summary,
-          detail: args.detail || args.detailMarkdown,
-          detailMarkdown: args.detailMarkdown || args.detail,
-          plan: args.plan || args.planMarkdown,
-          planMarkdown: args.planMarkdown || args.plan,
-          milestone: args.milestone,
-          featureFlag: args.featureFlag,
-          ...(args.status !== undefined ? { status: args.status } : {}),
-          ...(args.inDevelopment !== undefined ? { inDevelopment: Boolean(args.inDevelopment) } : {}),
-          ...(args.branch !== undefined ? { branch: args.branch } : {}),
-          ...(createCommits.length > 0 ? { commits: createCommits } : {}),
-          ...(createPrs.length > 0 ? { prs: createPrs } : {}),
-          ...(args.comment !== undefined ? { comment: args.comment } : {}),
-          ...(args.notes !== undefined ? { notes: args.notes } : {}),
-          submittedBy: args.author || 'Agent',
-          links: initialLinks,
-        });
+      case 'create_ticket':
+      case 'create_tickets': {
+        const buildCreateInput = (item: any, defaults?: any): CreateTicketInput => {
+          const initialLinks = Array.isArray(item.links)
+            ? item.links.map((l: any) => ({
+                relation: String(l.relation || 'relates-to').toLowerCase().replace(/_/g, '-') as any,
+                targetTicketId: l.targetTicketId ?? l.targetId,
+                targetId: l.targetId ?? l.targetTicketId,
+              }))
+            : undefined;
+          const createCommits = [
+            ...(Array.isArray(item.commits) ? item.commits : item.commits !== undefined && item.commits !== null ? [item.commits] : []),
+            ...(Array.isArray(item.commit) ? item.commit : item.commit !== undefined && item.commit !== null ? [item.commit] : []),
+          ];
+          const createPrs = [
+            ...(Array.isArray(item.prs) ? item.prs : item.prs !== undefined && item.prs !== null ? [item.prs] : []),
+            ...(Array.isArray(item.pr) ? item.pr : item.pr !== undefined && item.pr !== null ? [item.pr] : []),
+            ...(Array.isArray(item.pullRequest)
+              ? item.pullRequest
+              : item.pullRequest !== undefined && item.pullRequest !== null
+                ? [item.pullRequest]
+                : []),
+          ];
+          const type = (item.type || item.category || defaults?.type || defaults?.category || 'Feature') as TicketType;
+          const resolvedStatus = item.status !== undefined ? item.status : defaults?.status;
+          const resolvedInDev = item.inDevelopment !== undefined ? item.inDevelopment : defaults?.inDevelopment;
+          const resolvedBranch = item.branch !== undefined ? item.branch : defaults?.branch;
+          return {
+            title: item.title,
+            type,
+            category: type,
+            priority: item.priority ?? defaults?.priority,
+            projectCode: item.project ?? item.projectCode ?? defaults?.project ?? defaults?.projectCode,
+            complexity: item.complexity ?? defaults?.complexity,
+            estimatedEffort: item.effort ?? item.estimatedEffort ?? defaults?.effort ?? defaults?.estimatedEffort,
+            summary: item.summary,
+            detail: item.detail || item.detailMarkdown,
+            detailMarkdown: item.detailMarkdown || item.detail,
+            plan: item.plan || item.planMarkdown,
+            planMarkdown: item.planMarkdown || item.plan,
+            milestone: item.milestone ?? defaults?.milestone,
+            featureFlag: item.featureFlag ?? defaults?.featureFlag,
+            ...(resolvedStatus !== undefined ? { status: resolvedStatus } : {}),
+            ...(resolvedInDev !== undefined ? { inDevelopment: Boolean(resolvedInDev) } : {}),
+            ...(resolvedBranch !== undefined ? { branch: resolvedBranch } : {}),
+            ...(createCommits.length > 0 ? { commits: createCommits } : {}),
+            ...(createPrs.length > 0 ? { prs: createPrs } : {}),
+            ...(item.comment !== undefined ? { comment: item.comment } : {}),
+            ...(item.notes !== undefined ? { notes: item.notes } : {}),
+            submittedBy: item.author || defaults?.author || 'Agent',
+            links: initialLinks,
+          };
+        };
+
+        if (Array.isArray(args.tickets)) {
+          if (args.tickets.length === 0) {
+            throw new Error('tickets array must contain at least one ticket');
+          }
+          const batchInputs = args.tickets.map((item: any) => buildCreateInput(item || {}, args));
+          let createdList: EsedreTicket[];
+          if (this.storage.createTickets) {
+            createdList = await this.storage.createTickets(batchInputs);
+          } else {
+            createdList = [];
+            for (const input of batchInputs) {
+              createdList.push(await this.storage.createTicket(input));
+            }
+          }
+          const affectedProjects: Array<string | undefined | null> = [];
+          for (const created of createdList) {
+            affectedProjects.push(created.projectDescriptor?.code || created.meta.project || args.project);
+            for (const lnk of created.meta.links || []) {
+              affectedProjects.push(lnk.targetProject);
+            }
+          }
+          const snapStatus = await this.refreshProjectSnapshots(affectedProjects);
+
+          return {
+            count: createdList.length,
+            tickets: createdList.map((created) =>
+              this.formatMcpTicketResponse(created, {
+                includeRaw: args.includeRaw,
+                includePlan: args.includePlan,
+                includeContent: args.includeContent,
+                mode: 'create',
+              })
+            ),
+            snapshotRefreshed: snapStatus.snapshotRefreshed,
+            refreshedProjects: snapStatus.refreshedProjects,
+          };
+        }
+
+        const created = await this.storage.createTicket(buildCreateInput(args));
         const pCode = created.projectDescriptor?.code || created.meta.project || args.project;
         const linkedProjects = (created.meta.links || []).map((l) => l.targetProject);
         const snapStatus = await this.refreshProjectSnapshots([pCode, ...linkedProjects]);
@@ -2401,11 +2495,18 @@ export class EsedreMcpServer {
 
       case 'list_milestones': {
         const milestones = await this.storage.listMilestones(args.project);
+        const enrichedMilestones =
+          milestones.length > 0
+            ? attachMilestoneProgress(
+                milestones,
+                await this.storage.listTickets({ project: 'all' })
+              )
+            : [];
         await this.ensureProjectSnapshotsIfMissing([
           args.project,
           ...milestones.map((m) => m.project),
         ]);
-        return milestones;
+        return enrichedMilestones;
       }
 
       case 'get_milestone': {
