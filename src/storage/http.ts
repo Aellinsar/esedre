@@ -884,12 +884,19 @@ export class HttpStorageAdapter implements StorageAdapter {
   public async renewLease(input: RenewLeaseInput): Promise<TicketLease> {
     const effectiveProject = input.project || this.config.projectCode;
     const qualified = this.qualifyTicketId(input.ticketId, effectiveProject);
-    const identity = this.resolveClientIdentity({ holder: input.holder, project: effectiveProject });
+    const identity = this.resolveClientIdentity({
+      holder: input.holder,
+      hostname: input.hostname,
+      sessionId: input.sessionId,
+      project: effectiveProject,
+    });
     const { data } = await this.request<{ lease: TicketLease }>('POST', '/api/planning/leases/renew', {
       ...input,
       ticketId: qualified,
       project: effectiveProject,
       holder: input.holder || identity.holder,
+      hostname: identity.hostname,
+      ...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
     });
     return data.lease;
   }
@@ -899,7 +906,12 @@ export class HttpStorageAdapter implements StorageAdapter {
   ): Promise<{ released: boolean; ticketKey: string; previousLease?: TicketLease }> {
     const effectiveProject = input.project || this.config.projectCode;
     const qualified = this.qualifyTicketId(input.ticketId, effectiveProject);
-    const identity = this.resolveClientIdentity({ holder: input.holder, project: effectiveProject });
+    const identity = this.resolveClientIdentity({
+      holder: input.holder,
+      hostname: input.hostname,
+      sessionId: input.sessionId,
+      project: effectiveProject,
+    });
     const { data } = await this.request<{
       released: boolean;
       ticketKey: string;
@@ -909,6 +921,8 @@ export class HttpStorageAdapter implements StorageAdapter {
       ticketId: qualified,
       project: effectiveProject,
       holder: input.holder || identity.holder,
+      hostname: identity.hostname,
+      ...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
     });
     return {
       released: Boolean(data?.released),

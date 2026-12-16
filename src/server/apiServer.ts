@@ -1196,7 +1196,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
 
         if (pathname === '/api/planning/leases/renew') {
           invalidateApiCache();
-          const { ticketId, holder, ttlMinutes, force, project } = body;
+          const { ticketId, holder, hostname, sessionId, ttlMinutes, force, project } = body;
           if (!ticketId) {
             sendJson(res, 400, { error: 'ticketId is required.' });
             return true;
@@ -1204,6 +1204,8 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           const lease = await reqStorage.renewLease({
             ticketId,
             holder,
+            hostname,
+            sessionId,
             ttlMinutes,
             force: Boolean(force),
             project,
@@ -1217,6 +1219,8 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           const {
             ticketId,
             holder,
+            hostname,
+            sessionId,
             force,
             project,
             finalStatus,
@@ -1240,6 +1244,8 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           const result = await reqStorage.releaseTicket({
             ticketId,
             holder,
+            hostname,
+            sessionId,
             force: Boolean(force),
             project,
           });

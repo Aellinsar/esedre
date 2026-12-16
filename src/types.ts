@@ -315,6 +315,8 @@ export interface ClaimLeaseInput {
 export interface RenewLeaseInput {
   ticketId: number | string;
   holder?: string;
+  hostname?: string;
+  sessionId?: string;
   ttlMinutes?: number;
   force?: boolean;
   project?: string;
@@ -323,6 +325,8 @@ export interface RenewLeaseInput {
 export interface ReleaseLeaseInput {
   ticketId: number | string;
   holder?: string;
+  hostname?: string;
+  sessionId?: string;
   force?: boolean;
   project?: string;
 }

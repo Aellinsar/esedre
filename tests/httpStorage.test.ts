@@ -418,6 +418,51 @@ describe('Remote Server Host, HttpStorageAdapter & 5-Tier Resolution (Esedre-51)
       });
       expect(released.released).toBe(true);
 
+      // 7b. Same-host sessionId relay handover over HTTP API (Esedre-142)
+      const relaySession = '69d7d780-f7da-4f7b-be46-3512406d1db2';
+      await storage.claimTicket({
+        ticketId: 'Esedre-1',
+        holder: 'agy-relay-69d7d780',
+        hostname: 'Eris-2003UB313',
+        sessionId: relaySession,
+        ttlMinutes: 60,
+      });
+      await expect(
+        storage.claimTicket({
+          ticketId: 'Esedre-1',
+          holder: 'remote-relay-worker',
+          hostname: 'Quaoar-2002LM60',
+          sessionId: relaySession,
+        })
+      ).rejects.toThrow(EsedreLeaseConflictError);
+
+      const adoptedOverHttp = await storage.claimTicket({
+        ticketId: 'Esedre-1',
+        holder: 'antigravity-esedre-1',
+        hostname: 'Eris-2003UB313',
+        sessionId: relaySession,
+        ttlMinutes: 120,
+      });
+      expect(adoptedOverHttp.renewed).toBe(true);
+      expect(adoptedOverHttp.lease.holder).toBe('antigravity-esedre-1');
+
+      const renewedOverHttp = await storage.renewLease({
+        ticketId: 'Esedre-1',
+        holder: 'antigravity-esedre-1-hb',
+        hostname: 'Eris-2003UB313',
+        sessionId: relaySession,
+        ttlMinutes: 90,
+      });
+      expect(renewedOverHttp.holder).toBe('antigravity-esedre-1-hb');
+
+      const releasedOverHttp = await storage.releaseTicket({
+        ticketId: 'Esedre-1',
+        holder: 'antigravity-esedre-1-done',
+        hostname: 'Eris-2003UB313',
+        sessionId: relaySession,
+      });
+      expect(releasedOverHttp.released).toBe(true);
+
       // 8. Unlink and delete milestone
       await storage.removeTicketLinks!('Esedre-1', ['Profe-1']);
       const afterUnlink = await storage.getTicket('Esedre-1');

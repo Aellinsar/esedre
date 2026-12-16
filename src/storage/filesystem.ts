@@ -62,7 +62,7 @@ import {
   assertProjectCompatible,
   getProjectSchemaVersion,
 } from '../migrations/index.js';
-import { resolveWorkerIdentity, isPathInside, isWorkspaceOrGitDir } from '../utils/identity.js';
+import { resolveWorkerIdentity, isPathInside, isWorkspaceOrGitDir, isMatchingLeaseOwner } from '../utils/identity.js';
 import {
   normalizeRepoWebUrl,
   detectGitRepoWebUrl,
@@ -5459,11 +5459,15 @@ ${cleanSummary || 'Summary to be defined.'}
       let overridden = false;
 
       if (existingLease) {
-        const isSameHolder = existingLease.holder.toLowerCase() === identity.holder.toLowerCase();
-        if (!isSameHolder && !input.force) {
+        const isSameOwner = isMatchingLeaseOwner(existingLease, {
+          holder: identity.holder,
+          hostname: identity.hostname,
+          sessionId: identity.sessionId,
+        });
+        if (!isSameOwner && !input.force) {
           throw new EsedreLeaseConflictError(resolved.key, existingLease);
         }
-        if (isSameHolder) {
+        if (isSameOwner) {
           renewed = true;
         } else {
           overridden = true;
@@ -5474,12 +5478,13 @@ ${cleanSummary || 'Summary to be defined.'}
       const nowIso = now.toISOString();
       const expiresIso = new Date(now.getTime() + ttlMinutes * 60 * 1000).toISOString();
 
+      const effectiveAgentType = identity.agentType || (renewed ? existingLease?.agentType : undefined);
       const lease: TicketLease = {
         ticketId: resolved.id,
         ticketKey: resolved.key,
         project: resolved.project,
         holder: normalizeDashesAndMojibake(identity.holder),
-        ...(identity.agentType ? { agentType: normalizeDashesAndMojibake(identity.agentType) } : {}),
+        ...(effectiveAgentType ? { agentType: normalizeDashesAndMojibake(effectiveAgentType) } : {}),
         ...(identity.hostname ? { hostname: normalizeDashesAndMojibake(identity.hostname) } : {}),
         ...(identity.sessionId ? { sessionId: normalizeDashesAndMojibake(identity.sessionId) } : {}),
         ...(identity.branch ? { branch: normalizeDashesAndMojibake(identity.branch) } : {}),
@@ -5542,9 +5547,15 @@ ${cleanSummary || 'Summary to be defined.'}
         throw new Error(`Ticket ${resolved.key} does not have an active lease to renew.`);
       }
 
-      if (input.holder && !input.force) {
-        const requestedHolder = input.holder.trim().toLowerCase();
-        if (existingLease.holder.toLowerCase() !== requestedHolder) {
+      const hasOwnershipClaim = Boolean(input.holder?.trim() || input.sessionId?.trim());
+      if (hasOwnershipClaim && !input.force) {
+        const callerHostname = input.hostname?.trim() || os.hostname() || 'local-host';
+        const isSameOwner = isMatchingLeaseOwner(existingLease, {
+          holder: input.holder,
+          hostname: callerHostname,
+          sessionId: input.sessionId,
+        });
+        if (!isSameOwner) {
           throw new EsedreLeaseConflictError(resolved.key, existingLease);
         }
       }
@@ -5557,7 +5568,7 @@ ${cleanSummary || 'Summary to be defined.'}
       const now = new Date();
       const updatedLease: TicketLease = {
         ...existingLease,
-        ...(input.holder ? { holder: normalizeDashesAndMojibake(input.holder.trim()) } : {}),
+        ...(input.holder?.trim() ? { holder: normalizeDashesAndMojibake(input.holder.trim()) } : {}),
         renewedAt: now.toISOString(),
         expiresAt: new Date(now.getTime() + ttlMinutes * 60 * 1000).toISOString(),
         ttlMinutes,
@@ -5584,9 +5595,15 @@ ${cleanSummary || 'Summary to be defined.'}
         return { released: false, ticketKey: resolved.key };
       }
 
-      if (input.holder && !input.force) {
-        const requestedHolder = input.holder.trim().toLowerCase();
-        if (existingLease.holder.toLowerCase() !== requestedHolder) {
+      const hasOwnershipClaim = Boolean(input.holder?.trim() || input.sessionId?.trim());
+      if (hasOwnershipClaim && !input.force) {
+        const callerHostname = input.hostname?.trim() || os.hostname() || 'local-host';
+        const isSameOwner = isMatchingLeaseOwner(existingLease, {
+          holder: input.holder,
+          hostname: callerHostname,
+          sessionId: input.sessionId,
+        });
+        if (!isSameOwner) {
           throw new EsedreLeaseConflictError(resolved.key, existingLease);
         }
       }

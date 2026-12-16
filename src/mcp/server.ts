@@ -1371,14 +1371,15 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_renew_lease',
-        description: 'Renew (heartbeat) an active ticket lease to extend its expiration timestamp.',
+        description: 'Renew (heartbeat) an active ticket lease to extend its expiration timestamp. Recognizes matching holder or matching non-empty sessionId on the same hostname for relay handover.',
         inputSchema: {
           type: 'object',
           properties: {
             ticketId: { type: ['number', 'integer', 'string'], description: 'Ticket ID or prefixed key' },
             id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: ticket ID or prefixed key' },
-            holder: { type: 'string', description: 'Holder identity verifying lease ownership' },
+            holder: { type: 'string', description: 'Holder identity verifying lease ownership (or adopting holder on matching same-host sessionId)' },
             workerId: { type: 'string', description: 'Alias for holder: worker identity verifying lease ownership' },
+            sessionId: { type: 'string', description: 'Optional conversation or session identifier for same-host relay lease ownership matching' },
             system: { type: 'string', description: 'Optional system or agent runtime identifier' },
             ttlMinutes: { type: 'number', description: 'New TTL in minutes from now (default: 60)' },
             force: { type: 'boolean', description: 'Force renewal even if held by another identity' },
@@ -1388,7 +1389,7 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_release_ticket',
-        description: 'Release an active lease on a ticket when work is paused, handed off, or completed.',
+        description: 'Release an active lease on a ticket when work is paused, handed off, or completed. Recognizes matching holder or matching non-empty sessionId on the same hostname for relay handover.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1396,6 +1397,7 @@ export class EsedreMcpServer {
             id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: ticket ID or prefixed key' },
             holder: { type: 'string', description: 'Holder identity verifying lease ownership' },
             workerId: { type: 'string', description: 'Alias for holder: worker identity verifying lease ownership' },
+            sessionId: { type: 'string', description: 'Optional conversation or session identifier for same-host relay lease ownership matching' },
             system: { type: 'string', description: 'Optional system or agent runtime identifier' },
             finalStatus: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Optional status to transition the ticket to upon release (automatically clears isActivePlanning when Completed or Rejected and retains the lease branch on meta.branch when Completed)' },
             status: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Alias for finalStatus: optional status to transition the ticket to upon release' },
@@ -2749,9 +2751,16 @@ export class EsedreMcpServer {
       }
 
       case 'renew_lease': {
+        const explicitHolder = args.holder || args.workerId;
+        const identity = resolveWorkerIdentity({
+          holder: explicitHolder,
+          sessionId: args.sessionId,
+        });
         const lease = await this.storage.renewLease({
           ticketId: this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project),
-          holder: args.holder || args.workerId,
+          holder: explicitHolder,
+          hostname: identity.hostname,
+          sessionId: identity.sessionId,
           ttlMinutes: args.ttlMinutes,
           force: Boolean(args.force),
           project: args.project,
@@ -2768,10 +2777,16 @@ export class EsedreMcpServer {
 
       case 'release_ticket': {
         const holder = args.holder || args.workerId;
+        const identity = resolveWorkerIdentity({
+          holder,
+          sessionId: args.sessionId,
+        });
         const parsedId = this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project);
         const res = await this.storage.releaseTicket({
           ticketId: parsedId,
           holder,
+          hostname: identity.hostname,
+          sessionId: identity.sessionId,
           force: Boolean(args.force),
           project: args.project,
         });

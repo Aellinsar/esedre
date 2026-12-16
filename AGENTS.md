@@ -155,6 +155,7 @@
 5. **Ticket Leases (`ese lease`)**:
    - Ephemeral ticket leases (`projects/<Code>/tickets/<id>/lease.json`) provide TTL-backed mutual exclusion across concurrent agent sessions, subagents, CLI workflows, and remote machines without overwriting durable `meta.assignee`.
    - CLI: `ese lease [claim|release|renew|list]` (and top-level aliases `ese claim|release|renew|leases`). MCP: `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`.
+   - Same-host `sessionId` relay handover (`isMatchingLeaseOwner`): when an active lease has a non-empty `sessionId` and the caller presents a matching non-empty `sessionId` on the same `hostname` (case-insensitive), `claim`, `renew`, and `release` recognize ownership and adopt/update `holder` without requiring `force: true`; mismatched `(holder, sessionId)` or cross-host callers still throw `EsedreLeaseConflictError`.
 6. **Storage Migration & Multi-Version Compatibility Engine (`src/migrations/`)**:
    - `project.json` and ticket `meta.json` stamp `schemaVersion` (`CURRENT_DATA_VERSION`) and `esedreVersion` (`CURRENT_ESEDRE_VERSION`).
    - Normal read/write operations never silently auto-migrate older projects across multi-owner hubs; mutations enforce `assertProjectCompatible` (`EsedreVersionError`: `BELOW_MIN_SUPPORTED`, `ABOVE_CURRENT_ENGINE`, `FEATURE_REQUIRES_UPGRADE`, MCP `-32002`, REST `409`).

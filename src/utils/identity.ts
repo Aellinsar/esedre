@@ -227,3 +227,38 @@ export function resolveWorkerIdentity(input?: WorkerIdentityInput): ResolvedWork
     ...(worktree ? { worktree } : {}),
   };
 }
+
+/**
+ * Checks whether a caller owns an active ticket lease either by matching
+ * holder (case-insensitive) or by presenting a matching non-empty sessionId
+ * on the same hostname (case-insensitive) for seamless cross-conversation
+ * relay handovers.
+ */
+export function isMatchingLeaseOwner(
+  existingLease: { holder: string; hostname?: string; sessionId?: string },
+  caller: { holder?: string; hostname?: string; sessionId?: string }
+): boolean {
+  const existingHolder = existingLease.holder?.trim().toLowerCase() || '';
+  const callerHolder = caller.holder?.trim().toLowerCase() || '';
+  if (existingHolder && callerHolder && existingHolder === callerHolder) {
+    return true;
+  }
+
+  const existingSessionId = existingLease.sessionId?.trim() || '';
+  const callerSessionId = caller.sessionId?.trim() || '';
+  const existingHostname = existingLease.hostname?.trim().toLowerCase() || '';
+  const callerHostname = caller.hostname?.trim().toLowerCase() || '';
+
+  if (
+    existingSessionId &&
+    callerSessionId &&
+    existingSessionId === callerSessionId &&
+    existingHostname &&
+    callerHostname &&
+    existingHostname === callerHostname
+  ) {
+    return true;
+  }
+
+  return false;
+}

@@ -3246,7 +3246,12 @@ async function main(): Promise<void> {
           (flags['agent-type'] as string) ||
           (flags['system'] as string) ||
           undefined;
-        const sessionId = (flags['session'] as string) || (flags['session-id'] as string) || undefined;
+        const sessionId =
+          (flags['session'] as string) ||
+          (flags['session-id'] as string) ||
+          (flags['sessionId'] as string) ||
+          undefined;
+        const hostname = (flags['hostname'] as string) || undefined;
         const branch = (flags['branch'] as string) || undefined;
         const ttlRaw = flags['ttl'] !== undefined ? Number(flags['ttl']) : undefined;
         const isForce = Boolean(flags['force'] || flags['f']);
@@ -3273,6 +3278,7 @@ async function main(): Promise<void> {
           const identity = resolveWorkerIdentity({
             holder,
             agentType,
+            hostname,
             sessionId,
             branch,
             worktree: ((flags['worktree'] || flags['workspace']) as string)?.trim() || discovered.workspaceRoot,
@@ -3313,9 +3319,17 @@ async function main(): Promise<void> {
             console.error(`${colors.red}Error: Ticket ID is required (e.g. ese lease renew 69)${colors.reset}`);
             process.exit(1);
           }
+          const identity = resolveWorkerIdentity({
+            holder,
+            hostname,
+            sessionId,
+            configDefaultAuthor: discovered.config?.defaultAuthor,
+          });
           const lease = await storage.renewLease({
             ticketId: targetArg,
             holder,
+            hostname: identity.hostname,
+            sessionId: identity.sessionId,
             ttlMinutes: ttlRaw,
             force: isForce,
             project,
@@ -3362,9 +3376,17 @@ async function main(): Promise<void> {
             'remove-pr',
             'removePr',
           ]);
+          const identity = resolveWorkerIdentity({
+            holder,
+            hostname,
+            sessionId,
+            configDefaultAuthor: discovered.config?.defaultAuthor,
+          });
           const res = await storage.releaseTicket({
             ticketId: targetArg,
             holder,
+            hostname: identity.hostname,
+            sessionId: identity.sessionId,
             force: isForce,
             project,
           });

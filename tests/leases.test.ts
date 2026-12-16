@@ -10,7 +10,7 @@ import { EsedreLeaseConflictError } from '../src/types.js';
 import { checkAgentRuleSizes, AGENT_RULE_MAX_BYTES, configureWorkspace } from '../src/upgrade.js';
 import { generateProjectSnapshot } from '../src/snapshot.js';
 import { initLogger, logInfo, logWarn, getLogBuffer, clearLogBuffer } from '../src/utils/logger.js';
-import { isPathInside } from '../src/utils/identity.js';
+import { isPathInside, isMatchingLeaseOwner } from '../src/utils/identity.js';
 
 describe('Ticket Leases (Esedre-69) & Rule Size Warnings (Esedre-68)', () => {
   let tempDir: string;
@@ -393,5 +393,297 @@ describe('Ticket Leases (Esedre-69) & Rule Size Warnings (Esedre-68)', () => {
       force: true,
     });
     expect(directClaim.lease.worktree).toBe(path.resolve(sleepRepoDir));
+  });
+
+  it('recognizes same-host sessionId relay ownership across claim, renew, and release (Esedre-142)', async () => {
+    // 1. Direct helper checks
+    expect(
+      isMatchingLeaseOwner(
+        { holder: 'agy-relay-69d7d780', hostname: 'Eris-2003UB313', sessionId: '69d7d780-f7da-4f7b-be46-3512406d1db2' },
+        { holder: 'antigravity-sleep-266', hostname: 'eris-2003ub313', sessionId: '69d7d780-f7da-4f7b-be46-3512406d1db2' }
+      )
+    ).toBe(true);
+    expect(
+      isMatchingLeaseOwner(
+        { holder: 'agy-relay-69d7d780', hostname: 'Eris-2003UB313', sessionId: '69d7d780-f7da-4f7b-be46-3512406d1db2' },
+        { holder: 'antigravity-sleep-266', hostname: 'Other-Host', sessionId: '69d7d780-f7da-4f7b-be46-3512406d1db2' }
+      )
+    ).toBe(false);
+    expect(
+      isMatchingLeaseOwner(
+        { holder: 'agy-relay-69d7d780', hostname: 'Eris-2003UB313', sessionId: '69d7d780-f7da-4f7b-be46-3512406d1db2' },
+        { holder: 'antigravity-sleep-266', hostname: 'Eris-2003UB313', sessionId: 'different-session-id' }
+      )
+    ).toBe(false);
+    expect(
+      isMatchingLeaseOwner(
+        { holder: 'agy-relay-69d7d780', hostname: 'Eris-2003UB313', sessionId: '   ' },
+        { holder: 'antigravity-sleep-266', hostname: 'Eris-2003UB313', sessionId: '   ' }
+      )
+    ).toBe(false);
+    expect(
+      isMatchingLeaseOwner(
+        { holder: 'agy-relay-69d7d780', sessionId: '69d7d780-f7da-4f7b-be46-3512406d1db2' },
+        { holder: 'antigravity-sleep-266', hostname: 'Eris-2003UB313', sessionId: '69d7d780-f7da-4f7b-be46-3512406d1db2' }
+      )
+    ).toBe(false);
+
+    const relaySessionId = '69d7d780-f7da-4f7b-be46-3512406d1db2';
+    const hostA = 'Eris-2003UB313';
+    const hostB = 'Quaoar-2002LM60';
+
+    // 2. Storage claim handover: parent pre-claims, relayed child adopts holder without force
+    const ticket1 = await storage.createTicket({
+      title: 'Relay claim adoption test',
+      projectCode: 'Esedre',
+    });
+    const parentClaim = await storage.claimTicket({
+      ticketId: ticket1.meta.id,
+      holder: 'agy-relay-69d7d780',
+      agentType: 'antigravity',
+      hostname: hostA,
+      sessionId: relaySessionId,
+      ttlMinutes: 90,
+    });
+    expect(parentClaim.renewed).toBe(false);
+    expect(parentClaim.lease.holder).toBe('agy-relay-69d7d780');
+
+    // Negative: mismatched sessionId on same host still conflicts
+    await expect(
+      storage.claimTicket({
+        ticketId: ticket1.meta.id,
+        holder: 'other-agent',
+        hostname: hostA,
+        sessionId: '00000000-0000-0000-0000-000000000000',
+      })
+    ).rejects.toThrow(EsedreLeaseConflictError);
+
+    // Negative: matching sessionId on different host still conflicts
+    await expect(
+      storage.claimTicket({
+        ticketId: ticket1.meta.id,
+        holder: 'antigravity-sleep-266',
+        hostname: hostB,
+        sessionId: relaySessionId,
+      })
+    ).rejects.toThrow(EsedreLeaseConflictError);
+
+    // Negative: missing sessionId with different holder on same host still conflicts
+    await expect(
+      storage.claimTicket({
+        ticketId: ticket1.meta.id,
+        holder: 'antigravity-sleep-266',
+        hostname: hostA,
+      })
+    ).rejects.toThrow(EsedreLeaseConflictError);
+
+    // Positive: matching sessionId on same host (case-insensitive) adopts holder seamlessly
+    const childAdopt = await storage.claimTicket({
+      ticketId: ticket1.meta.id,
+      holder: 'antigravity-sleep-266',
+      agentType: 'antigravity',
+      hostname: hostA.toLowerCase(),
+      sessionId: relaySessionId,
+      ttlMinutes: 120,
+    });
+    expect(childAdopt.renewed).toBe(true);
+    expect(childAdopt.overridden).toBeUndefined();
+    expect(childAdopt.lease.holder).toBe('antigravity-sleep-266');
+    expect(childAdopt.lease.sessionId).toBe(relaySessionId);
+    expect(childAdopt.lease.claimedAt).toBe(parentClaim.lease.claimedAt);
+    expect(childAdopt.lease.ttlMinutes).toBe(120);
+    expect(childAdopt.lease.preClaimSha1).toBe(parentClaim.lease.preClaimSha1);
+
+    // 3. Direct renew and release handover via matching same-host sessionId (plus negative tests)
+    const ticket2 = await storage.createTicket({
+      title: 'Relay renew and release test',
+      projectCode: 'Esedre',
+    });
+    await storage.claimTicket({
+      ticketId: ticket2.meta.id,
+      holder: 'agy-relay-69d7d780',
+      hostname: hostA,
+      sessionId: relaySessionId,
+      ttlMinutes: 60,
+    });
+
+    // Negative renew: mismatched sessionId or mismatched hostname
+    await expect(
+      storage.renewLease({
+        ticketId: ticket2.meta.id,
+        holder: 'antigravity-sleep-266',
+        hostname: hostA,
+        sessionId: 'wrong-session',
+      })
+    ).rejects.toThrow(EsedreLeaseConflictError);
+    await expect(
+      storage.renewLease({
+        ticketId: ticket2.meta.id,
+        holder: 'antigravity-sleep-266',
+        hostname: hostB,
+        sessionId: relaySessionId,
+      })
+    ).rejects.toThrow(EsedreLeaseConflictError);
+    await expect(
+      storage.renewLease({
+        ticketId: ticket2.meta.id,
+        hostname: hostA,
+        sessionId: 'wrong-session',
+      })
+    ).rejects.toThrow(EsedreLeaseConflictError);
+
+    // Positive renew: adopts new holder and extends TTL
+    const renewedRelay = await storage.renewLease({
+      ticketId: ticket2.meta.id,
+      holder: 'antigravity-sleep-266',
+      hostname: hostA,
+      sessionId: relaySessionId,
+      ttlMinutes: 105,
+    });
+    expect(renewedRelay.holder).toBe('antigravity-sleep-266');
+    expect(renewedRelay.ttlMinutes).toBe(105);
+
+    // Negative release: mismatched sessionId or mismatched hostname
+    await expect(
+      storage.releaseTicket({
+        ticketId: ticket2.meta.id,
+        holder: 'another-holder',
+        hostname: hostA,
+        sessionId: 'wrong-session',
+      })
+    ).rejects.toThrow(EsedreLeaseConflictError);
+    await expect(
+      storage.releaseTicket({
+        ticketId: ticket2.meta.id,
+        holder: 'another-holder',
+        hostname: hostB,
+        sessionId: relaySessionId,
+      })
+    ).rejects.toThrow(EsedreLeaseConflictError);
+
+    // Positive release: matching same-host sessionId releases cleanly with different holder
+    const releasedRelay = await storage.releaseTicket({
+      ticketId: ticket2.meta.id,
+      holder: 'antigravity-finalizer',
+      hostname: hostA,
+      sessionId: relaySessionId,
+    });
+    expect(releasedRelay.released).toBe(true);
+    expect(await storage.getTicketLease(ticket2.meta.id)).toBeNull();
+  });
+
+  it('supports same-host sessionId relay handover across MCP claim, renew, and release (Esedre-142)', async () => {
+    const relaySessionId = '69d7d780-f7da-4f7b-be46-3512406d1db2';
+    const ticket = await storage.createTicket({
+      title: 'MCP relay session handover',
+      projectCode: 'Esedre',
+    });
+    const mcp = new EsedreMcpServer(storage);
+
+    // Parent pre-claims via MCP
+    const preClaimResp = await mcp.handleRequest({
+      jsonrpc: '2.0',
+      id: 100,
+      method: 'tools/call',
+      params: {
+        name: 'esedre_claim_ticket',
+        arguments: {
+          ticketId: `Esedre-${ticket.meta.id}`,
+          holder: 'agy-relay-69d7d780',
+          agentType: 'antigravity',
+          sessionId: relaySessionId,
+          ttlMinutes: 90,
+        },
+      },
+    });
+    expect(preClaimResp?.error).toBeUndefined();
+
+    // Unrelated session still gets -32001 conflict on claim, renew, release
+    for (const [reqId, toolName] of [
+      [101, 'esedre_claim_ticket'],
+      [102, 'esedre_renew_lease'],
+      [103, 'esedre_release_ticket'],
+    ] as const) {
+      const conflict = await mcp.handleRequest({
+        jsonrpc: '2.0',
+        id: reqId,
+        method: 'tools/call',
+        params: {
+          name: toolName,
+          arguments: {
+            ticketId: `Esedre-${ticket.meta.id}`,
+            holder: 'unrelated-worker',
+            sessionId: 'different-session-id',
+          },
+        },
+      });
+      expect(conflict?.error?.code).toBe(-32001);
+    }
+
+    // Relayed child adopts lease via esedre_claim_ticket without force
+    const adoptResp = await mcp.handleRequest({
+      jsonrpc: '2.0',
+      id: 104,
+      method: 'tools/call',
+      params: {
+        name: 'esedre_claim_ticket',
+        arguments: {
+          ticketId: `Esedre-${ticket.meta.id}`,
+          holder: 'antigravity-sleep-266',
+          agentType: 'antigravity',
+          sessionId: relaySessionId,
+          ttlMinutes: 120,
+        },
+      },
+    });
+    expect(adoptResp?.error).toBeUndefined();
+    const adoptPayload = JSON.parse(adoptResp!.result.content[0].text);
+    expect(adoptPayload.success).toBe(true);
+    expect(adoptPayload.renewed).toBe(true);
+    expect(adoptPayload.overridden).toBe(false);
+    expect(adoptPayload.lease.holder).toBe('antigravity-sleep-266');
+    expect(adoptPayload.lease.ttlMinutes).toBe(120);
+
+    // Relayed child renews via esedre_renew_lease with another holder label + matching sessionId
+    const renewResp = await mcp.handleRequest({
+      jsonrpc: '2.0',
+      id: 105,
+      method: 'tools/call',
+      params: {
+        name: 'esedre_renew_lease',
+        arguments: {
+          ticketId: `Esedre-${ticket.meta.id}`,
+          holder: 'antigravity-sleep-266-worker',
+          sessionId: relaySessionId,
+          ttlMinutes: 150,
+        },
+      },
+    });
+    expect(renewResp?.error).toBeUndefined();
+    const renewPayload = JSON.parse(renewResp!.result.content[0].text);
+    expect(renewPayload.success).toBe(true);
+    expect(renewPayload.lease.holder).toBe('antigravity-sleep-266-worker');
+    expect(renewPayload.lease.ttlMinutes).toBe(150);
+
+    // Relayed child releases via esedre_release_ticket with different holder + matching sessionId
+    const releaseResp = await mcp.handleRequest({
+      jsonrpc: '2.0',
+      id: 106,
+      method: 'tools/call',
+      params: {
+        name: 'esedre_release_ticket',
+        arguments: {
+          ticketId: `Esedre-${ticket.meta.id}`,
+          holder: 'antigravity-sleep-266-final',
+          sessionId: relaySessionId,
+          finalStatus: 'Completed',
+        },
+      },
+    });
+    expect(releaseResp?.error).toBeUndefined();
+    const releasePayload = JSON.parse(releaseResp!.result.content[0].text);
+    expect(releasePayload.success).toBe(true);
+    expect(releasePayload.released).toBe(true);
+    expect(releasePayload.status).toBe('Completed');
   });
 });
