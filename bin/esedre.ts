@@ -184,7 +184,7 @@ ${colors.bold}OPTIONS:${colors.reset}
   -P, --priority <prio> Ticket priority ('Critical', 'High', 'Medium', 'Low', 'none').
   -m, --milestone <name|id> Ticket milestone association ('none' to unlink).
   -s, --status <stat>  Ticket status ('Planned', 'In Development', 'Completed', 'Rejected').
-  -q, --search <query> Case-insensitive substring search query.
+  -q, --search <query> Case-insensitive substring search across title, ID, detail, flags, branch, commits, and PRs.
   -r, --relation <rel> Link relation type ('relates-to', 'blocks', 'blocked-by', etc.).
   --to <target>        Target ticket ID (for 'link'/'unlink') or target project code (for 'move').
   --blocked            Filter tickets that are blocked by uncompleted tickets.

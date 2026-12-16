@@ -2441,6 +2441,115 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       const afterList = JSON.parse(afterListRes.result.content[0].text);
       expect(afterList).toHaveLength(beforeList.length);
     });
+
+    it('exposes accurate search and detail schema descriptions and round-trips detail.raw idempotently (Ticket #143)', async () => {
+      // 1. Verify MCP tool schema descriptions match real search scope and detail.raw round-trip behavior
+      const toolsRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1430,
+        method: 'tools/list',
+      });
+      expect(toolsRes.error).toBeUndefined();
+      const tools: any[] = toolsRes.result.tools;
+      const listTool = tools.find((t) => t.name === 'esedre_list_tickets');
+      const updateTool = tools.find((t) => t.name === 'esedre_update_ticket');
+
+      const searchDesc: string = listTool.inputSchema.properties.search.description;
+      expect(searchDesc).toContain('summary');
+      expect(searchDesc).toContain('breakdown');
+      expect(searchDesc).toContain('technical details');
+      expect(searchDesc).toContain('commits');
+
+      const detailDesc: string = updateTool.inputSchema.properties.detail.description;
+      const detailMdDesc: string = updateTool.inputSchema.properties.detailMarkdown.description;
+      expect(detailDesc).toContain('detail.raw');
+      expect(detailDesc).toContain('idempotently');
+      expect(detailMdDesc).toContain('detail.raw');
+
+      // 2. Verify search matches breakdown body text not present in title, ID, or summary
+      const createdRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1431,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            project: 'Conquest',
+            title: 'Autonomous Loop Spec',
+            priority: 'High',
+            complexity: 'High',
+            effort: '4.0 - 6.0 hours',
+            summary: 'High level daemon overview.',
+            detail: '### Summary\nHigh level daemon overview.\n\n### Feature Breakdown\n- Integrate unique-token-gamma decision loop\n',
+          },
+        },
+      });
+      expect(createdRes.error).toBeUndefined();
+      const created = JSON.parse(createdRes.result.content[0].text);
+      const ticketKey = `Conquest-${created.meta.id}`;
+
+      const searchRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1432,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_list_tickets',
+          arguments: {
+            project: 'Conquest',
+            includeCompleted: false,
+            search: 'unique-token-gamma',
+          },
+        },
+      });
+      expect(searchRes.error).toBeUndefined();
+      const matched = JSON.parse(searchRes.result.content[0].text);
+      expect(matched.some((t: any) => t.id === created.meta.id)).toBe(true);
+
+      // 3. Round-trip detail.raw from esedre_get_ticket({ includeRaw: true }) directly back into esedre_update_ticket({ detail })
+      const getRawRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1433,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_get_ticket',
+          arguments: {
+            ticketId: ticketKey,
+            includeRaw: true,
+          },
+        },
+      });
+      expect(getRawRes.error).toBeUndefined();
+      const fetched = JSON.parse(getRawRes.result.content[0].text);
+      const originalRaw: string = fetched.detail.raw;
+      expect(originalRaw).toContain(`# Ticket #${created.meta.id}: Autonomous Loop Spec`);
+      expect(originalRaw).toContain('**Type**: Feature');
+      expect(originalRaw).toContain('**Priority**: High');
+
+      const editedRaw = `${originalRaw.trimEnd()}\n- Added round-trip bullet\n`;
+      const updateRawRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 1434,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_update_ticket',
+          arguments: {
+            ticketId: ticketKey,
+            detail: editedRaw,
+            includeRaw: true,
+          },
+        },
+      });
+      expect(updateRawRes.error).toBeUndefined();
+      const updated = JSON.parse(updateRawRes.result.content[0].text);
+      const roundTrippedRaw: string = updated.detail.raw;
+
+      expect(roundTrippedRaw).toContain('- Added round-trip bullet');
+      expect((roundTrippedRaw.match(/^# Ticket #/gm) || [])).toHaveLength(1);
+      expect((roundTrippedRaw.match(/^\*\*Type\*\*:/gm) || [])).toHaveLength(1);
+      expect((roundTrippedRaw.match(/^\*\*Priority\*\*:/gm) || [])).toHaveLength(1);
+      expect((roundTrippedRaw.match(/^\*\*Complexity\*\*:/gm) || [])).toHaveLength(1);
+      expect((roundTrippedRaw.match(/^\*\*Estimated Effort\*\*:/gm) || [])).toHaveLength(1);
+    });
   });
 });
 
