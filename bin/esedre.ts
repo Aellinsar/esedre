@@ -120,7 +120,7 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}milestone${colors.reset}   [list | get <id> | create | update <id> | delete <id>] [options] [--json]
                Manage project milestones with optional umbrella feature flags.
                • list:   ese milestone list [-p <project>]
-               • get:    ese milestone get <id> [-p <project>]
+               • get:    ese milestone get <id> [-p <project>] [--include-details] [--include-comments] [--include-plan] [--include-raw]
                • create: ese milestone create --title "..." [-p <project>] [--flag <name>] [--status <status>] [--target-date <date>] [--desc "..."]
                • update: ese milestone update <id> [--title "..."] [--flag <name>] [--status <status>] [--target-date <date>] [--desc "..."]
                • delete: ese milestone delete <id> [-p <project>]
@@ -2492,6 +2492,7 @@ async function main(): Promise<void> {
           }
           if (isJson) {
             const includeDetails = Boolean(flags['include-details'] || flags['includeDetails']);
+            const includeComments = Boolean(flags['include-comments'] || flags['includeComments']);
             const includePlan = Boolean(flags['include-plan'] || flags['includePlan']);
             const includeRaw = Boolean(flags['include-raw'] || flags['includeRaw']);
             const completedTickets = tickets.filter((t) => t.meta.status === 'Completed').length;
@@ -2501,7 +2502,26 @@ async function main(): Promise<void> {
               const hasPlan = Boolean(t.planMarkdown && t.planMarkdown.trim().length > 0);
               const projectCode = t.projectDescriptor?.code || t.meta.project || milestone.project;
               const ticketType = t.meta.type || t.meta.category;
-              const { links: _ml, lease: _mle, ...cleanMeta } = t.meta;
+              const commentsCount = Array.isArray(t.comments) ? t.comments.length : 0;
+              let detailField: any = undefined;
+              if (includeDetails && t.detail) {
+                const {
+                  summary: _summary,
+                  title: _title,
+                  type: _type,
+                  category: _category,
+                  priority: _priority,
+                  complexity: _complexity,
+                  estimatedEffort: _estimatedEffort,
+                  raw: rawMarkdown,
+                  ...specDetail
+                } = t.detail;
+                detailField = includeRaw
+                  ? { ...specDetail, ...(rawMarkdown !== undefined ? { raw: rawMarkdown } : {}) }
+                  : specDetail;
+              } else if (includeRaw && t.detail?.raw !== undefined) {
+                detailField = { raw: t.detail.raw };
+              }
               return {
                 id: t.meta.id,
                 title: t.meta.title,
@@ -2514,28 +2534,25 @@ async function main(): Promise<void> {
                 ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
                 ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
                 ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
+                ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+                ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0 ? { commits: t.meta.commits } : {}),
+                ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
                 project: projectCode,
+                ...(t.meta.revision !== undefined ? { revision: t.meta.revision } : {}),
                 ...(t.detail?.summary ? { summary: t.detail.summary } : {}),
                 hasPlan,
                 ...(includePlan ? { planMarkdown: t.planMarkdown || null } : {}),
-                ...(includeDetails && t.detail
-                  ? {
-                      detail: includeRaw
-                        ? t.detail
-                        : (() => {
-                            const { raw: _r, ...rest } = t.detail;
-                            return rest;
-                          })(),
-                    }
-                  : includeRaw && t.detail?.raw !== undefined
-                    ? { detail: { raw: t.detail.raw } }
+                ...(detailField ? { detail: detailField } : {}),
+                ...(includeComments
+                  ? { comments: t.comments || [] }
+                  : commentsCount > 0
+                    ? { commentsCount }
                     : {}),
-                ...(includeDetails ? { comments: t.comments || [] } : {}),
+                ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
                 ...(t.lease ? { lease: t.lease } : {}),
                 sha1: t.sha1 || t.meta.sha1,
                 isBlocked: Boolean(t.isBlocked),
                 ...(t.links && t.links.length > 0 ? { links: t.links } : {}),
-                meta: cleanMeta,
               };
             });
             console.log(

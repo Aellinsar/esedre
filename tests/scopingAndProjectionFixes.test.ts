@@ -9,6 +9,7 @@ import { EsedreMcpServer } from '../src/mcp/server.js';
 import { generateProjectSnapshot } from '../src/snapshot.js';
 import { formatMilestoneListTable } from '../src/utils/formatter.js';
 import { CURRENT_ESEDRE_VERSION } from '../src/types.js';
+import { parsePlannedWorkMarkdown } from '../src/ui/planParser.js';
 
 describe('Ticket #115: Snapshot Isolation, List Compaction, Project "all", and Milestone Namespace Scoping', () => {
   let tmpDir: string;
@@ -699,6 +700,170 @@ describe('Ticket #115: Snapshot Isolation, List Compaction, Project "all", and M
       expect(summaryFencePayload.detail.raw).toBeUndefined();
       expect(summaryFencePayload.detail.summary).toContain('ese sync --status');
       expect(summaryFencePayload.detail.hasUnparsedMarkdown).toBeUndefined();
+    });
+  });
+
+  describe('6. Ticket #151: Strip Legacy Inline Metadata Blocks & Prevent **Project** Preamble Leakage', () => {
+    it('recognizes **Project**: preambles, strips legacy inline metadata blocks and --- dividers from summaries, handles BOM, and heals detail.md on update', async () => {
+      const storage = new FilesystemStorageAdapter(sleepDir, {
+        dataDir: hubDir,
+        projectCode: 'Sleep',
+        allowedProjects: ['Sleep'],
+      });
+      const secured = new SecurityFilter(storage, {
+        projectCode: 'Sleep',
+        allowedProjects: ['Sleep'],
+      });
+      const mcp = new EsedreMcpServer(secured, {
+        workspaceRoot: sleepDir,
+        projectCode: 'Sleep',
+        config: { projectCode: 'Sleep', allowedProjects: ['Sleep'], dataDir: hubDir },
+      });
+
+      await secured.createMilestone({ projectCode: 'Sleep', title: 'Release v8.2.0' });
+
+      // 6a. Creating a ticket whose detail has a leading **Project**: preamble (no ### Summary heading)
+      // must keep the metadata in the preamble rather than dumping it into ### Summary
+      const projectPreambleTicket = await secured.createTicket({
+        projectCode: 'Sleep',
+        title: 'Project Preamble Spec',
+        type: 'Feature',
+        priority: 'Low',
+        complexity: 'Low',
+        estimatedEffort: '1.5 - 2.5 hours',
+        milestone: '1',
+        summary: 'Integrate official illustrated icons for game items.',
+        detail: [
+          '# Ticket #1: Project Preamble Spec',
+          '',
+          '**Project**: Sleep (`Sleep-1`)  ',
+          '**Type**: Feature  ',
+          '**Milestone**: 1  ',
+          '**Priority**: Low  ',
+          '**Complexity**: Low  ',
+          '**Estimated Effort**: 1.5 - 2.5 hours  ',
+          '',
+          '---',
+          '',
+          '### Feature Breakdown',
+          '- Collect official icon assets',
+        ].join('\n'),
+      });
+
+      expect(projectPreambleTicket.detail?.summary).toBe(
+        'Integrate official illustrated icons for game items.'
+      );
+      expect(projectPreambleTicket.detail?.summary).not.toContain('**Project**');
+      expect(projectPreambleTicket.detail?.summary).not.toContain('**Milestone**');
+      expect(projectPreambleTicket.detail?.raw).toContain('### Summary\nIntegrate official illustrated icons for game items.\n');
+      expect(projectPreambleTicket.detail?.raw).not.toMatch(/### Summary[\s\S]*\*\*Project\*\*/);
+
+      // 6b. Legacy on-disk detail.md with UTF-8 BOM, stale inline metadata block, and trailing --- inside ### Summary
+      const legacyTicket = await secured.createTicket({
+        projectCode: 'Sleep',
+        title: 'Official Item Artwork',
+        type: 'Feature',
+        priority: 'Low',
+        complexity: 'Low',
+        estimatedEffort: '1.5 - 2.5 hours',
+        milestone: '1',
+        summary: 'Placeholder',
+      });
+      const legacyDetailPath = path.join(
+        hubDir,
+        'projects',
+        'Sleep',
+        'tickets',
+        String(legacyTicket.meta.id),
+        'detail.md'
+      );
+      const legacyRaw = [
+        '\uFEFF# Ticket #2: Official Item Artwork',
+        '',
+        '### Summary',
+        'Integrate official illustrated icons for game items.',
+        '',
+        '**Project**: Sleep (`Sleep-2`)  ',
+        '**Type**: Feature    ',
+        '**Milestone**: 3',
+        '**Priority**: Low',
+        '**Complexity**: Low',
+        '**Estimated Effort**: 1.5 - 2.5 hours  ',
+        '',
+        '---',
+        '',
+        '### Feature Breakdown',
+        '- Render official item icons',
+      ].join('\n') + '\n';
+      fs.writeFileSync(legacyDetailPath, legacyRaw, 'utf-8');
+
+      // Read-only parsing via storage, MCP get_ticket, MCP get_milestone, snapshot, and UI planParser must all emit clean summary + title
+      const parsedLegacy = await secured.getTicket(`Sleep-${legacyTicket.meta.id}`);
+      expect(parsedLegacy?.detail?.title).toBe('Official Item Artwork');
+      expect(parsedLegacy?.detail?.summary).toBe(
+        'Integrate official illustrated icons for game items.'
+      );
+
+      const msRes = await callRpc(mcp, {
+        jsonrpc: '2.0',
+        id: 60,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_get_milestone',
+          arguments: { project: 'Sleep', milestoneId: 1, includeDetails: true },
+        },
+      });
+      expect(msRes.error).toBeUndefined();
+      const msPayload = JSON.parse(msRes.result.content[0].text);
+      const msLegacy = msPayload.tickets.find((t: any) => t.id === legacyTicket.meta.id);
+      expect(msLegacy.summary).toBe('Integrate official illustrated icons for game items.');
+      expect(msLegacy.detail.summary).toBeUndefined();
+      expect(msLegacy.meta).toBeUndefined();
+
+      const snap = await generateProjectSnapshot(secured, 'Sleep', sleepDir);
+      const snapLegacy = snap.tickets.find((t) => t.id === legacyTicket.meta.id);
+      expect(snapLegacy?.summary).toBe('Integrate official illustrated icons for game items.');
+
+      const uiParsed = parsePlannedWorkMarkdown(
+        '',
+        true,
+        { [`Sleep-${legacyTicket.meta.id}`]: legacyRaw },
+        { [`Sleep-${legacyTicket.meta.id}`]: legacyTicket.meta }
+      );
+      expect(uiParsed.plannedFeatures[0].rationale).toBe(
+        'Integrate official illustrated icons for game items.'
+      );
+      expect(uiParsed.plannedFeatures[0].title).toBe('Official Item Artwork');
+
+      // 6c. Updating metadata on a legacy ticket heals detail.md on disk (removes stale inline block from ### Summary and writes preamble headers)
+      await secured.createMilestone({ projectCode: 'Sleep', title: 'Release v9.0.0' });
+      const healed = await secured.updateTicket(`Sleep-${legacyTicket.meta.id}`, {
+        milestone: '2',
+      });
+      expect(healed.detail?.summary).toBe('Integrate official illustrated icons for game items.');
+      const healedDisk = fs.readFileSync(legacyDetailPath, 'utf-8');
+      expect(healedDisk.startsWith('# Ticket #2: Official Item Artwork')).toBe(true);
+      expect(healedDisk).toContain('**Milestone**: 2');
+      expect(healedDisk).not.toContain('**Milestone**: 3');
+      expect(healedDisk).not.toMatch(/### Summary[\s\S]*\*\*Project\*\*/);
+
+      // 6d. Legitimate bulleted prose lines inside ### Summary must NOT be stripped
+      const bulletedSummaryTicket = await secured.createTicket({
+        projectCode: 'Sleep',
+        title: 'Bulleted Summary Prose',
+        detail: [
+          '### Summary',
+          'Current behavior notes:',
+          '',
+          '- **Status**: Retries silently on timeout',
+          '- **Priority**: Needs deterministic backoff',
+          '',
+          '### Feature Breakdown',
+          '- Add exponential backoff',
+        ].join('\n'),
+      });
+      expect(bulletedSummaryTicket.detail?.summary).toContain('- **Status**: Retries silently on timeout');
+      expect(bulletedSummaryTicket.detail?.summary).toContain('- **Priority**: Needs deterministic backoff');
     });
   });
 });

@@ -72,8 +72,8 @@ The server registers the following tools in `tools/list`:
     - Parameters: `{ project?: string }`
     - Returns project milestones with status, umbrella feature flag, target date, and deliverables progress metrics (`totalTickets`, `completedTickets`, `progressPercent`) computed in a single pass without dumping `tickets[]` arrays.
 17. `esedre_get_milestone`:
-    - Parameters: `{ id?: number | string, milestoneId?: number | string, project?: string, includeDetails?: boolean, includePlan?: boolean, includeRaw?: boolean }`
-    - Returns milestone specifications, umbrella feature flag, progress metrics (`totalTickets`, `completedTickets`, `progressPercent`), and member tickets. Defaults to compact member ticket summaries (omitting `detail.raw`, `planMarkdown`, `comments`, `projectDescriptor`, and full breakdown arrays while preserving top-level summary fields and `meta`); pass `includeDetails: true`, `includePlan: true`, or `includeRaw: true` to expand.
+    - Parameters: `{ id?: number | string, milestoneId?: number | string, project?: string, includeDetails?: boolean, includeComments?: boolean, includePlan?: boolean, includeRaw?: boolean }`
+    - Returns milestone specifications, umbrella feature flag, progress metrics (`totalTickets`, `completedTickets`, `progressPercent`), and deduplicated member tickets (hoisting `revision` to top level and omitting the duplicate `meta` sub-object). Defaults to compact member ticket summaries (omitting `detail`, `planMarkdown`, `comments` in favor of `commentsCount`, and `projectDescriptor`); pass `includeDetails: true` (omitting redundant `detail.summary` and header fields), `includeComments: true`, `includePlan: true`, or `includeRaw: true` to expand.
 18. `esedre_create_milestone`:
     - Parameters: `{ title: string, project?: string, featureFlag?: string, status?: string, targetDate?: string, description?: string }`
     - Creates a new milestone with optional umbrella feature flag and target date.

@@ -155,7 +155,7 @@ const TRACKED_TICKET_FILES = new Set([
   'lease.json',
 ]);
 
-const TICKET_DISK_CACHE_SCHEMA_VERSION = 1;
+const TICKET_DISK_CACHE_SCHEMA_VERSION = 2;
 
 export interface CachedTicketRecord {
   ticket: EsedreTicket;
@@ -3050,7 +3050,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
 
       if (canonicalSummaryRe.test(title)) {
         const rawText = body.trim();
-        const cleaned = this.stripSummaryPlaceholder(rawText);
+        const cleaned = this.stripSummaryInlineMetadata(this.stripSummaryPlaceholder(rawText)).cleaned;
         if (cleaned && !summary) {
           summary = cleaned;
         } else if (cleaned && cleaned !== summary) {
@@ -3059,14 +3059,14 @@ export class FilesystemStorageAdapter implements StorageAdapter {
           rawSummaryPlaceholder = rawText;
         }
       } else if (overviewAliasRe.test(title)) {
-        const cleaned = this.stripSummaryPlaceholder(body.trim());
+        const cleaned = this.stripSummaryInlineMetadata(this.stripSummaryPlaceholder(body.trim())).cleaned;
         if (cleaned && !summary) {
           summary = cleaned;
         } else if (cleaned && cleaned !== summary) {
           deferredProblemSections.push({ title, body: cleaned });
         }
       } else if (problemAliasRe.test(title)) {
-        const cleaned = this.stripSummaryPlaceholder(body.trim());
+        const cleaned = this.stripSummaryInlineMetadata(this.stripSummaryPlaceholder(body.trim())).cleaned;
         if (cleaned && !summary) {
           summary = cleaned;
         } else if (cleaned) {
@@ -3121,7 +3121,8 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     return { summary, breakdown, technicalDetails, openQuestions };
   }
 
-  private parseDetailMarkdown(rawInput: string): TicketDetail { const raw = rawInput.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  private parseDetailMarkdown(rawInput: string): TicketDetail {
+    const raw = rawInput.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const titleMatch = raw.match(/^#\s*(?:Ticket\s*#?\d+\s*:\s*|\d+\s*:\s*)?([^\n]+)/im);
     const title = titleMatch ? titleMatch[1].trim() : 'Untitled Ticket';
 
@@ -3281,19 +3282,133 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     };
   }
 
+  private static readonly PREAMBLE_META_LINE_RE =
+    /^[ \t]*(?:[-*•]\s+)?\*\*(?:Project|Type|Category|Priority|Milestone|Complexity|(?:Estimated\s+)?Effort|Status|(?:Feature\s+)?Flag|Submitted\s+By)\*\*:\s*[^\n]*$/i;
+
+  private static readonly INLINE_SUMMARY_META_LINE_RE =
+    /^[ \t]*\*\*(?:Project|Type|Category|Priority|Milestone|Complexity|(?:Estimated\s+)?Effort|Status|(?:Feature\s+)?Flag|Submitted\s+By)\*\*:\s*[^\n]*$/i;
+
+  private stripSummaryInlineMetadata(text: string): { cleaned: string; strippedMetaBlock: boolean } {
+    if (!text) return { cleaned: '', strippedMetaBlock: false };
+    const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    let end = lines.length;
+    let hadTrailingDivider = false;
+
+    while (end > 0) {
+      const trimmed = lines[end - 1].trim();
+      if (!trimmed) {
+        end--;
+      } else if (/^---+\s*$/.test(trimmed)) {
+        hadTrailingDivider = true;
+        end--;
+      } else {
+        break;
+      }
+    }
+
+    let scan = end;
+    let metaLineCount = 0;
+    let firstMetaIdx = -1;
+    while (scan > 0) {
+      const rawLine = lines[scan - 1];
+      const trimmed = rawLine.trim();
+      if (!trimmed || /^---+\s*$/.test(trimmed)) {
+        scan--;
+        continue;
+      }
+      if (FilesystemStorageAdapter.INLINE_SUMMARY_META_LINE_RE.test(rawLine)) {
+        metaLineCount++;
+        firstMetaIdx = scan - 1;
+        scan--;
+        continue;
+      }
+      break;
+    }
+
+    let strippedMetaBlock = false;
+    if (firstMetaIdx >= 0) {
+      const precededByBlankOrDivider =
+        firstMetaIdx === 0 ||
+        !lines[firstMetaIdx - 1].trim() ||
+        /^---+\s*$/.test(lines[firstMetaIdx - 1].trim());
+      if (precededByBlankOrDivider && (metaLineCount >= 2 || (metaLineCount >= 1 && hadTrailingDivider))) {
+        end = firstMetaIdx;
+        strippedMetaBlock = true;
+        while (end > 0) {
+          const trimmed = lines[end - 1].trim();
+          if (!trimmed || /^---+\s*$/.test(trimmed)) {
+            end--;
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
+    let start = 0;
+    while (start < end) {
+      const trimmed = lines[start].trim();
+      if (!trimmed || /^---+\s*$/.test(trimmed)) {
+        start++;
+      } else {
+        break;
+      }
+    }
+
+    return {
+      cleaned: lines.slice(start, end).join('\n').trim(),
+      strippedMetaBlock,
+    };
+  }
+
   private reconcileDetailMetadataHeaders(
     content: string,
     meta: TicketMeta,
     updates?: Partial<UpdateTicketInput>,
     syncAll: boolean = false
   ): string {
-    const sectionSplitMatch = content.match(/\n(?=(?:##|###)\s+)/);
+    const normalizedContent = content.replace(/^\uFEFF/, '');
+    const sectionSplitMatch = normalizedContent.match(/\n(?=(?:##|###)\s+)/);
     const splitIdx =
       sectionSplitMatch && sectionSplitMatch.index !== undefined
         ? sectionSplitMatch.index
-        : content.length;
-    let preamble = content.slice(0, splitIdx);
-    const bodySection = content.slice(splitIdx);
+        : normalizedContent.length;
+    let preamble = normalizedContent.slice(0, splitIdx);
+    let bodySection = normalizedContent.slice(splitIdx);
+
+    // Heal misplaced legacy inline metadata blocks inside ### Summary (e.g. from pre-9532806 or **Project**: preambles)
+    const summaryBlockMatch = bodySection.match(
+      /^(\n?[ \t]*(?:##|###)\s*(?:Summary|Rationale)[ \t]*\r?\n)([\s\S]*?)(?=\n[ \t]*(?:##|###|#)\s+|$)/i
+    );
+    if (summaryBlockMatch) {
+      const { cleaned, strippedMetaBlock } = this.stripSummaryInlineMetadata(summaryBlockMatch[2]);
+      if (strippedMetaBlock) {
+        const trailingSection = bodySection.slice(summaryBlockMatch[0].length);
+        const rebuiltSummary = cleaned || 'Summary to be defined.';
+        bodySection = `${summaryBlockMatch[1]}${rebuiltSummary}\n${trailingSection ? `\n${trailingSection.replace(/^\n+/, '')}` : ''}`;
+
+        const preambleHasMeta = /\*\*(?:Type|Category|Priority|Milestone|Complexity|(?:Estimated\s+)?Effort|Status)\*\*:/i.test(
+          preamble
+        );
+        if (!preambleHasMeta && /^#\s+[^\n]+/m.test(preamble)) {
+          const effectiveType = meta.type || meta.category;
+          const statusLine = meta.status && meta.status !== 'Planned' ? `**Status**: ${meta.status}  \n` : '';
+          const priorityLine = meta.priority ? `**Priority**: ${meta.priority}  \n` : '';
+          const milestoneLine = meta.milestone ? `**Milestone**: ${meta.milestone}  \n` : '';
+          const comp =
+            meta.complexity && meta.complexity !== 'undefined' && meta.complexity !== 'null'
+              ? meta.complexity
+              : 'Medium';
+          const eff =
+            meta.estimatedEffort && meta.estimatedEffort !== 'undefined' && meta.estimatedEffort !== 'null'
+              ? meta.estimatedEffort
+              : '2.0 - 4.0 hours';
+          const needsTrailingNewline = !preamble.endsWith('\n');
+          const metaBlock = `**Type**: ${effectiveType}  \n${statusLine}${priorityLine}${milestoneLine}**Complexity**: ${comp}  \n**Estimated Effort**: ${eff}  ${needsTrailingNewline ? '\n' : ''}`;
+          preamble = preamble.replace(/^(#\s+[^\n]+)/m, `$1\n${metaBlock}`);
+        }
+      }
+    }
 
     const replaceAndDedupeLine = (
       text: string,
@@ -3414,7 +3529,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     preambleProse: string;
     sectionsBody: string;
   } {
-    const normalized = content.replace(/\r\n/g, '\n');
+    const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
     let splitIdx = normalized.length;
     let sectionsBody = '';
 
@@ -3449,10 +3564,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
         idx++;
         continue;
       }
-      const isMetaLine =
-        /^[ \t]*(?:[-*•]\s+)?\*\*(?:Type|Category|Priority|Milestone|Complexity|(?:Estimated\s+)?Effort|Status|(?:Feature\s+)?Flag|Submitted\s+By)\*\*:\s*[^\n]*$/i.test(
-          line
-        );
+      const isMetaLine = FilesystemStorageAdapter.PREAMBLE_META_LINE_RE.test(line);
       if (isMetaLine) {
         headerLines.push(line);
         idx++;
@@ -3574,7 +3686,7 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     fallbackSummary?: string,
     explicitSummary?: string
   ): string {
-    const trimmed = rawDetail.trim();
+    const trimmed = rawDetail.replace(/^\uFEFF/, '').trim();
     const effectiveType = meta.type || meta.category;
     const statusLine = meta.status && meta.status !== 'Planned' ? `**Status**: ${meta.status}  \n` : '';
     const priorityLine = meta.priority ? `**Priority**: ${meta.priority}  \n` : '';

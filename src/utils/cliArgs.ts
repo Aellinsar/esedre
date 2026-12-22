@@ -29,6 +29,8 @@ const BOOLEAN_OPTIONS: Record<string, { short?: string }> = {
   includeRaw: {},
   'include-details': {},
   includeDetails: {},
+  'include-comments': {},
+  includeComments: {},
   'include-content': {},
   includeContent: {},
   'include-completed': {},

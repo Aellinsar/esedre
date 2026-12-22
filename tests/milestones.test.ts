@@ -298,12 +298,32 @@ describe('Milestones and Umbrella Feature Flags', () => {
       const updated = JSON.parse(updateOut);
       expect(updated.status).toBe('Active');
 
-      // 5. Get milestone details with member tickets via CLI
+      // 5. Get milestone details with member tickets via CLI (deduplicated shape, no redundant meta sub-object)
       const getOut = runCli(['milestone', 'get', '1', '-p', 'Core', '--json']);
       const fetched = JSON.parse(getOut);
       expect(fetched.id).toBe(1);
       expect(fetched.tickets).toHaveLength(1);
-      expect(fetched.tickets[0].meta.title).toBe('First Milestone Ticket');
+      expect(fetched.tickets[0].title).toBe('First Milestone Ticket');
+      expect(fetched.tickets[0].revision).toBeGreaterThanOrEqual(1);
+      expect(fetched.tickets[0].meta).toBeUndefined();
+
+      // 5b. CLI --include-details omits redundant detail.summary/header fields and keeps comments opt-in via --include-comments
+      runCli(['comment', '1', 'CLI milestone verification note.', '--author', 'Developer']);
+      const getDetailsOut = runCli(['milestone', 'get', '1', '-p', 'Core', '--include-details', '--json']);
+      const fetchedDetails = JSON.parse(getDetailsOut);
+      expect(fetchedDetails.tickets[0].meta).toBeUndefined();
+      expect(fetchedDetails.tickets[0].detail).toBeDefined();
+      expect(fetchedDetails.tickets[0].detail.summary).toBeUndefined();
+      expect(fetchedDetails.tickets[0].detail.title).toBeUndefined();
+      expect(fetchedDetails.tickets[0].comments).toBeUndefined();
+      expect(fetchedDetails.tickets[0].commentsCount).toBe(1);
+
+      const getCommentsOut = runCli([
+        'milestone', 'get', '1', '-p', 'Core', '--include-details', '--include-comments', '--json',
+      ]);
+      const fetchedComments = JSON.parse(getCommentsOut);
+      expect(fetchedComments.tickets[0].comments).toHaveLength(1);
+      expect(fetchedComments.tickets[0].comments[0].text).toBe('CLI milestone verification note.');
 
       // 6. Delete milestone via CLI
       const deleteOut = runCli(['milestone', 'delete', '1', '-p', 'Core', '--json']);
@@ -402,7 +422,9 @@ describe('Milestones and Umbrella Feature Flags', () => {
       const fetched = JSON.parse(getRes.result.content[0].text);
       expect(fetched.id).toBe(1);
       expect(fetched.tickets).toHaveLength(1);
-      expect(fetched.tickets[0].meta.title).toBe('MCP Linked Ticket');
+      expect(fetched.tickets[0].title).toBe('MCP Linked Ticket');
+      expect(fetched.tickets[0].revision).toBeGreaterThanOrEqual(1);
+      expect(fetched.tickets[0].meta).toBeUndefined();
 
       // 5. Update milestone via esedre_update_milestone
       const updateRes = await callRpc({
@@ -491,16 +513,18 @@ describe('Milestones and Umbrella Feature Flags', () => {
       const t0 = compactPayload.tickets[0];
       expect(t0.id).toBe(1);
       expect(t0.title).toBe('Heavy Spec Ticket');
-      expect(t0.meta.title).toBe('Heavy Spec Ticket');
+      expect(t0.revision).toBeGreaterThanOrEqual(1);
+      expect(t0.meta).toBeUndefined();
       expect(t0.summary).toBe('Concise summary for milestone view.');
       expect(t0.hasPlan).toBe(true);
       expect(t0.planMarkdown).toBeUndefined();
       expect(t0.detail).toBeUndefined();
       expect(t0.comments).toBeUndefined();
+      expect(t0.commentsCount).toBe(1);
       expect(t0.projectDescriptor).toBeUndefined();
 
-      // Expanded call with includeDetails, includePlan, includeRaw
-      const expandedRes = await callRpc({
+      // Expanded call with includeDetails (deduplicates detail.summary/headers and keeps comments opt-in)
+      const detailsOnlyRes = await callRpc({
         jsonrpc: '2.0',
         id: 11,
         method: 'tools/call',
@@ -510,6 +534,39 @@ describe('Milestones and Umbrella Feature Flags', () => {
             id: 1,
             project: 'Core',
             includeDetails: true,
+          },
+        },
+      });
+      expect(detailsOnlyRes.error).toBeUndefined();
+      const detailsOnlyPayload = JSON.parse(detailsOnlyRes.result.content[0].text);
+      const tDetails = detailsOnlyPayload.tickets[0];
+      expect(tDetails.meta).toBeUndefined();
+      expect(tDetails.summary).toBe('Concise summary for milestone view.');
+      expect(tDetails.detail).toBeDefined();
+      expect(tDetails.detail.summary).toBeUndefined();
+      expect(tDetails.detail.title).toBeUndefined();
+      expect(tDetails.detail.type).toBeUndefined();
+      expect(tDetails.detail.category).toBeUndefined();
+      expect(tDetails.detail.priority).toBeUndefined();
+      expect(tDetails.detail.complexity).toBeUndefined();
+      expect(tDetails.detail.estimatedEffort).toBeUndefined();
+      expect(tDetails.detail.breakdown).toEqual(['Step A', 'Step B']);
+      expect(tDetails.detail.technicalDetails).toEqual(['Detail 1']);
+      expect(tDetails.comments).toBeUndefined();
+      expect(tDetails.commentsCount).toBe(1);
+
+      // Expanded call with includeDetails, includeComments, includePlan, includeRaw
+      const expandedRes = await callRpc({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_get_milestone',
+          arguments: {
+            id: 1,
+            project: 'Core',
+            includeDetails: true,
+            includeComments: true,
             includePlan: true,
             includeRaw: true,
           },
@@ -518,10 +575,13 @@ describe('Milestones and Umbrella Feature Flags', () => {
       expect(expandedRes.error).toBeUndefined();
       const expandedPayload = JSON.parse(expandedRes.result.content[0].text);
       const tExpanded = expandedPayload.tickets[0];
+      expect(tExpanded.meta).toBeUndefined();
       expect(tExpanded.planMarkdown).toContain('# Implementation Plan');
       expect(tExpanded.detail).toBeDefined();
+      expect(tExpanded.detail.summary).toBeUndefined();
       expect(tExpanded.detail.raw).toContain('## Feature Breakdown');
       expect(tExpanded.comments).toHaveLength(1);
+      expect(tExpanded.commentsCount).toBeUndefined();
     });
 
     it('lazily hydrates missing .esedre/snapshot.json on read-only MCP calls and deposits existing snapshots on ese init', async () => {

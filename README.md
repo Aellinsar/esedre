@@ -273,7 +273,7 @@ To connect Esedre to **Google Antigravity**, **Claude Code**, **Cursor**, or any
 - `esedre_unlink_ticket`: Remove bi-directional relationship(s) between a source ticket and one or more target tickets (`targetTicketId` or `targetTicketIds`).
 - `esedre_move_ticket`: Move one or more tickets to another project (`ticketId` or `ticketIds`, `targetProject`, `linkOriginal`, `milestoneMode`, `milestone`, `force`), cloning all ticket artifacts, migrating intra-batch and third-party blocker links, and closing the original as `Rejected` (auto-unlinking it from its source milestone).
 - `esedre_list_milestones`: List milestones and progress metrics for a project.
-- `esedre_get_milestone`: Retrieve milestone specifications, umbrella feature flag, and compact member tickets (with optional `includeDetails`, `includePlan`, and `includeRaw` flags).
+- `esedre_get_milestone`: Retrieve milestone specifications, umbrella feature flag, and deduplicated compact member tickets (with optional `includeDetails`, `includeComments`, `includePlan`, and `includeRaw` flags).
 - `esedre_create_milestone`: Create a project milestone with optional umbrella feature flag and target date.
 - `esedre_update_milestone`: Update milestone status, title, description, or umbrella feature flag.
 - `esedre_add_comment`, `esedre_update_comment`, & `esedre_delete_comment`: Append, edit (`editedAt`), or delete developer or LLM agent verification notes via inline `text` / `content` / `comment` or `file` path (with automatic single-line `\\n` line-break normalization).

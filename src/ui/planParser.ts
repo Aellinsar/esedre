@@ -30,6 +30,77 @@ export interface ParsedPlanData {
   rawMarkdown: string;
 }
 
+const INLINE_SUMMARY_META_LINE_RE =
+  /^[ \t]*\*\*(?:Project|Type|Category|Priority|Milestone|Complexity|(?:Estimated\s+)?Effort|Status|(?:Feature\s+)?Flag|Submitted\s+By)\*\*:\s*[^\n]*$/i;
+
+function stripSummaryInlineMetadata(text: string): string {
+  if (!text) return '';
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  let end = lines.length;
+  let hadTrailingDivider = false;
+
+  while (end > 0) {
+    const trimmed = lines[end - 1].trim();
+    if (!trimmed) {
+      end--;
+    } else if (/^---+\s*$/.test(trimmed)) {
+      hadTrailingDivider = true;
+      end--;
+    } else {
+      break;
+    }
+  }
+
+  let scan = end;
+  let metaLineCount = 0;
+  let firstMetaIdx = -1;
+  while (scan > 0) {
+    const rawLine = lines[scan - 1];
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^---+\s*$/.test(trimmed)) {
+      scan--;
+      continue;
+    }
+    if (INLINE_SUMMARY_META_LINE_RE.test(rawLine)) {
+      metaLineCount++;
+      firstMetaIdx = scan - 1;
+      scan--;
+      continue;
+    }
+    break;
+  }
+
+  if (firstMetaIdx >= 0) {
+    const precededByBlankOrDivider =
+      firstMetaIdx === 0 ||
+      !lines[firstMetaIdx - 1].trim() ||
+      /^---+\s*$/.test(lines[firstMetaIdx - 1].trim());
+    if (precededByBlankOrDivider && (metaLineCount >= 2 || (metaLineCount >= 1 && hadTrailingDivider))) {
+      end = firstMetaIdx;
+      while (end > 0) {
+        const trimmed = lines[end - 1].trim();
+        if (!trimmed || /^---+\s*$/.test(trimmed)) {
+          end--;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  let start = 0;
+  while (start < end) {
+    const trimmed = lines[start].trim();
+    if (!trimmed || /^---+\s*$/.test(trimmed)) {
+      start++;
+    } else {
+      break;
+    }
+  }
+
+  return lines.slice(start, end).join('\n').trim();
+}
+
 export function parsePlannedWorkMarkdown(
   raw: string = '',
   includeModularTickets = true,
@@ -156,7 +227,7 @@ export function parsePlannedWorkMarkdown(
       }
       if (isNaN(num)) continue;
 
-      const detailRaw = detailsMap[ticketId] || '';
+      const detailRaw = (detailsMap[ticketId] || '').replace(/^\uFEFF/, '');
 
       const rationaleMatch = detailRaw.match(/(?:##|###)\s*(?:Summary|Rationale)\s*\n([\s\S]*?)(?=\n##|\n###|\n#|$)/i) || detailRaw.match(/(?:##|###)\s*(?:Problem(?:\s+Statement)?|Overview|Background|Context|Motivation|Description|Issue|Symptom|Goal|Objective|Executive\s+Summary)\s*\n([\s\S]*?)(?=\n##|\n###|\n#|$)/i);
 
@@ -246,7 +317,9 @@ export function parsePlannedWorkMarkdown(
         ? (meta as any).summary.trim()
         : undefined;
       const effectiveRationale = rationaleMatch
-        ? rationaleMatch[1].trim().replace(/^Summary to be defined\.?[ \t]*\r?\n+(?=\S)/i, '').trim()
+        ? stripSummaryInlineMetadata(
+            rationaleMatch[1].trim().replace(/^Summary to be defined\.?[ \t]*\r?\n+(?=\S)/i, '').trim()
+          )
         : (!bdMatch && !techMatch && !standaloneTechMatch && !standaloneOqMatch && detailRaw)
         ? detailRaw.trim()
         : metaSummary;

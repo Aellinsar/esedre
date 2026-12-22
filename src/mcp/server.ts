@@ -1253,14 +1253,15 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_get_milestone',
-        description: 'Retrieve milestone details and member ticket summaries by ID or title. Defaults to compact member ticket summaries; pass includeDetails, includePlan, or includeRaw to expand.',
+        description: 'Retrieve milestone details and member ticket summaries by ID or title. Defaults to compact member ticket summaries; pass includeDetails, includeComments, includePlan, or includeRaw to expand.',
         inputSchema: {
           type: 'object',
           properties: {
             id: { type: ['number', 'integer', 'string'], description: 'Milestone ID or title' },
             milestoneId: { type: ['number', 'integer', 'string'], description: 'Alias for id: Milestone ID or title' },
             project: { type: 'string', description: 'Project code' },
-            includeDetails: { type: 'boolean', description: 'When true, includes full parsed detail (featureBreakdown, technicalDetails, openQuestions) and comments for each member ticket (default: false)' },
+            includeDetails: { type: 'boolean', description: 'When true, includes parsed specification detail (breakdown, technicalDetails, openQuestions) for each member ticket without duplicating top-level summary/metadata fields (default: false)' },
+            includeComments: { type: 'boolean', description: 'When true, includes the comments array for each member ticket (default: false; emits commentsCount when comments exist)' },
             includePlan: { type: 'boolean', description: 'When true, includes implementation plan markdown (planMarkdown) for each member ticket (default: false)' },
             includeRaw: { type: 'boolean', description: 'When true, includes raw markdown (detail.raw) for each member ticket (default: false)' },
           },
@@ -1668,9 +1669,10 @@ export class EsedreMcpServer {
 
   private async formatMcpMilestoneTicket(
     t: EsedreTicket,
-    options: { includeDetails?: boolean; includePlan?: boolean; includeRaw?: boolean }
+    options: { includeDetails?: boolean; includeComments?: boolean; includePlan?: boolean; includeRaw?: boolean }
   ): Promise<any> {
     const includeDetails = Boolean(options.includeDetails);
+    const includeComments = Boolean(options.includeComments);
     const includePlan = Boolean(options.includePlan);
     const includeRaw = options.includeRaw !== undefined ? Boolean(options.includeRaw) : false;
 
@@ -1689,41 +1691,31 @@ export class EsedreMcpServer {
     const ticketType = t.meta.type || (t.meta as any).category || 'Feature';
     const sha1 = t.sha1 || t.meta.sha1;
     const sanitizedLease = t.lease ? (this.sanitizeMcpLease(t.lease) as TicketLease) : undefined;
-
-    const compactMeta: Record<string, any> = {
-      id: t.meta.id,
-      title: t.meta.title,
-      type: ticketType,
-      category: ticketType,
-      status: t.meta.status,
-      ...(t.meta.priority ? { priority: t.meta.priority } : {}),
-      ...(t.meta.complexity && (!isTerminalTicketStatus(t.meta.status) || includeDetails)
-        ? { complexity: t.meta.complexity }
-        : {}),
-      ...(t.meta.estimatedEffort && (!isTerminalTicketStatus(t.meta.status) || includeDetails)
-        ? { estimatedEffort: t.meta.estimatedEffort }
-        : {}),
-      ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
-      ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
-      ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
-      ...(t.meta.branch ? { branch: t.meta.branch } : {}),
-      ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0 ? { commits: t.meta.commits } : {}),
-      ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
-      project: projectCode,
-      ...(t.meta.revision !== undefined ? { revision: t.meta.revision } : {}),
-      ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
-    };
+    const commentsCount = Array.isArray(t.comments) ? t.comments.length : 0;
 
     let detailField: any = undefined;
     if (includeDetails && t.detail) {
+      const {
+        summary: _summary,
+        title: _title,
+        type: _type,
+        category: _category,
+        priority: _priority,
+        complexity: _complexity,
+        estimatedEffort: _estimatedEffort,
+        raw: rawMarkdown,
+        hasUnparsedMarkdown: _unparsed,
+        ...specDetail
+      } = t.detail;
       if (includeRaw) {
-        const { hasUnparsedMarkdown: _unparsed, ...fullDetail } = t.detail;
-        detailField = { ...fullDetail };
+        detailField = {
+          ...specDetail,
+          ...(rawMarkdown !== undefined ? { raw: rawMarkdown } : {}),
+        };
       } else {
         const hasUnparsed = this.hasOmittedRichMarkdown(t.detail);
-        const { raw: _raw, ...cleanDetail } = t.detail;
         detailField = {
-          ...cleanDetail,
+          ...specDetail,
           ...(hasUnparsed ? { hasUnparsedMarkdown: true } : {}),
         };
       }
@@ -1742,14 +1734,22 @@ export class EsedreMcpServer {
         ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
         ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
         ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
+        ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+        ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0 ? { commits: t.meta.commits } : {}),
+        ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
         project: projectCode,
+        ...(t.meta.revision !== undefined ? { revision: t.meta.revision } : {}),
         hasPlan,
         ...(includePlan ? { planMarkdown: planMarkdown || null } : {}),
         ...(detailField ? { detail: detailField } : {}),
+        ...(includeComments
+          ? { comments: t.comments || [] }
+          : commentsCount > 0
+            ? { commentsCount }
+            : {}),
         ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
         ...(sanitizedLease ? { lease: sanitizedLease } : {}),
         sha1,
-        meta: compactMeta,
       };
     }
 
@@ -1769,16 +1769,21 @@ export class EsedreMcpServer {
       ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0 ? { commits: t.meta.commits } : {}),
       ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
       project: projectCode,
+      ...(t.meta.revision !== undefined ? { revision: t.meta.revision } : {}),
       ...(t.detail?.summary ? { summary: t.detail.summary } : {}),
       hasPlan,
       ...(includePlan ? { planMarkdown: planMarkdown || null } : {}),
       ...(detailField ? { detail: detailField } : {}),
-      ...(includeDetails ? { comments: t.comments || [] } : {}),
+      ...(includeComments
+        ? { comments: t.comments || [] }
+        : commentsCount > 0
+          ? { commentsCount }
+          : {}),
+      ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
       ...(sanitizedLease ? { lease: sanitizedLease } : {}),
       sha1,
       isBlocked: Boolean(t.isBlocked),
       ...(t.links && t.links.length > 0 ? { links: t.links } : {}),
-      meta: compactMeta,
     };
   }
 
@@ -2527,6 +2532,7 @@ export class EsedreMcpServer {
           rawTickets.map((t) =>
             this.formatMcpMilestoneTicket(t, {
               includeDetails: args.includeDetails,
+              includeComments: args.includeComments,
               includePlan: args.includePlan,
               includeRaw: args.includeRaw,
             })
