@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Deduplicated Milestone Payloads & Opt-In `includeComments` (Ticket #150)**:
+  - Hoisted `revision` (plus `branch`, `commits`, `prs`, and `completedAt`) to the top level of member tickets in `esedre_get_milestone` and `ese milestone get --json`, removing the duplicate `meta` sub-object and omitting redundant `detail.summary` and header fields when `includeDetails: true`.
+  - Added opt-in `includeComments` on `esedre_get_milestone` and `--include-comments` on `ese milestone get` (defaulting to `false` with `commentsCount` emitted when comments exist) so multi-ticket milestones stay within inline LLM tool output budgets.
+- **Same-Host `sessionId` Relay Lease Handover (Ticket #142)**:
+  - Recognized matching non-empty `sessionId` on the same `hostname` across `claim`, `renew`, and `release` so relayed agent sessions adopt pre-claimed leases cleanly without requiring `force: true`.
+- **Milestone List Progress Counters & Atomic Batch Ticket Creation (Tickets #139, #141)**:
+  - Added `totalTickets`, `completedTickets`, and `progressPercent` to `esedre_list_milestones` and `ese milestone list --json`.
+  - Added `tickets[]` atomic batch creation with deterministic sequential IDs and a single snapshot refresh on `esedre_create_ticket`, `POST /api/planning/tickets`, and `StorageAdapter.createTickets`.
+- **Derived Disk Search Cache, Filter Pushdown & Retro-Ticketing on Create (Tickets #137, #138)**:
+  - Added per-location derived disk ticket indices under `~/.esedre/cache/tickets-v1/` (schema v2) with `allowedProjects` and `includeCompleted` filter pushdown.
+  - Added optional initial `status` (stamping `completedAt` at revision 1 when `Completed`) and initial `comment`/`notes` on `ese create` and `esedre_create_ticket`.
+
+### Fixed
+- **Prevent & Strip Legacy Inline Metadata Blocks in Ticket Summaries (Ticket #151)**:
+  - Added `Project` to `PREAMBLE_META_LINE_RE` in `splitDetailPreamble()` so `**Project**: ...` preambles are not dumped into `### Summary`.
+  - Stripped leading UTF-8 BOM (`\uFEFF`) on `detail.md` parsing/reconciliation, stripped trailing legacy inline metadata blocks and `---` dividers from parsed summaries across `FilesystemStorageAdapter` and UI `planParser.ts`, healed misplaced summary metadata blocks into the preamble on subsequent ticket updates, and bumped `TICKET_DISK_CACHE_SCHEMA_VERSION` to `2` to auto-invalidate stale cached summaries.
+- **Resolve Attached Commit Branch From Local Git & Align MCP Schema Descriptions (Tickets #140, #143)**:
+  - Resolved attached commit branches directly from local Git (`detectCommitBranch`) instead of falling back to stale `meta.branch`, and aligned MCP `search` and `detail` schema descriptions with round-trip regression tests.
+
+### Changed
+- **Node Toolchain & Vite 8 Build Upgrade (Ticket #136)**:
+  - Upgraded the Node toolchain, Vite 8 build configuration, and test runner scripts.
+
 ## [2.0.0] - 2026-12-01
 
 ### Added

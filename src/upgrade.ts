@@ -794,6 +794,7 @@ export function setupSkill(targetDir: string, options: { force?: boolean } = {})
         !currentContent.includes('hasPlan: boolean') ||
         !currentContent.includes('[-m|--milestone <name|none>] [--flag <flag|none>]') ||
         !currentContent.includes('--include-details') ||
+        !currentContent.includes('--include-comments') ||
         !currentContent.includes('\`text\`/\`content\`/\`comment\`') ||
         !currentContent.includes('--content "Verified implementation."') ||
         !currentContent.includes('esedre_snapshot')));
