@@ -131,6 +131,10 @@ export interface UpdateTicketInput
   planMarkdown?: string | null;
 }
 
+export interface UpdateTicketsOptions {
+  lastHashes?: Record<string, string>;
+}
+
 export interface StorageAdapter {
   listTickets(filter?: ListTicketsFilter): Promise<EsedreTicket[]>;
   getTicket(id: number | string): Promise<EsedreTicket | null>;
@@ -141,6 +145,11 @@ export interface StorageAdapter {
     updates: UpdateTicketInput,
     lastHash?: string
   ): Promise<EsedreTicket>;
+  updateTickets?(
+    ids: Array<number | string>,
+    updates: UpdateTicketInput,
+    options?: UpdateTicketsOptions
+  ): Promise<EsedreTicket[]>;
   moveTickets(input: MoveTicketsInput): Promise<MoveTicketsResult>;
   getPlan(id: number | string): Promise<string | null>;
   savePlan(id: number | string, planMarkdown: string, lastHash?: string): Promise<void>;

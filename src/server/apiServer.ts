@@ -957,9 +957,46 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
         }
 
         if (pathname === '/api/planning/update-meta') {
-          const { ticketId, updates, lastHash, force } = body;
+          const { ticketId, ticketIds, updates, lastHash, lastHashes, force } = body || {};
+          if (Array.isArray(ticketIds)) {
+            if (ticketIds.length === 0) {
+              sendJson(res, 400, { error: 'ticketIds must contain at least one ticket ID.' });
+              return true;
+            }
+            if (lastHash !== undefined && !force && ticketIds.length > 1) {
+              sendJson(res, 400, {
+                error:
+                  'lastHash optimistic concurrency check is only supported when updating a single ticket. Use lastHashes for batch updates.',
+              });
+              return true;
+            }
+            invalidateApiCache();
+            let effectiveLastHashes =
+              !force && lastHashes && typeof lastHashes === 'object' && !Array.isArray(lastHashes)
+                ? (lastHashes as Record<string, string>)
+                : undefined;
+            if (!force && lastHash !== undefined && ticketIds.length === 1 && !effectiveLastHashes) {
+              effectiveLastHashes = { [String(ticketIds[0])]: String(lastHash) };
+            }
+            let updatedList: EsedreTicket[];
+            if (reqStorage.updateTickets) {
+              updatedList = await reqStorage.updateTickets(
+                ticketIds,
+                updates,
+                effectiveLastHashes ? { lastHashes: effectiveLastHashes } : undefined
+              );
+            } else {
+              updatedList = [];
+              for (const tid of ticketIds) {
+                const h = effectiveLastHashes ? effectiveLastHashes[String(tid)] : undefined;
+                updatedList.push(await reqStorage.updateTicket(tid, updates, h));
+              }
+            }
+            sendJson(res, 200, { count: updatedList.length, tickets: updatedList });
+            return true;
+          }
           if (!ticketId) {
-            sendJson(res, 400, { error: 'ticketId is required.' });
+            sendJson(res, 400, { error: 'ticketId is required (or provide ticketIds).' });
             return true;
           }
           invalidateApiCache();

@@ -93,8 +93,8 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}create${colors.reset}      --title "..." [-p|--project <code>] [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--comment "..."] [--link <rel>:<targetId>] [--json]
                Mint a new roadmap ticket with sequential numeric ID.
 
-  ${colors.bold}update${colors.reset}      <id> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b|none>] [--commit <sha|HEAD|url>] [--unlink-commit <sha|all>] [--pr <n|url>] [--unlink-pr <n|all>] [--comment "..."] [--link <rel>:<targetId>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--include-content] [--json]
-               Mutate ticket status, type, priority, title, complexity, effort, summary, detail, plan, Git provenance, active state, feature flag, comment, or links with OCC protection.
+  ${colors.bold}update${colors.reset}      <id...> [-s|--status <status>] [-t|--type <type>] [-P|--priority <prio>] [--title "..."] [--complexity <c>] [--effort "<e>"] [--summary "<s>"] [--detail "<md>"] [--file <path>] [--plan "<md>"] [--plan-file <path>] [--branch <b|none>] [--commit <sha|HEAD|url>] [--unlink-commit <sha|all>] [--pr <n|url>] [--unlink-pr <n|all>] [--comment "..."] [--link <rel>:<targetId>] [--in-dev] [--flag <name>] [--last-hash <sha1>] [--force] [--include-content] [--json]
+               Mutate one or more tickets' shared status, type, priority, milestone, Git provenance, active state, feature flag, comment, or links (single-ticket mode also supports title, summary, detail, plan, and --last-hash OCC).
 
   ${colors.bold}comment${colors.reset}     [<id> ["<text>"] | edit <id> <commentId> "<text>" | delete <id> <commentId>] [--file <path>] [--text|--content "..."] [--author "..."] [--json]
                Append, edit, or delete a research finding, test verification, or note in ticket history.
@@ -120,7 +120,7 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
   ${colors.bold}milestone${colors.reset}   [list | get <id> | create | update <id> | delete <id>] [options] [--json]
                Manage project milestones with optional umbrella feature flags.
                • list:   ese milestone list [-p <project>]
-               • get:    ese milestone get <id> [-p <project>] [--include-details] [--include-comments] [--include-plan] [--include-raw]
+               • get:    ese milestone get <id> [-p <project>] [--compact] [--include-details] [--include-comments] [--include-plan] [--include-raw]
                • create: ese milestone create --title "..." [-p <project>] [--flag <name>] [--status <status>] [--target-date <date>] [--desc "..."]
                • update: ese milestone update <id> [--title "..."] [--flag <name>] [--status <status>] [--target-date <date>] [--desc "..."]
                • delete: ese milestone delete <id> [-p <project>]
@@ -1949,9 +1949,12 @@ async function main(): Promise<void> {
         }
         if (isJson) {
           console.log(JSON.stringify(tickets.map((t) => {
+            const projectCode = t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED';
+            const ticketKey = `${projectCode}-${t.meta.id}`;
             if (isCompact) {
               return {
                 id: t.meta.id,
+                ticketKey,
                 title: normalizeDashesAndMojibake(t.meta.title),
                 type: t.meta.type || t.meta.category,
                 category: t.meta.type || t.meta.category,
@@ -1962,7 +1965,7 @@ async function main(): Promise<void> {
                 ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
                 ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
                 ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
-                project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
+                project: projectCode,
                 sha1: t.sha1 || t.meta.sha1,
                 ...(t.isBlocked ? { isBlocked: true } : {}),
                 ...(t.links && t.links.length > 0 ? { linkCount: t.links.length } : {}),
@@ -1971,6 +1974,7 @@ async function main(): Promise<void> {
             }
             return {
               id: t.meta.id,
+              ticketKey,
               title: normalizeDashesAndMojibake(t.meta.title),
               type: t.meta.type || t.meta.category,
               category: t.meta.type || t.meta.category,
@@ -1981,7 +1985,7 @@ async function main(): Promise<void> {
               milestone: t.meta.milestone,
               featureFlag: t.meta.featureFlag,
               inheritedFeatureFlag: t.meta.inheritedFeatureFlag,
-              project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
+              project: projectCode,
               sha1: t.sha1 || t.meta.sha1,
               isBlocked: t.isBlocked,
               links: t.links,
@@ -2221,13 +2225,29 @@ async function main(): Promise<void> {
       }
 
       case 'update': {
-        const idStr = positionals[0];
-        if (!idStr) {
-          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese update 12 --status "Completed" or ese update Core-12)${colors.reset}`);
+        if (positionals.length === 0) {
+          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese update 12 --status "Completed" or ese update Core-12 Core-13 --commit HEAD)${colors.reset}`);
           process.exit(1);
         }
         const projectFlag = flags['project'] as string;
-        const lookupKey = projectFlag && /^\d+$/.test(idStr) ? `${projectFlag}-${idStr}` : idStr;
+        const lookupKeys: string[] = [];
+        const seenLookupKeys = new Set<string>();
+        for (const rawId of positionals) {
+          const clean = rawId.trim().replace(/^#/, '');
+          if (!clean) continue;
+          const qualified = projectFlag && /^\d+$/.test(clean) ? `${projectFlag}-${clean}` : clean;
+          const lower = qualified.toLowerCase();
+          if (!seenLookupKeys.has(lower)) {
+            seenLookupKeys.add(lower);
+            lookupKeys.push(qualified);
+          }
+        }
+        if (lookupKeys.length === 0) {
+          console.error(`${colors.red}Error: Ticket ID is required (e.g. ese update 12 --status "Completed" or ese update Core-12)${colors.reset}`);
+          process.exit(1);
+        }
+        const isBatchCliUpdate = lookupKeys.length > 1;
+        const lookupKey = lookupKeys[0];
 
         const status = flags['status'] as TicketStatus;
         const title = flags['title'] !== undefined ? normalizeDashesAndMojibake(String(flags['title'])) : undefined;
@@ -2238,6 +2258,26 @@ async function main(): Promise<void> {
         const rawMilestone = flags['milestone'] !== undefined ? flags['milestone'] : flags['m'];
         const isForce = Boolean(flags['force']);
         const lastHash = isForce ? undefined : (flags['last-hash'] as string);
+
+        if (isBatchCliUpdate) {
+          if (lastHash !== undefined) {
+            const msg = 'Error: --last-hash is only supported when updating a single ticket.';
+            console.error(isJson ? JSON.stringify({ error: msg }) : `${colors.red}${msg}${colors.reset}`);
+            process.exit(1);
+          }
+          const forbidden: string[] = [];
+          if (title !== undefined) forbidden.push('--title');
+          if (flags['summary'] !== undefined) forbidden.push('--summary');
+          if (flags['detail'] !== undefined || flags['file'] !== undefined) forbidden.push('--detail/--file');
+          if (flags['plan'] !== undefined || flags['plan-file'] !== undefined || flags['planFile'] !== undefined) {
+            forbidden.push('--plan/--plan-file');
+          }
+          if (forbidden.length > 0) {
+            const msg = `Error: Per-ticket content flags (${forbidden.join(', ')}) cannot be applied to multiple tickets at once.`;
+            console.error(isJson ? JSON.stringify({ error: msg }) : `${colors.red}${msg}${colors.reset}`);
+            process.exit(1);
+          }
+        }
 
         const updates: any = {};
         const type = ((flags['type'] as TicketType) || (flags['category'] as TicketType)) || undefined;
@@ -2346,6 +2386,174 @@ async function main(): Promise<void> {
         if (Object.keys(updates).length === 0 && !inlineCommentArg && !updateLinkSpecs) {
           console.error(`${colors.red}Error: No update fields specified for Ticket #${lookupKey}${colors.reset}`);
           process.exit(1);
+        }
+
+        if (isBatchCliUpdate) {
+          let updatedList: any[];
+          if (Object.keys(updates).length > 0) {
+            if (storage.updateTickets) {
+              updatedList = await storage.updateTickets(lookupKeys, updates);
+            } else {
+              updatedList = [];
+              for (const k of lookupKeys) {
+                updatedList.push(await storage.updateTicket(k, updates));
+              }
+            }
+          } else {
+            updatedList = [];
+            for (const k of lookupKeys) {
+              const t = await storage.getTicket(k);
+              if (!t) {
+                console.error(`${colors.red}Error: Ticket #${k} not found.${colors.reset}`);
+                process.exit(1);
+              }
+              updatedList.push(t);
+            }
+          }
+
+          const affectedProjects = new Set<string>();
+          const canonicalKeys: string[] = [];
+          for (const item of updatedList) {
+            const pCode =
+              item.projectDescriptor?.code ||
+              item.meta.project ||
+              projectFlag ||
+              discovered.config?.projectCode;
+            if (pCode) affectedProjects.add(pCode);
+            canonicalKeys.push(pCode ? `${pCode}-${item.meta.id}` : String(item.meta.id));
+            if (status) {
+              for (const lnk of item.meta.links || []) {
+                if (lnk.targetProject) affectedProjects.add(lnk.targetProject);
+              }
+            }
+          }
+
+          if (inlineCommentArg && String(inlineCommentArg).trim()) {
+            const author =
+              (flags['author'] as string) ||
+              (flags['by'] as string) ||
+              discovered.config?.defaultAuthor ||
+              'User';
+            for (const key of canonicalKeys) {
+              await storage.addComment(key, {
+                author,
+                text: normalizeCliMultiline(String(inlineCommentArg)),
+              });
+            }
+          }
+
+          if (updateLinkSpecs && updateLinkSpecs.length > 0) {
+            const author =
+              (flags['author'] as string) ||
+              (flags['by'] as string) ||
+              discovered.config?.defaultAuthor ||
+              'User';
+            const byRelation = new Map<TicketLinkRelation, string[]>();
+            for (const spec of updateLinkSpecs) {
+              if (!byRelation.has(spec.relation)) byRelation.set(spec.relation, []);
+              byRelation.get(spec.relation)!.push(spec.targetTicketId);
+            }
+            for (let i = 0; i < canonicalKeys.length; i++) {
+              const key = canonicalKeys[i];
+              const pCode =
+                updatedList[i].projectDescriptor?.code ||
+                updatedList[i].meta.project ||
+                projectFlag ||
+                discovered.config?.projectCode;
+              for (const [rel, tIds] of byRelation.entries()) {
+                const linkRes = storage.addTicketLinks
+                  ? await storage.addTicketLinks(key, rel, tIds, { author, project: pCode })
+                  : await (async () => {
+                      const targets = [];
+                      let lastSrc!: any;
+                      for (const tid of tIds) {
+                        const r = await storage.addTicketLink(key, rel, tid, { author, project: pCode });
+                        lastSrc = r.source;
+                        if (r.target) targets.push(r.target);
+                      }
+                      return { source: lastSrc, targets };
+                    })();
+                for (const t of linkRes.targets) {
+                  const tProj = t?.projectDescriptor?.code || t?.meta?.project;
+                  if (tProj) affectedProjects.add(tProj);
+                }
+              }
+            }
+          }
+
+          if (inlineCommentArg || (updateLinkSpecs && updateLinkSpecs.length > 0)) {
+            updatedList = await Promise.all(
+              canonicalKeys.map(async (key, idx) => (await storage.getTicket(key)) || updatedList[idx])
+            );
+          }
+
+          await refreshCliSnapshotAfterMutation(storage, discovered, Array.from(affectedProjects));
+
+          const includePlan = Boolean(
+            flags['include-plan'] || flags['includePlan'] || flags['include-plans'] || flags['includePlans']
+          );
+          const includeDetails = Boolean(flags['include-details'] || flags['includeDetails']);
+          const includeContent = Boolean(flags['include-content'] || flags['includeContent'] || flags['full']);
+          const includeRaw = Boolean(flags['include-raw'] || flags['includeRaw'] || flags['raw']);
+          const expandItems = includePlan || includeDetails || includeContent || includeRaw;
+
+          if (isJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  count: updatedList.length,
+                  updated: updatedList.map((item) => {
+                    if (expandItems) {
+                      return formatCompactCliMutationTicket(item, {
+                        includePlan,
+                        includeDetails,
+                        includeContent,
+                        includeRaw,
+                      });
+                    }
+                    const pCode = item.projectDescriptor?.code || item.meta.project || 'UNASSIGNED';
+                    return {
+                      ticketKey: `${pCode}-${item.meta.id}`,
+                      id: item.meta.id,
+                      project: pCode,
+                      title: item.meta.title,
+                      status: item.meta.status,
+                      revision: item.meta.revision,
+                      sha1: item.sha1 || item.meta.sha1,
+                      ...(flags['priority'] !== undefined ? { priority: item.meta.priority ?? null } : {}),
+                      ...(rawMilestone !== undefined ? { milestone: item.meta.milestone ?? null } : {}),
+                      ...(flag !== undefined ? { featureFlag: item.meta.featureFlag ?? null } : {}),
+                      ...(typeof flags['branch'] === 'string' ? { branch: item.meta.branch ?? null } : {}),
+                      ...(addCommits || removeCommits
+                        ? { commitsCount: Array.isArray(item.meta.commits) ? item.meta.commits.length : 0 }
+                        : {}),
+                      ...(addPrs || removePrs
+                        ? { prsCount: Array.isArray(item.meta.prs) ? item.meta.prs.length : 0 }
+                        : {}),
+                      ...(inlineCommentArg
+                        ? { commentsCount: Array.isArray(item.comments) ? item.comments.length : 0 }
+                        : {}),
+                      ...(updateLinkSpecs && updateLinkSpecs.length > 0
+                        ? { linksCount: Array.isArray(item.links) ? item.links.length : 0 }
+                        : {}),
+                    };
+                  }),
+                  affectedProjects: Array.from(affectedProjects),
+                },
+                null,
+                2
+              )
+            );
+          } else {
+            const summaryList = updatedList
+              .map((item) => {
+                const pCode = item.projectDescriptor?.code || item.meta.project || 'Ticket';
+                return `${pCode}-${item.meta.id} (${item.sha1?.slice(0, 8)})`;
+              })
+              .join(', ');
+            console.log(`${colors.green}✔ Updated ${updatedList.length} tickets: ${summaryList}${colors.reset}`);
+          }
+          return;
         }
 
         let updated =
@@ -2491,6 +2699,7 @@ async function main(): Promise<void> {
             await refreshCliSnapshotAfterMutation(storage, discovered, [discovered.config.projectCode, milestone.project]);
           }
           if (isJson) {
+            const isCompact = Boolean(flags['compact']);
             const includeDetails = Boolean(flags['include-details'] || flags['includeDetails']);
             const includeComments = Boolean(flags['include-comments'] || flags['includeComments']);
             const includePlan = Boolean(flags['include-plan'] || flags['includePlan']);
@@ -2501,6 +2710,7 @@ async function main(): Promise<void> {
             const compactTickets = tickets.map((t) => {
               const hasPlan = Boolean(t.planMarkdown && t.planMarkdown.trim().length > 0);
               const projectCode = t.projectDescriptor?.code || t.meta.project || milestone.project;
+              const ticketKey = `${projectCode}-${t.meta.id}`;
               const ticketType = t.meta.type || t.meta.category;
               const commentsCount = Array.isArray(t.comments) ? t.comments.length : 0;
               let detailField: any = undefined;
@@ -2522,8 +2732,43 @@ async function main(): Promise<void> {
               } else if (includeRaw && t.detail?.raw !== undefined) {
                 detailField = { raw: t.detail.raw };
               }
+              if (isCompact && !includeDetails) {
+                return {
+                  id: t.meta.id,
+                  ticketKey,
+                  title: t.meta.title,
+                  type: ticketType,
+                  category: ticketType,
+                  status: t.meta.status,
+                  ...(t.meta.priority ? { priority: t.meta.priority } : {}),
+                  ...(t.meta.complexity ? { complexity: t.meta.complexity } : {}),
+                  ...(t.meta.estimatedEffort ? { effort: t.meta.estimatedEffort } : {}),
+                  ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+                  ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
+                  ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
+                  ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+                  ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0 ? { commits: t.meta.commits } : {}),
+                  ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
+                  project: projectCode,
+                  ...(t.meta.revision !== undefined ? { revision: t.meta.revision } : {}),
+                  hasPlan,
+                  ...(includePlan ? { planMarkdown: t.planMarkdown || null } : {}),
+                  ...(detailField ? { detail: detailField } : {}),
+                  ...(includeComments
+                    ? { comments: t.comments || [] }
+                    : commentsCount > 0
+                      ? { commentsCount }
+                      : {}),
+                  ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
+                  ...(t.isBlocked ? { isBlocked: true } : {}),
+                  ...(t.links && t.links.length > 0 ? { linkCount: t.links.length } : {}),
+                  ...(t.lease ? { leasedBy: t.lease.holder } : {}),
+                  sha1: t.sha1 || t.meta.sha1,
+                };
+              }
               return {
                 id: t.meta.id,
+                ticketKey,
                 title: t.meta.title,
                 type: ticketType,
                 category: ticketType,

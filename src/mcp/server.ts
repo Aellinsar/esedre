@@ -354,6 +354,16 @@ export class EsedreMcpServer {
               },
             };
           }
+          if (err && typeof err.code === 'number' && err.code === -32602) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32602,
+                message: `Error executing ${toolName}: ${err.message}`,
+              },
+            };
+          }
           return {
             jsonrpc: '2.0',
             id,
@@ -924,7 +934,7 @@ export class EsedreMcpServer {
     return [
       {
         name: 'esedre_list_tickets',
-        description: 'List roadmap tickets with optional project code, status, type, category, or search query.',
+        description: 'List roadmap tickets with optional project code, status, type, category, or search query. Includes Completed and Rejected tickets by default (even with search); pass includeCompleted: false or status: "active" to filter to open work.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -942,7 +952,7 @@ export class EsedreMcpServer {
             leasedBy: { type: 'string', description: 'Filter tickets leased by a specific holder identity' },
             includePlan: { type: 'boolean', description: 'When true, includes implementation plan markdown (planMarkdown) for each ticket' },
             compact: { type: 'boolean', description: 'When true, returns compact index records omitting summaries and hydrated link arrays (default: false for active tickets, true for terminal tickets)' },
-            includeCompleted: { type: 'boolean', description: 'When false, omits Completed and Rejected tickets (default: true)' },
+            includeCompleted: { type: 'boolean', description: 'When false, omits Completed and Rejected tickets (default: true, including when search is specified)' },
           },
         },
       },
@@ -1109,13 +1119,23 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_update_ticket',
-        description: 'Update an existing ticket state (status, type, title, complexity, effort, active planning flag, feature flag, summary, detail, or plan). Omits planMarkdown and unchanged detail/comments from the response by default (pass includeContent: true to echo full content).',
+        description: 'Update one or more existing tickets (status, type, priority, milestone, Git provenance, comment, links, or single-ticket title/summary/detail/plan). Pass ticketId for a single ticket, or pass ticketIds[] to apply shared metadata/provenance updates atomically across multiple tickets with a single snapshot refresh and compact confirmation response.',
         inputSchema: {
           type: 'object',
           properties: {
-            ticketId: { type: ['number', 'integer', 'string'], description: 'Numeric ticket ID or compound key' },
+            ticketId: { type: ['number', 'integer', 'string'], description: 'Numeric ticket ID or compound key (for single-ticket update)' },
             id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: numeric ticket ID or compound key' },
-            project: { type: 'string', description: 'Optional project code when numeric ticketId is used' },
+            ticketIds: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Batch array of numeric ticket IDs or compound keys to update atomically with shared fields (branch, commit/commits, pr/prs, milestone, status, priority, featureFlag, comment/notes, links) and a single snapshot refresh',
+            },
+            ids: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Alias for ticketIds: batch array of ticket IDs or compound keys',
+            },
+            project: { type: 'string', description: 'Optional project code when numeric ticketId or ticketIds are used' },
             status: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'] },
             type: { type: 'string', enum: ['Feature', 'Platform', 'Tools', 'Idea', 'Bug'] },
             category: { type: 'string', enum: ['Feature', 'Platform', 'Tools', 'Idea', 'Bug'] },
@@ -1185,7 +1205,12 @@ export class EsedreMcpServer {
             includeDetails: { type: 'boolean', description: 'When true, includes parsed detail and comments even when detail was not modified in this update (default: false)' },
             includeContent: { type: 'boolean', description: 'When true, includes both parsed detail/comments and planMarkdown in the response (default: false)' },
             includeRaw: { type: 'boolean', description: 'When true, includes raw unparsed markdown in ticket.detail.raw (default: false)' },
-            lastHash: { type: 'string', description: 'Optimistic concurrency control: last known sha1 hash of the ticket' },
+            lastHash: { type: 'string', description: 'Optimistic concurrency control: last known sha1 hash of the ticket (single-ticket mode only)' },
+            lastHashes: {
+              type: 'object',
+              additionalProperties: { type: 'string' },
+              description: 'Optional per-ticket OCC sha1 map keyed by ticket key or ID (e.g. { "Core-12": "abc1234" }) for atomic batch updates via ticketIds[]',
+            },
           },
         },
       },
@@ -1253,13 +1278,14 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_get_milestone',
-        description: 'Retrieve milestone details and member ticket summaries by ID or title. Defaults to compact member ticket summaries; pass includeDetails, includeComments, includePlan, or includeRaw to expand.',
+        description: 'Retrieve milestone details and member ticket summaries by ID or title. Defaults to summary member tickets; pass compact: true to omit multi-paragraph summaries and verbose links[] arrays (matching esedre_list_tickets), or pass includeDetails, includeComments, includePlan, or includeRaw to expand.',
         inputSchema: {
           type: 'object',
           properties: {
             id: { type: ['number', 'integer', 'string'], description: 'Milestone ID or title' },
             milestoneId: { type: ['number', 'integer', 'string'], description: 'Alias for id: Milestone ID or title' },
             project: { type: 'string', description: 'Project code' },
+            compact: { type: 'boolean', description: 'When true, returns compact member ticket index records omitting multi-paragraph summaries and verbose links[] arrays (default: false)' },
             includeDetails: { type: 'boolean', description: 'When true, includes parsed specification detail (breakdown, technicalDetails, openQuestions) for each member ticket without duplicating top-level summary/metadata fields (default: false)' },
             includeComments: { type: 'boolean', description: 'When true, includes the comments array for each member ticket (default: false; emits commentsCount when comments exist)' },
             includePlan: { type: 'boolean', description: 'When true, includes implementation plan markdown (planMarkdown) for each member ticket (default: false)' },
@@ -1667,10 +1693,59 @@ export class EsedreMcpServer {
     return responseTicket;
   }
 
+  private formatCompactBatchUpdateItem(
+    ticket: EsedreTicket,
+    mutated: {
+      priority: boolean;
+      milestone: boolean;
+      featureFlag: boolean;
+      branch: boolean;
+      commits: boolean;
+      prs: boolean;
+      comment: boolean;
+      links: boolean;
+    }
+  ): Record<string, any> {
+    const projectCode = ticket.projectDescriptor?.code || ticket.meta.project || 'UNASSIGNED';
+    const ticketKey = `${projectCode}-${ticket.meta.id}`;
+    return {
+      ticketKey,
+      id: ticket.meta.id,
+      project: projectCode,
+      title: ticket.meta.title,
+      status: ticket.meta.status,
+      revision: ticket.meta.revision,
+      sha1: ticket.sha1 || ticket.meta.sha1,
+      ...(mutated.priority ? { priority: ticket.meta.priority ?? null } : {}),
+      ...(mutated.milestone ? { milestone: ticket.meta.milestone ?? null } : {}),
+      ...(mutated.featureFlag ? { featureFlag: ticket.meta.featureFlag ?? null } : {}),
+      ...(mutated.branch ? { branch: ticket.meta.branch ?? null } : {}),
+      ...(mutated.commits
+        ? { commitsCount: Array.isArray(ticket.meta.commits) ? ticket.meta.commits.length : 0 }
+        : {}),
+      ...(mutated.prs
+        ? { prsCount: Array.isArray(ticket.meta.prs) ? ticket.meta.prs.length : 0 }
+        : {}),
+      ...(mutated.comment
+        ? { commentsCount: Array.isArray(ticket.comments) ? ticket.comments.length : 0 }
+        : {}),
+      ...(mutated.links
+        ? { linksCount: Array.isArray(ticket.links) ? ticket.links.length : 0 }
+        : {}),
+    };
+  }
+
   private async formatMcpMilestoneTicket(
     t: EsedreTicket,
-    options: { includeDetails?: boolean; includeComments?: boolean; includePlan?: boolean; includeRaw?: boolean }
+    options: {
+      compact?: boolean;
+      includeDetails?: boolean;
+      includeComments?: boolean;
+      includePlan?: boolean;
+      includeRaw?: boolean;
+    }
   ): Promise<any> {
+    const isCompact = Boolean(options.compact);
     const includeDetails = Boolean(options.includeDetails);
     const includeComments = Boolean(options.includeComments);
     const includePlan = Boolean(options.includePlan);
@@ -1688,6 +1763,7 @@ export class EsedreMcpServer {
     );
 
     const projectCode = t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED';
+    const ticketKey = `${projectCode}-${t.meta.id}`;
     const ticketType = t.meta.type || (t.meta as any).category || 'Feature';
     const sha1 = t.sha1 || t.meta.sha1;
     const sanitizedLease = t.lease ? (this.sanitizeMcpLease(t.lease) as TicketLease) : undefined;
@@ -1726,6 +1802,7 @@ export class EsedreMcpServer {
     if (isTerminalTicketStatus(t.meta.status) && !includeDetails) {
       return {
         id: t.meta.id,
+        ticketKey,
         title: t.meta.title,
         type: ticketType,
         category: ticketType,
@@ -1748,13 +1825,55 @@ export class EsedreMcpServer {
             ? { commentsCount }
             : {}),
         ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
-        ...(sanitizedLease ? { lease: sanitizedLease } : {}),
+        ...(isCompact
+          ? sanitizedLease
+            ? { leasedBy: sanitizedLease.holder }
+            : {}
+          : sanitizedLease
+            ? { lease: sanitizedLease }
+            : {}),
+        sha1,
+      };
+    }
+
+    if (isCompact && !includeDetails) {
+      return {
+        id: t.meta.id,
+        ticketKey,
+        title: t.meta.title,
+        type: ticketType,
+        category: ticketType,
+        status: t.meta.status,
+        ...(t.meta.priority ? { priority: t.meta.priority } : {}),
+        ...(t.meta.complexity ? { complexity: t.meta.complexity } : {}),
+        ...(t.meta.estimatedEffort ? { effort: t.meta.estimatedEffort } : {}),
+        ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+        ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
+        ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
+        ...(t.meta.branch ? { branch: t.meta.branch } : {}),
+        ...(Array.isArray(t.meta.commits) && t.meta.commits.length > 0 ? { commits: t.meta.commits } : {}),
+        ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
+        project: projectCode,
+        ...(t.meta.revision !== undefined ? { revision: t.meta.revision } : {}),
+        hasPlan,
+        ...(includePlan ? { planMarkdown: planMarkdown || null } : {}),
+        ...(detailField ? { detail: detailField } : {}),
+        ...(includeComments
+          ? { comments: t.comments || [] }
+          : commentsCount > 0
+            ? { commentsCount }
+            : {}),
+        ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
+        ...(t.isBlocked ? { isBlocked: true } : {}),
+        ...(t.links && t.links.length > 0 ? { linkCount: t.links.length } : {}),
+        ...(sanitizedLease ? { leasedBy: sanitizedLease.holder } : {}),
         sha1,
       };
     }
 
     return {
       id: t.meta.id,
+      ticketKey,
       title: t.meta.title,
       type: ticketType,
       category: ticketType,
@@ -2003,10 +2122,13 @@ export class EsedreMcpServer {
               (planMarkdown && planMarkdown.trim().length > 0)
             );
 
+            const projectCode = t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED';
+            const ticketKey = `${projectCode}-${t.meta.id}`;
             const isTerminal = isTerminalTicketStatus(t.meta.status);
             if (isTerminal && (isCompact || (!isExplicitClosedQuery && args.compact !== false))) {
               return {
                 id: t.meta.id,
+                ticketKey,
                 title: t.meta.title,
                 type: t.meta.type || (t.meta as any).category,
                 category: t.meta.type || (t.meta as any).category,
@@ -2022,7 +2144,7 @@ export class EsedreMcpServer {
                   ? { commits: t.meta.commits }
                   : {}),
                 ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
-                project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
+                project: projectCode,
                 hasPlan,
                 ...(includePlan ? { planMarkdown: planMarkdown || null } : {}),
                 ...(t.meta.completedAt ? { completedAt: t.meta.completedAt } : {}),
@@ -2033,6 +2155,7 @@ export class EsedreMcpServer {
             if (isCompact) {
               return {
                 id: t.meta.id,
+                ticketKey,
                 title: t.meta.title,
                 type: t.meta.type || (t.meta as any).category,
                 category: t.meta.type || (t.meta as any).category,
@@ -2050,7 +2173,7 @@ export class EsedreMcpServer {
                   ? { commits: t.meta.commits }
                   : {}),
                 ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
-                project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
+                project: projectCode,
                 hasPlan,
                 ...(includePlan ? { planMarkdown: planMarkdown || null } : {}),
                 sha1: t.sha1 || t.meta.sha1,
@@ -2062,6 +2185,7 @@ export class EsedreMcpServer {
 
             return {
               id: t.meta.id,
+              ticketKey,
               title: t.meta.title,
               type: t.meta.type || (t.meta as any).category,
               category: t.meta.type || (t.meta as any).category,
@@ -2077,7 +2201,7 @@ export class EsedreMcpServer {
                 ? { commits: t.meta.commits }
                 : {}),
               ...(Array.isArray(t.meta.prs) && t.meta.prs.length > 0 ? { prs: t.meta.prs } : {}),
-              project: t.projectDescriptor?.code || t.meta.project || 'UNASSIGNED',
+              project: projectCode,
               summary: t.detail?.summary,
               hasPlan,
               ...(includePlan ? { planMarkdown: planMarkdown || null } : {}),
@@ -2245,7 +2369,18 @@ export class EsedreMcpServer {
       }
 
       case 'update_ticket': {
-        const id = this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project);
+        const hasSingleSelector =
+          (args.ticketId !== undefined && args.ticketId !== null && String(args.ticketId).trim() !== '') ||
+          (args.id !== undefined && args.id !== null && String(args.id).trim() !== '');
+        const rawBatchIds = args.ticketIds !== undefined ? args.ticketIds : args.ids;
+        const hasBatchSelector = rawBatchIds !== undefined;
+
+        if (hasSingleSelector && hasBatchSelector) {
+          const err: any = new Error('Provide either ticketId/id or ticketIds/ids, not both.');
+          err.code = -32602;
+          throw err;
+        }
+
         const updates: any = {};
         const type = (args.type || args.category) as TicketType | undefined;
         if (type) {
@@ -2322,6 +2457,200 @@ export class EsedreMcpServer {
 
         const inlineCommentText = args.comment ?? args.notes;
         const requestedLinks = Array.isArray(args.links) ? args.links : [];
+
+        if (hasBatchSelector) {
+          if (!Array.isArray(rawBatchIds) || rawBatchIds.length === 0) {
+            const err: any = new Error('ticketIds must be a non-empty array of ticket IDs or compound keys');
+            err.code = -32602;
+            throw err;
+          }
+          const parsedIds: Array<string | number> = [];
+          const seenParsed = new Set<string>();
+          for (const raw of rawBatchIds) {
+            const parsed = this.parseTicketId(raw, 'Ticket ID', args.project);
+            const norm = String(parsed).trim().toLowerCase();
+            if (!seenParsed.has(norm)) {
+              seenParsed.add(norm);
+              parsedIds.push(parsed);
+            }
+          }
+
+          if (parsedIds.length > 1) {
+            if (args.lastHash !== undefined) {
+              const err: any = new Error(
+                'lastHash optimistic concurrency check is only supported when updating a single ticket. Use lastHashes (keyed by ticket key or ID) for batch updates.'
+              );
+              err.code = -32602;
+              throw err;
+            }
+            const forbiddenProseFields: string[] = [];
+            if (args.title !== undefined) forbiddenProseFields.push('title');
+            if (args.summary !== undefined) forbiddenProseFields.push('summary');
+            if (args.detail !== undefined || args.detailMarkdown !== undefined) forbiddenProseFields.push('detail');
+            if (args.plan !== undefined || args.planMarkdown !== undefined) forbiddenProseFields.push('plan');
+            if (forbiddenProseFields.length > 0) {
+              const err: any = new Error(
+                `Per-ticket content fields (${forbiddenProseFields.join(', ')}) cannot be applied to multiple tickets in a single batch update.`
+              );
+              err.code = -32602;
+              throw err;
+            }
+          }
+
+          if (
+            args.lastHashes !== undefined &&
+            (typeof args.lastHashes !== 'object' || args.lastHashes === null || Array.isArray(args.lastHashes))
+          ) {
+            const err: any = new Error('lastHashes must be an object mapping ticket keys or IDs to sha1 hashes');
+            err.code = -32602;
+            throw err;
+          }
+
+          if (Object.keys(updates).length === 0 && !inlineCommentText && requestedLinks.length === 0) {
+            throw new Error('No update fields specified for ticket update');
+          }
+
+          const effectiveLastHashes: Record<string, string> | undefined =
+            args.lastHashes !== undefined
+              ? (args.lastHashes as Record<string, string>)
+              : parsedIds.length === 1 && args.lastHash !== undefined
+                ? { [String(parsedIds[0])]: String(args.lastHash) }
+                : undefined;
+
+          const affectedProjSet = new Set<string>();
+          let mutatedAny = false;
+          let refreshed = false;
+
+          try {
+            let updatedList: EsedreTicket[];
+            if (Object.keys(updates).length > 0) {
+              if (this.storage.updateTickets) {
+                updatedList = await this.storage.updateTickets(
+                  parsedIds,
+                  updates,
+                  effectiveLastHashes ? { lastHashes: effectiveLastHashes } : undefined
+                );
+              } else {
+                updatedList = [];
+                for (const pid of parsedIds) {
+                  const h = effectiveLastHashes?.[String(pid)];
+                  updatedList.push(await this.storage.updateTicket(pid, updates, h));
+                }
+              }
+              mutatedAny = true;
+            } else {
+              updatedList = [];
+              for (const pid of parsedIds) {
+                const existing = await this.storage.getTicket(pid);
+                if (!existing) {
+                  throw new Error(`Ticket #${pid} not found`);
+                }
+                updatedList.push(existing);
+              }
+            }
+
+            const canonicalKeys: string[] = [];
+            for (const ticket of updatedList) {
+              const baseProj = ticket.projectDescriptor?.code || ticket.meta.project || args.project;
+              if (baseProj) affectedProjSet.add(baseProj);
+              canonicalKeys.push(baseProj ? `${baseProj}-${ticket.meta.id}` : String(ticket.meta.id));
+              if (args.status) {
+                for (const lnk of ticket.meta.links || []) {
+                  if (lnk.targetProject) affectedProjSet.add(lnk.targetProject);
+                }
+              }
+            }
+
+            if (inlineCommentText && String(inlineCommentText).trim()) {
+              for (const key of canonicalKeys) {
+                await this.storage.addComment(key, {
+                  author: args.author || 'Agent',
+                  text: String(inlineCommentText),
+                });
+                mutatedAny = true;
+              }
+            }
+
+            if (requestedLinks.length > 0) {
+              for (let i = 0; i < canonicalKeys.length; i++) {
+                const key = canonicalKeys[i];
+                const baseProj =
+                  updatedList[i].projectDescriptor?.code || updatedList[i].meta.project || args.project;
+                for (const linkSpec of requestedLinks) {
+                  const rel = String(linkSpec.relation || 'relates-to').toLowerCase().replace(/_/g, '-') as any;
+                  const targetRaw = linkSpec.targetTicketId ?? linkSpec.targetId;
+                  if (targetRaw !== undefined && targetRaw !== null && String(targetRaw).trim() !== '') {
+                    const linkRes = await this.storage.addTicketLink(key, rel, targetRaw, {
+                      author: args.author || 'Agent',
+                      project: baseProj,
+                    });
+                    mutatedAny = true;
+                    const tProj = linkRes.target?.projectDescriptor?.code || linkRes.target?.meta.project;
+                    if (tProj) affectedProjSet.add(tProj);
+                  }
+                }
+              }
+            }
+
+            if ((inlineCommentText && String(inlineCommentText).trim()) || requestedLinks.length > 0) {
+              updatedList = await Promise.all(
+                canonicalKeys.map(async (key, idx) => (await this.storage.getTicket(key)) || updatedList[idx])
+              );
+            }
+
+            const snapStatus = await this.refreshProjectSnapshots(Array.from(affectedProjSet));
+            refreshed = true;
+
+            const expandItems = Boolean(
+              args.includeDetails || args.includeContent || args.includePlan || args.includeRaw
+            );
+            const detailModified =
+              args.summary !== undefined ||
+              args.detail !== undefined ||
+              args.detailMarkdown !== undefined;
+            const mutatedFlags = {
+              priority: args.priority !== undefined,
+              milestone: args.milestone !== undefined,
+              featureFlag: args.featureFlag !== undefined,
+              branch: args.branch !== undefined,
+              commits:
+                updates.commits !== undefined ||
+                (Array.isArray(updates.removeCommits) && updates.removeCommits.length > 0),
+              prs:
+                updates.prs !== undefined ||
+                (Array.isArray(updates.removePrs) && updates.removePrs.length > 0),
+              comment: Boolean(inlineCommentText && String(inlineCommentText).trim()),
+              links: requestedLinks.length > 0,
+            };
+
+            return {
+              count: updatedList.length,
+              updated: updatedList.map((ticket) =>
+                expandItems
+                  ? this.formatMcpTicketResponse(ticket, {
+                      includeRaw: args.includeRaw,
+                      includePlan: args.includePlan,
+                      includeDetails: args.includeDetails,
+                      includeContent: args.includeContent,
+                      detailModified,
+                      mode: 'update',
+                    })
+                  : this.formatCompactBatchUpdateItem(ticket, mutatedFlags)
+              ),
+              affectedProjects: Array.from(affectedProjSet),
+              snapshotRefreshed: snapStatus.snapshotRefreshed,
+              refreshedProjects: snapStatus.refreshedProjects,
+            };
+          } finally {
+            if (mutatedAny && !refreshed && affectedProjSet.size > 0) {
+              try {
+                await this.refreshProjectSnapshots(Array.from(affectedProjSet));
+              } catch {}
+            }
+          }
+        }
+
+        const id = this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project);
 
         if (Object.keys(updates).length === 0 && !inlineCommentText && requestedLinks.length === 0) {
           throw new Error('No update fields specified for ticket update');
@@ -2531,6 +2860,7 @@ export class EsedreMcpServer {
         const tickets = await Promise.all(
           rawTickets.map((t) =>
             this.formatMcpMilestoneTicket(t, {
+              compact: args.compact,
               includeDetails: args.includeDetails,
               includeComments: args.includeComments,
               includePlan: args.includePlan,

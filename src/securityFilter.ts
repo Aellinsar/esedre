@@ -23,6 +23,7 @@ import {
   StorageAdapter,
   CreateTicketInput,
   UpdateTicketInput,
+  UpdateTicketsOptions,
   ListTicketsFilter,
   RegisterProjectInput,
   DuplicateProjectWarning,
@@ -299,6 +300,71 @@ export class SecurityFilter implements StorageAdapter {
     }
     const updated = await this.target.updateTicket(lookupId, updates, lastHash);
     return this.redactLinks(updated);
+  }
+
+  public async updateTickets(
+    ids: Array<number | string>,
+    updates: UpdateTicketInput,
+    options?: UpdateTicketsOptions
+  ): Promise<EsedreTicket[]> {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return [];
+    }
+    if (updates.project && !isProjectAuthorized(updates.project, this.config.allowedProjects)) {
+      throw new EsedreAuthorizationError(updates.project);
+    }
+    const normalizedHashLookup = new Map<string, string>();
+    if (options?.lastHashes) {
+      for (const [k, v] of Object.entries(options.lastHashes)) {
+        if (typeof v === 'string' && v.trim()) {
+          normalizedHashLookup.set(String(k).trim().replace(/^#/, '').toLowerCase(), v);
+        }
+      }
+    }
+    const resolvedIds: Array<number | string> = [];
+    const forwardedLastHashes: Record<string, string> = {};
+    for (const id of ids) {
+      const { lookupId, ticket: existing } = await this.resolveTicketLookup(id, updates.project);
+      if (existing) {
+        const code = existing.projectDescriptor?.code || existing.meta.project;
+        if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
+          throw new EsedreAuthorizationError(code);
+        }
+      }
+      resolvedIds.push(lookupId);
+      if (normalizedHashLookup.size > 0) {
+        const rawNorm = String(id).trim().replace(/^#/, '').toLowerCase();
+        const lookupNorm = String(lookupId).trim().replace(/^#/, '').toLowerCase();
+        const canonicalKey =
+          existing && (existing.projectDescriptor?.code || existing.meta.project)
+            ? `${existing.projectDescriptor?.code || existing.meta.project}-${existing.meta.id}`
+            : String(lookupId);
+        const matched =
+          normalizedHashLookup.get(canonicalKey.toLowerCase()) ??
+          normalizedHashLookup.get(lookupNorm) ??
+          normalizedHashLookup.get(rawNorm);
+        if (matched !== undefined) {
+          forwardedLastHashes[canonicalKey] = matched;
+        }
+      }
+    }
+    const forwardedOptions: UpdateTicketsOptions | undefined =
+      Object.keys(forwardedLastHashes).length > 0
+        ? { lastHashes: forwardedLastHashes }
+        : options?.lastHashes
+          ? { lastHashes: options.lastHashes }
+          : undefined;
+    if (this.target.updateTickets) {
+      const updatedList = await this.target.updateTickets(resolvedIds, updates, forwardedOptions);
+      return updatedList.map((t) => this.redactLinks(t));
+    }
+    const results: EsedreTicket[] = [];
+    for (const lookupId of resolvedIds) {
+      const hash = forwardedLastHashes[String(lookupId)] ?? normalizedHashLookup.get(String(lookupId).trim().replace(/^#/, '').toLowerCase());
+      const updated = await this.target.updateTicket(lookupId, updates, hash);
+      results.push(this.redactLinks(updated));
+    }
+    return results;
   }
 
   public async getPlan(id: number | string): Promise<string | null> {

@@ -77,6 +77,7 @@ import {
   StorageAdapter,
   CreateTicketInput,
   UpdateTicketInput,
+  UpdateTicketsOptions,
   ListTicketsFilter,
   MoveMilestoneMode,
   MoveTicketsInput,
@@ -4178,6 +4179,210 @@ ${cleanSummary || 'Summary to be defined.'}
     return created!;
   }
 
+  private lookupBatchLastHash(
+    normalizedHashes: Map<string, string>,
+    rawId: number | string,
+    canonicalKey: string,
+    numericId: number,
+    singleProjectBatch: boolean
+  ): string | undefined {
+    if (normalizedHashes.size === 0) return undefined;
+    const byCanonical = normalizedHashes.get(canonicalKey.toLowerCase());
+    if (byCanonical !== undefined) return byCanonical;
+    const rawNorm = String(rawId).trim().replace(/^#/, '').toLowerCase();
+    const byRaw = normalizedHashes.get(rawNorm);
+    if (byRaw !== undefined) return byRaw;
+    if (singleProjectBatch) {
+      const byNum = normalizedHashes.get(String(numericId));
+      if (byNum !== undefined) return byNum;
+    }
+    return undefined;
+  }
+
+  public async updateTickets(
+    ids: Array<number | string>,
+    updates: UpdateTicketInput,
+    options?: UpdateTicketsOptions
+  ): Promise<EsedreTicket[]> {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return [];
+    }
+
+    // Pre-validate shared field values before acquiring locks or writing to disk
+    if (updates.status !== undefined) {
+      validateTicketStatus(String(updates.status));
+    }
+    const rawUpdateType = updates.type !== undefined ? updates.type : updates.category;
+    if (rawUpdateType !== undefined) {
+      validateTicketType(String(rawUpdateType));
+    }
+    if (updates.title !== undefined) {
+      const nextTitle = normalizeDashesAndMojibake(String(updates.title)).trim().slice(0, 48).trim();
+      if (!nextTitle) {
+        throw new Error('Ticket title cannot be empty.');
+      }
+    }
+    if ('priority' in updates && updates.priority !== undefined && !isClearSentinel(updates.priority)) {
+      const norm = normalizePriority(updates.priority);
+      if (!norm) {
+        throw new Error(`Invalid priority "${updates.priority}". Allowed values: Critical, High, Medium, Low, none`);
+      }
+    }
+
+    const locations = this.resolveProjectLocations();
+    const resolvedItems: Array<{
+      rawId: number | string;
+      canonicalKey: string;
+      numericId: number;
+      loc: ResolvedProjectLocation;
+    }> = [];
+    const seenKeys = new Set<string>();
+    const projectCodes = new Set<string>();
+
+    for (const rawId of ids) {
+      const prelimLoc = this.findTicketLocation(rawId, locations);
+      if (!prelimLoc) {
+        throw new Error(`Ticket #${rawId} does not exist`);
+      }
+      assertProjectCompatible(prelimLoc.loc.project, { operation: 'write' });
+      const canonicalKey = `${prelimLoc.loc.project.code}-${prelimLoc.id}`;
+      const lowerKey = canonicalKey.toLowerCase();
+      if (!seenKeys.has(lowerKey)) {
+        seenKeys.add(lowerKey);
+        projectCodes.add(prelimLoc.loc.project.code.toLowerCase());
+        resolvedItems.push({
+          rawId,
+          canonicalKey,
+          numericId: prelimLoc.id,
+          loc: prelimLoc.loc,
+        });
+      }
+    }
+
+    const normalizedHashes = new Map<string, string>();
+    if (options?.lastHashes) {
+      for (const [k, v] of Object.entries(options.lastHashes)) {
+        if (typeof v === 'string' && v.trim()) {
+          normalizedHashes.set(String(k).trim().replace(/^#/, '').toLowerCase(), v);
+        }
+      }
+    }
+    const singleProjectBatch = projectCodes.size === 1;
+
+    return this.withLocationsLock(
+      resolvedItems.map((item) => item.loc),
+      async () => {
+        const now = new Date().toISOString();
+        const existingList: EsedreTicket[] = [];
+        for (const item of resolvedItems) {
+          const existing = await this.getTicket(item.canonicalKey);
+          if (!existing) {
+            throw new Error(`Ticket #${item.canonicalKey} does not exist`);
+          }
+          const expectedHash = this.lookupBatchLastHash(
+            normalizedHashes,
+            item.rawId,
+            item.canonicalKey,
+            item.numericId,
+            singleProjectBatch
+          );
+          if (expectedHash !== undefined) {
+            const currentHash = existing.sha1 || computeTicketHash(existing);
+            const matchesCurrent = verifyTicketHash(currentHash, expectedHash);
+            const matchesPreClaim = Boolean(
+              !matchesCurrent &&
+                existing.lease?.preClaimSha1 &&
+                existing.lease?.claimRevision === existing.meta.revision &&
+                verifyTicketHash(existing.lease.preClaimSha1, expectedHash)
+            );
+            if (!matchesCurrent && !matchesPreClaim) {
+              throw new EsedreConflictError(item.canonicalKey, currentHash, expectedHash);
+            }
+          }
+          existingList.push(existing);
+        }
+
+        // Resolve shared Git commit / PR references once per distinct (project, author) context
+        // before mutating any ticket on disk so ref errors abort atomically and HEAD cannot drift.
+        const hasAddCommits =
+          Array.isArray(updates.commits) &&
+          updates.commits.length > 0 &&
+          !(updates.commits.length === 1 && isClearSentinel(updates.commits[0]));
+        const hasAddPrs =
+          Array.isArray(updates.prs) &&
+          updates.prs.length > 0 &&
+          !(updates.prs.length === 1 && isClearSentinel(updates.prs[0]));
+
+        const explicitCommitBranch =
+          'branch' in updates && updates.branch !== undefined && !isClearSentinel(updates.branch)
+            ? normalizeDashesAndMojibake(String(updates.branch)).trim() || undefined
+            : undefined;
+        const repoCtxByProj = new Map<string, { repoDir?: string; repoUrl?: string }>();
+        const parsedCommitsCache = new Map<string, TicketCommitRef[]>();
+        const parsedPrsCache = new Map<string, TicketPullRequestRef[]>();
+
+        if (hasAddCommits || hasAddPrs) {
+          for (let i = 0; i < resolvedItems.length; i++) {
+            const item = resolvedItems[i];
+            const existing = existingList[i];
+            const projLower = item.loc.project.code.toLowerCase();
+            if (!repoCtxByProj.has(projLower)) {
+              repoCtxByProj.set(projLower, this.resolveEffectiveRepoContext(item.loc));
+            }
+            const repoCtx = repoCtxByProj.get(projLower)!;
+            const effectiveAuthor = updates.author || existing.lease?.holder || undefined;
+            const cacheKey = `${projLower}\0${effectiveAuthor || ''}`;
+
+            if (hasAddCommits && !parsedCommitsCache.has(cacheKey)) {
+              const parsed = (updates.commits as Array<string | Partial<TicketCommitRef>>)
+                .filter((c) => c !== undefined && c !== null && !isClearSentinel(c))
+                .map((c) =>
+                  parseCommitRefInput(c, {
+                    repoUrl: repoCtx.repoUrl,
+                    repoDir: repoCtx.repoDir,
+                    author: effectiveAuthor,
+                    branch: explicitCommitBranch,
+                    now,
+                  })
+                );
+              parsedCommitsCache.set(cacheKey, parsed);
+            }
+            if (hasAddPrs && !parsedPrsCache.has(cacheKey)) {
+              const parsed = (updates.prs as Array<string | number | Partial<TicketPullRequestRef>>)
+                .filter((p) => p !== undefined && p !== null && !isClearSentinel(p))
+                .map((p) =>
+                  parsePullRequestRefInput(p, {
+                    repoUrl: repoCtx.repoUrl,
+                    repoDir: repoCtx.repoDir,
+                    author: effectiveAuthor,
+                    now,
+                  })
+                );
+              parsedPrsCache.set(cacheKey, parsed);
+            }
+          }
+        }
+
+        const updatedTickets: EsedreTicket[] = [];
+        for (let i = 0; i < resolvedItems.length; i++) {
+          const item = resolvedItems[i];
+          const existing = existingList[i];
+          const projLower = item.loc.project.code.toLowerCase();
+          const effectiveAuthor = updates.author || existing.lease?.holder || undefined;
+          const cacheKey = `${projLower}\0${effectiveAuthor || ''}`;
+          const updated = await this.updateTicketLocked(item.canonicalKey, updates, undefined, {
+            existingOverride: existing,
+            now,
+            preResolvedCommits: parsedCommitsCache.get(cacheKey),
+            preResolvedPrs: parsedPrsCache.get(cacheKey),
+          });
+          updatedTickets.push(updated);
+        }
+        return updatedTickets;
+      }
+    );
+  }
+
   public async updateTicket(id: number | string, updates: UpdateTicketInput, lastHash?: string): Promise<EsedreTicket> {
     const prelimLoc = this.findTicketLocation(id);
     if (!prelimLoc) {
@@ -4186,7 +4391,22 @@ ${cleanSummary || 'Summary to be defined.'}
     assertProjectCompatible(prelimLoc.loc.project, { operation: 'write' });
 
     return this.withLocationsLock([prelimLoc.loc], async () => {
-      const existing = await this.getTicket(id);
+      return this.updateTicketLocked(id, updates, lastHash);
+    });
+  }
+
+  private async updateTicketLocked(
+    id: number | string,
+    updates: UpdateTicketInput,
+    lastHash?: string,
+    options?: {
+      existingOverride?: EsedreTicket;
+      now?: string;
+      preResolvedCommits?: TicketCommitRef[];
+      preResolvedPrs?: TicketPullRequestRef[];
+    }
+  ): Promise<EsedreTicket> {
+      const existing = options?.existingOverride ?? (await this.getTicket(id));
       if (!existing) {
         throw new Error(`Ticket #${id} does not exist`);
       }
@@ -4211,7 +4431,7 @@ ${cleanSummary || 'Summary to be defined.'}
       }
 
     const metaPath = path.join(locInfo.ticketDir, 'meta.json');
-    const now = new Date().toISOString();
+    const now = options?.now || new Date().toISOString();
     if (updates.status !== undefined) {
       updates = { ...updates, status: validateTicketStatus(String(updates.status)) };
     }
@@ -4413,8 +4633,8 @@ ${cleanSummary || 'Summary to be defined.'}
     }
 
     const needsRepoCtx =
-      (Array.isArray(updates.commits) && updates.commits.length > 0) ||
-      (Array.isArray(updates.prs) && updates.prs.length > 0);
+      (Array.isArray(updates.commits) && updates.commits.length > 0 && !options?.preResolvedCommits) ||
+      (Array.isArray(updates.prs) && updates.prs.length > 0 && !options?.preResolvedPrs);
     const repoCtx = needsRepoCtx
       ? this.resolveEffectiveRepoContext(locInfo.loc)
       : { repoDir: undefined, repoUrl: undefined };
@@ -4437,17 +4657,19 @@ ${cleanSummary || 'Summary to be defined.'}
             'branch' in updates && updates.branch !== undefined && !isClearSentinel(updates.branch)
               ? updatedMeta.branch
               : undefined;
-          const parsedCommits = updates.commits
-            .filter((c) => c !== undefined && c !== null && !isClearSentinel(c))
-            .map((c) =>
-              parseCommitRefInput(c, {
-                repoUrl: repoCtx.repoUrl,
-                repoDir: repoCtx.repoDir,
-                author: effectiveAuthor,
-                branch: explicitCommitBranch,
-                now,
-              })
-            );
+          const parsedCommits =
+            options?.preResolvedCommits ??
+            updates.commits
+              .filter((c) => c !== undefined && c !== null && !isClearSentinel(c))
+              .map((c) =>
+                parseCommitRefInput(c, {
+                  repoUrl: repoCtx.repoUrl,
+                  repoDir: repoCtx.repoDir,
+                  author: effectiveAuthor,
+                  branch: explicitCommitBranch,
+                  now,
+                })
+              );
           nextCommits = mergeCommitRefs(nextCommits, parsedCommits);
         }
       }
@@ -4474,16 +4696,18 @@ ${cleanSummary || 'Summary to be defined.'}
         ) {
           nextPrs = [];
         } else if (Array.isArray(updates.prs) && updates.prs.length > 0) {
-          const parsedPrs = updates.prs
-            .filter((p) => p !== undefined && p !== null && !isClearSentinel(p))
-            .map((p) =>
-              parsePullRequestRefInput(p, {
-                repoUrl: repoCtx.repoUrl,
-                repoDir: repoCtx.repoDir,
-                author: effectiveAuthor,
-                now,
-              })
-            );
+          const parsedPrs =
+            options?.preResolvedPrs ??
+            updates.prs
+              .filter((p) => p !== undefined && p !== null && !isClearSentinel(p))
+              .map((p) =>
+                parsePullRequestRefInput(p, {
+                  repoUrl: repoCtx.repoUrl,
+                  repoDir: repoCtx.repoDir,
+                  author: effectiveAuthor,
+                  now,
+                })
+              );
           nextPrs = mergePullRequestRefs(nextPrs, parsedPrs);
         }
       }
@@ -4581,7 +4805,6 @@ ${cleanSummary || 'Summary to be defined.'}
       });
     }
     return updatedTicket;
-    });
   }
 
   public async getPlan(id: number | string): Promise<string | null> {

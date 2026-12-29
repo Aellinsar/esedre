@@ -32,7 +32,7 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 | `esedre_get_plan` | Read active implementation plan markdown (preferred tool when inspecting a ticket plan) | `ticketId` (numeric or compound), `project` |
 | `esedre_save_plan` | Save implementation plan markdown with OCC | `ticketId`, `planMarkdown`/`plan`/`content`, `lastHash` |
 | `esedre_create_ticket` | Mint one or more tickets with auto sequential IDs (supports `tickets[]` atomic batch mode with single snapshot refresh, retro-ticketing `status`, and initial `comment`/`notes` at revision 1; omits `planMarkdown` echo unless `includePlan`/`includeContent: true`) | `title` (max 48 chars) or `tickets[]`, `type`, `project`, `status`, `priority`, `milestone`, `featureFlag`, `effort`, `summary`, `detail`, `plan`, `comment`/`notes`, `branch`, `commit`/`commits`, `pr`/`prs`, `links` (`[{ relation, targetTicketId }]`), `includePlan`, `includeContent`, `includeRaw` |
-| `esedre_update_ticket` | Update ticket attributes & Git provenance with OCC (supports inline `comment`/`notes` & `links`; omits `planMarkdown` and unchanged `detail`/`comments` by default unless `includeContent: true`) | `ticketId`, `status`, `type`, `priority`, `milestone`, `title`, `summary`, `detail`, `detailMarkdown`, `plan`, `branch`, `commit`/`commits`, `unlinkCommit`, `pr`/`prs`, `unlinkPr`, `comment`, `links`, `complexity`, `effort`, `inDevelopment`, `featureFlag`, `lastHash`, `includePlan`, `includeDetails`, `includeContent`, `includeRaw` |
+| `esedre_update_ticket` | Update one or more tickets' attributes & Git provenance with OCC (pass `ticketIds[]` + optional `lastHashes` to apply shared fields atomically with one snapshot refresh and compact receipt; single-ticket mode also supports `title`, `summary`, `detail`, `plan`, and `lastHash`) | `ticketId`/`ticketIds`, `status`, `type`, `priority`, `milestone`, `title`, `summary`, `detail`, `detailMarkdown`, `plan`, `branch`, `commit`/`commits`, `unlinkCommit`, `pr`/`prs`, `unlinkPr`, `comment`, `links`, `complexity`, `effort`, `inDevelopment`, `featureFlag`, `lastHash`/`lastHashes`, `includePlan`, `includeDetails`, `includeContent`, `includeRaw` |
 | `esedre_claim_ticket` | Claim an ephemeral TTL lease on a ticket (`In Development`, returns updated `sha1` & `revision`, preserves OCC `lastHash` continuity, and adopts pre-claimed leases on matching same-host `sessionId`) | `ticketId`, `holder`/`workerId`, `agentType`/`system`, `sessionId`, `ttlMinutes`, `branch`, `force` |
 | `esedre_renew_lease` | Extend an active ticket lease TTL (recognizes matching `holder` or same-host `sessionId` relay ownership) | `ticketId`, `holder`/`workerId`, `sessionId`, `system`, `ttlMinutes`, `force` |
 | `esedre_release_ticket` | Release a ticket lease (recognizes matching `holder` or same-host `sessionId`), retain lease `branch` on `Completed`, and optionally record commits/PRs | `ticketId`, `holder`/`workerId`, `sessionId`, `system`, `finalStatus`, `branch`, `commit`/`commits`, `pr`/`prs`, `notes`, `force` |
@@ -41,7 +41,7 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 | `esedre_unlink_ticket` | Remove bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `targetTicketId`/`targetTicketIds`, `relation` |
 | `esedre_move_ticket` | Move ticket(s) to another project (clones spec/plan/notes/attachments & migrates links; marks original `Rejected` & unlinks source milestone) | `ticketId`/`ticketIds`, `targetProject`/`to`, `linkOriginal` (default `true`), `milestoneMode` (`clone` \| `select` \| `keep` \| `clear`), `milestone`, `force` |
 | `esedre_list_milestones` | List project milestones and deliverables progress (`totalTickets`, `completedTickets`, `progressPercent`) | `project` |
-| `esedre_get_milestone` | Get milestone specs, umbrella flag, and compact member tickets | `milestoneId` (numeric or title), `project`, `includeDetails`, `includeComments`, `includePlan`, `includeRaw` |
+| `esedre_get_milestone` | Get milestone specs, umbrella flag, and member tickets (pass `compact: true` to omit verbose summaries and `links[]`) | `milestoneId` (numeric or title), `project`, `compact`, `includeDetails`, `includeComments`, `includePlan`, `includeRaw` |
 | `esedre_create_milestone` | Create a project milestone with optional umbrella flag | `title`, `project`, `featureFlag`, `status`, `targetDate`, `description` |
 | `esedre_update_milestone` | Update milestone status, umbrella flag, or title | `milestoneId`, `project`, `title`, `featureFlag`, `status`, `targetDate`, `description` |
 | `esedre_add_comment` | Append developer or agent comment (auto-normalizes single-line escaped `\\n` line breaks) | `ticketId`, `text`/`content`/`comment`, `file`, `author` |
@@ -88,6 +88,7 @@ Both `esedre` and `ese` work interchangeably. On POSIX shells use `.esedre/ese <
 .esedre/ese update <ticketId> --file <detailFilePath>       # Overwrites specification from file
 .esedre/ese update <ticketId> --status "Completed" --commit HEAD --pr 42 --comment "Verified." [--json]
 .esedre/ese update <ticketId> --branch feature/my-work --unlink-commit <sha|all> --unlink-pr <n|all> [--json]
+.esedre/ese update <ticketId1> <ticketId2...> --branch main --commit HEAD --status "Completed" [--json]  # Batch update with single snapshot refresh
 ```
 
 ### Ticket Specification (`detail.md`) Sections
@@ -127,7 +128,7 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 ### Manage Milestones & Umbrella Feature Flags
 ```bash
 .esedre/ese milestone list [-p|--project <code>] [--json]
-.esedre/ese milestone get <id|title> [-p|--project <code>] [--include-details] [--include-comments] [--include-plan] [--include-raw] [--json]
+.esedre/ese milestone get <id|title> [-p|--project <code>] [--compact] [--include-details] [--include-comments] [--include-plan] [--include-raw] [--json]
 .esedre/ese milestone create --title "..." [-p|--project <code>] [--flag <flag>] [--status <status>] [--target-date <YYYY-MM-DD>] [--description "..."] [--json]
 .esedre/ese milestone update <id|title> [-p|--project <code>] [--title "..."] [--flag <flag|none>] [--status <status>] [--target-date <YYYY-MM-DD>] [--description "..."] [--json]
 .esedre/ese milestone delete <id|title> [-p|--project <code>] [--json]

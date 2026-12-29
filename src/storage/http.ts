@@ -28,6 +28,7 @@ import {
   StorageAdapter,
   CreateTicketInput,
   UpdateTicketInput,
+  UpdateTicketsOptions,
   ListTicketsFilter,
   RegisterProjectInput,
   DuplicateProjectWarning,
@@ -436,6 +437,58 @@ export class HttpStorageAdapter implements StorageAdapter {
     const fetched = await this.getTicket(qualified);
     if (fetched) return fetched;
     return { meta: data.meta, comments: [] };
+  }
+
+  public async updateTickets(
+    ids: Array<number | string>,
+    updates: UpdateTicketInput,
+    options?: UpdateTicketsOptions
+  ): Promise<EsedreTicket[]> {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return [];
+    }
+    const qualifiedIds: string[] = [];
+    const seen = new Set<string>();
+    const targetProjects = new Set<string>();
+    for (const id of ids) {
+      const qualified = this.qualifyTicketId(id, updates.project);
+      const lower = qualified.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        qualifiedIds.push(qualified);
+        const prefixMatch = qualified.match(/^([a-zA-Z0-9]{1,8})-\d+$/);
+        const proj = prefixMatch ? prefixMatch[1] : updates.project || this.config.projectCode;
+        if (proj) targetProjects.add(proj.toLowerCase());
+      }
+    }
+
+    const preparedUpdates: UpdateTicketInput = {
+      ...updates,
+      ...(Array.isArray(updates.commits) && targetProjects.size <= 1
+        ? {
+            commits: this.preResolveLocalCommits(
+              updates.commits,
+              Array.from(targetProjects)[0] || updates.project || this.config.projectCode,
+              updates.author,
+              updates.branch
+            ),
+          }
+        : {}),
+    };
+
+    const { data } = await this.request<{ tickets?: EsedreTicket[]; count?: number }>(
+      'POST',
+      '/api/planning/update-meta',
+      {
+        ticketIds: qualifiedIds,
+        updates: preparedUpdates,
+        ...(options?.lastHashes ? { lastHashes: options.lastHashes } : {}),
+      }
+    );
+    if (Array.isArray(data?.tickets)) {
+      return data.tickets;
+    }
+    return [];
   }
 
   public async getPlan(id: number | string): Promise<string | null> {
