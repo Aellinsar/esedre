@@ -208,6 +208,7 @@ export interface TicketMeta {
   isActivePlanning?: boolean;
   featureFlag?: string;
   milestone?: string;
+  release?: string;
   inheritedFeatureFlag?: string;
   branch?: string;
   commits?: TicketCommitRef[];
@@ -223,10 +224,11 @@ export interface TicketMeta {
 }
 
 export interface TicketUpdatePayload
-  extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone' | 'branch' | 'commits' | 'prs'> {
+  extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone' | 'release' | 'branch' | 'commits' | 'prs'> {
   priority?: TicketPriority | 'none' | null | string;
   featureFlag?: string | null;
   milestone?: string | null;
+  release?: string | null;
   branch?: string | null;
   commits?: Array<string | Partial<TicketCommitRef>> | null;
   removeCommits?: string[];
@@ -255,6 +257,7 @@ export interface TicketDetail {
   estimatedEffort?: string;
   summary?: string;
   milestone?: string;
+  release?: string;
   inheritedFeatureFlag?: string;
   breakdown: string[];
   technicalDetails?: string[];
@@ -414,6 +417,7 @@ export interface MoveTicketsInput {
   linkOriginal?: boolean;
   milestoneMode?: MoveMilestoneMode;
   milestone?: string | null;
+  keepRelease?: boolean;
   author?: string;
   holder?: string;
   force?: boolean;
@@ -445,6 +449,110 @@ export interface MoveTicketsResult {
   warnings: string[];
 }
 
+export type ProjectReleaseStatus = 'Planned' | 'Released';
+
+export interface ProjectRelease {
+  version: string;
+  project: string;
+  status: ProjectReleaseStatus;
+  releasedAt?: string;
+  tag?: string;
+  branch?: string;
+  notes?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ReleaseRollupEntry {
+  version: string;
+  project: string;
+  status?: ProjectReleaseStatus;
+  releasedAt?: string;
+  tag?: string;
+  branch?: string;
+  notes?: string;
+  totalTickets: number;
+  completedTickets: number;
+  countsByType: Partial<Record<TicketType, number>>;
+}
+
+export interface ReleaseListReport {
+  project: string;
+  unreleasedCompletedCount: number;
+  releases: ReleaseRollupEntry[];
+}
+
+export interface ReleaseNotesTicketItem {
+  id: number;
+  ticketKey: string;
+  title: string;
+  type: TicketType;
+  priority?: TicketPriority;
+  status: TicketStatus;
+  project: string;
+  release?: string;
+  milestone?: string;
+  summary?: string;
+  branch?: string;
+  commits?: TicketCommitRef[];
+  prs?: TicketPullRequestRef[];
+  completedAt?: string;
+}
+
+export interface ReleaseNotesGroup {
+  type: TicketType;
+  label: string;
+  tickets: ReleaseNotesTicketItem[];
+}
+
+export interface ReleaseNotesReport {
+  project: string;
+  release: string;
+  isUnreleased: boolean;
+  status?: ProjectReleaseStatus;
+  releasedAt?: string;
+  tag?: string;
+  branch?: string;
+  notes?: string;
+  totalTickets: number;
+  countsByType: Partial<Record<TicketType, number>>;
+  groups: ReleaseNotesGroup[];
+  markdown?: string;
+}
+
+export interface GetReleaseNotesOptions {
+  project?: string;
+  release?: string;
+  format?: 'json' | 'md';
+  includeCommits?: boolean;
+}
+
+export interface CutReleaseInput {
+  version: string;
+  project?: string;
+  ticketIds?: Array<number | string>;
+  branch?: string;
+  tag?: string;
+  notes?: string;
+  dryRun?: boolean;
+  author?: string;
+}
+
+export interface CutReleaseResult {
+  success: boolean;
+  dryRun: boolean;
+  project: string;
+  version: string;
+  releasedAt?: string;
+  tag?: string;
+  branch?: string;
+  notes?: string;
+  count: number;
+  stampedTicketKeys: string[];
+  release?: ProjectRelease;
+  report: ReleaseNotesReport;
+}
+
 export type SyncMutationAction =
   | 'create-ticket'
   | 'update-ticket'
@@ -459,6 +567,7 @@ export type SyncMutationAction =
   | 'unlink-ticket'
   | 'create-milestone'
   | 'update-milestone'
+  | 'cut-release'
   | 'upgrade-project'
   | 'update-project';
 
@@ -472,6 +581,8 @@ export interface SyncMutationEvent {
   changedFields?: string[];
   targetKey?: string;
   milestoneId?: string | number;
+  releaseVersion?: string;
+  count?: number;
   timestamp: string;
 }
 

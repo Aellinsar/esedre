@@ -60,6 +60,10 @@ const BOOLEAN_OPTIONS: Record<string, { short?: string }> = {
   'no-link-original': {},
   'clone-milestone': {},
   cloneMilestone: {},
+  'dry-run': {},
+  dryRun: {},
+  'keep-release': {},
+  keepRelease: {},
 };
 
 const STRING_OPTIONS: Record<string, { short?: string }> = {
@@ -69,6 +73,7 @@ const STRING_OPTIONS: Record<string, { short?: string }> = {
   type: { short: 't' },
   category: { short: 'c' },
   milestone: { short: 'm' },
+  release: { short: 'R' },
   name: { short: 'n' },
   status: { short: 's' },
   search: { short: 'q' },
@@ -150,6 +155,9 @@ const STRING_OPTIONS: Record<string, { short?: string }> = {
   repo: {},
   'repo-url': {},
   repoUrl: {},
+  tag: {},
+  format: {},
+  tickets: {},
 };
 
 const SHORT_TO_LONG: Record<string, string> = {};
@@ -255,6 +263,13 @@ function getRequiredPositionalsBeforeMultiWordFlags(
       return 1;
     }
     return 2;
+  }
+  if (cmd === 'release' || cmd === 'releases') {
+    const sub = (positionalsSoFar[0] || '').toLowerCase();
+    if (sub === 'cut' || sub === 'notes') {
+      return 2;
+    }
+    return 1;
   }
   if (cmd === 'project') {
     const sub = (positionalsSoFar[0] || '').toLowerCase();

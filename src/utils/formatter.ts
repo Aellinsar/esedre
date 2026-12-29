@@ -1,4 +1,4 @@
-import { EsedreTicket, TicketPriority, TicketType, TicketStatus, MilestoneStatus, Milestone, TicketLease } from '../types.js';
+import { EsedreTicket, TicketPriority, TicketType, TicketStatus, MilestoneStatus, Milestone, TicketLease, ReleaseListReport } from '../types.js';
 
 const isColorSupported = !process.env.NO_COLOR && (process.stdout.isTTY || process.env.FORCE_COLOR);
 
@@ -294,6 +294,7 @@ export function normalizeTicketFields(ticket: EsedreTicket): EsedreTicket {
     }
     if (ticket.meta.complexity) ticket.meta.complexity = normalizeComplexity(ticket.meta.complexity);
     if (ticket.meta.milestone) ticket.meta.milestone = normalizeDashesAndMojibake(ticket.meta.milestone);
+    if (ticket.meta.release) ticket.meta.release = normalizeDashesAndMojibake(ticket.meta.release).trim();
     if (ticket.meta.featureFlag) ticket.meta.featureFlag = normalizeDashesAndMojibake(ticket.meta.featureFlag);
     if (ticket.meta.inheritedFeatureFlag) ticket.meta.inheritedFeatureFlag = normalizeDashesAndMojibake(ticket.meta.inheritedFeatureFlag);
     if (ticket.meta.priority) {
@@ -363,21 +364,24 @@ export function formatTicketListTable(tickets: EsedreTicket[]): string {
   }
 
   const showPriority = tickets.some((t) => Boolean(t.meta.priority));
+  const showRelease = tickets.some((t) => Boolean(t.meta.release));
 
   const rows = tickets.map((t) => {
     const id = t.projectDescriptor?.code ? `${t.projectDescriptor.code}-${t.meta.id}` : `#${t.meta.id}`;
     const project = t.projectDescriptor?.code || 'CORE';
     const type = t.meta.type || t.meta.category || 'Feature';
     const priority = t.meta.priority || '-';
+    const release = t.meta.release || '-';
     const status = t.meta.status;
     const title = normalizeDashesAndMojibake(t.meta.title) + (t.isBlocked ? ` ${colors.red}[BLOCKED]${colors.reset}` : '');
-    return { id, project, type, priority, status, title };
+    return { id, project, type, priority, release, status, title };
   });
 
   const idWidth = Math.max(4, ...rows.map((r) => r.id.length));
   const projWidth = Math.max(7, ...rows.map((r) => r.project.length));
   const typeWidth = Math.max(8, ...rows.map((r) => r.type.length));
   const prioWidth = showPriority ? Math.max(8, ...rows.map((r) => r.priority.length)) : 0;
+  const relWidth = showRelease ? Math.max(7, ...rows.map((r) => r.release.length)) : 0;
   const statusWidth = Math.max(14, ...rows.map((r) => r.status.length));
 
   const headerParts = [
@@ -386,6 +390,7 @@ export function formatTicketListTable(tickets: EsedreTicket[]): string {
     pad('Type', typeWidth),
   ];
   if (showPriority) headerParts.push(pad('Priority', prioWidth));
+  if (showRelease) headerParts.push(pad('Release', relWidth));
   headerParts.push(pad('Status', statusWidth), 'Title');
   const header = `${colors.bold}${headerParts.join('  ')}${colors.reset}`;
 
@@ -395,6 +400,7 @@ export function formatTicketListTable(tickets: EsedreTicket[]): string {
     '-'.repeat(typeWidth),
   ];
   if (showPriority) dividerParts.push('-'.repeat(prioWidth));
+  if (showRelease) dividerParts.push('-'.repeat(relWidth));
   dividerParts.push('-'.repeat(statusWidth), '-'.repeat(40));
   const divider = `${colors.dim}${dividerParts.join('  ')}${colors.reset}`;
 
@@ -410,6 +416,10 @@ export function formatTicketListTable(tickets: EsedreTicket[]): string {
     if (showPriority) {
       const prioColored = r.priority === '-' ? `${colors.dim}-${colors.reset}` : colorPriority(r.priority);
       rowParts.push(pad(prioColored, prioWidth + (isColorSupported && r.priority !== '-' ? 9 : (isColorSupported ? colors.dim.length + colors.reset.length : 0))));
+    }
+    if (showRelease) {
+      const relColored = r.release === '-' ? `${colors.dim}-${colors.reset}` : `${colors.cyan}${r.release}${colors.reset}`;
+      rowParts.push(pad(relColored, relWidth + (isColorSupported ? (r.release === '-' ? colors.dim.length : colors.cyan.length) + colors.reset.length : 0)));
     }
     rowParts.push(
       pad(statusColored, statusWidth + (isColorSupported ? 9 : 0)),
@@ -439,6 +449,9 @@ export function formatTicketDetail(ticket: EsedreTicket): string {
   lines.push(`${colors.bold}Submitted By:${colors.reset} ${meta.submittedBy || 'Unknown'}`);
   if (meta.milestone) {
     lines.push(`${colors.bold}Milestone:${colors.reset}   ${colors.magenta}${meta.milestone}${colors.reset}`);
+  }
+  if (meta.release) {
+    lines.push(`${colors.bold}Release:${colors.reset}     ${colors.cyan}${normalizeDashesAndMojibake(meta.release)}${colors.reset}`);
   }
   if (meta.featureFlag) {
     const isInherited = meta.inheritedFeatureFlag && meta.inheritedFeatureFlag === meta.featureFlag;
@@ -674,6 +687,59 @@ export function formatLeaseListTable(leases: TicketLease[]): string {
       `${pad(hostAgent.slice(0, 20), 22)} ` +
       `${colors.cyan}${pad(branch.slice(0, 22), 24)}${colors.reset} ` +
       `${colors.dim}${pad(l.expiresAt, 24)}${colors.reset}`
+    );
+  }
+
+  return lines.join('\n');
+}
+
+export function formatReleaseListTable(report: ReleaseListReport): string {
+  const lines: string[] = [];
+  lines.push(
+    `${colors.bold}Unreleased Completed Queue (${report.project}):${colors.reset} ${
+      report.unreleasedCompletedCount > 0
+        ? `${colors.yellow}${colors.bold}${report.unreleasedCompletedCount}${colors.reset}`
+        : `${colors.green}0${colors.reset}`
+    }`
+  );
+
+  if (report.releases.length === 0) {
+    lines.push(`${colors.dim}No stamped releases found.${colors.reset}`);
+    return lines.join('\n');
+  }
+
+  lines.push('');
+  const rows = report.releases.map((r) => {
+    const typeSummary = Object.entries(r.countsByType || {})
+      .filter(([, count]) => typeof count === 'number' && count > 0)
+      .map(([type, count]) => `${type}:${count}`)
+      .join(', ');
+    return {
+      version: r.version,
+      project: r.project,
+      status: r.status || '-',
+      releasedAt: r.releasedAt ? r.releasedAt.slice(0, 10) : '-',
+      counts: `${r.completedTickets}/${r.totalTickets}`,
+      types: typeSummary || '-',
+    };
+  });
+
+  const verWidth = Math.max(7, ...rows.map((r) => r.version.length));
+  const projWidth = Math.max(7, ...rows.map((r) => r.project.length));
+  const statusWidth = Math.max(8, ...rows.map((r) => r.status.length));
+  const dateWidth = Math.max(10, ...rows.map((r) => r.releasedAt.length));
+  const countWidth = Math.max(7, ...rows.map((r) => r.counts.length));
+
+  lines.push(
+    `${colors.bold}${pad('Version', verWidth)}  ${pad('Project', projWidth)}  ${pad('Status', statusWidth)}  ${pad('Date', dateWidth)}  ${pad('Done', countWidth)}  Breakdown${colors.reset}`
+  );
+  lines.push(
+    `${colors.dim}${'-'.repeat(verWidth)}  ${'-'.repeat(projWidth)}  ${'-'.repeat(statusWidth)}  ${'-'.repeat(dateWidth)}  ${'-'.repeat(countWidth)}  ${'-'.repeat(28)}${colors.reset}`
+  );
+
+  for (const r of rows) {
+    lines.push(
+      `${colors.cyan}${colors.bold}${pad(r.version, verWidth)}${colors.reset}  ${pad(r.project, projWidth)}  ${pad(r.status, statusWidth)}  ${colors.dim}${pad(r.releasedAt, dateWidth)}${colors.reset}  ${pad(r.counts, countWidth)}  ${r.types}`
     );
   }
 

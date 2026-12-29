@@ -13,6 +13,11 @@ import {
   Milestone,
   CreateMilestoneInput,
   UpdateMilestoneInput,
+  ReleaseListReport,
+  ReleaseNotesReport,
+  GetReleaseNotesOptions,
+  CutReleaseInput,
+  CutReleaseResult,
   TicketLinkRelation,
   TicketCommitRef,
   TicketPullRequestRef,
@@ -63,6 +68,7 @@ export interface CreateTicketInput {
   plan?: string;
   planMarkdown?: string;
   milestone?: string;
+  release?: string | null;
   featureFlag?: string;
   status?: TicketStatus | string;
   inDevelopment?: boolean;
@@ -84,6 +90,7 @@ export interface ListTicketsFilter {
   category?: TicketType;
   priority?: TicketPriority | 'none' | string;
   milestone?: string;
+  release?: string;
   featureFlag?: string;
   isBlocked?: boolean;
   linkedTo?: string;
@@ -113,10 +120,11 @@ export interface DuplicateProjectWarning {
 }
 
 export interface UpdateTicketInput
-  extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone' | 'branch' | 'commits' | 'prs'> {
+  extends Omit<Partial<TicketMeta>, 'priority' | 'featureFlag' | 'milestone' | 'release' | 'branch' | 'commits' | 'prs'> {
   priority?: TicketPriority | 'none' | null | string;
   featureFlag?: string | null;
   milestone?: string | null;
+  release?: string | null;
   branch?: string | null;
   defaultBranch?: string;
   commits?: Array<string | Partial<TicketCommitRef>> | null;
@@ -195,6 +203,9 @@ export interface StorageAdapter {
   createMilestone(input: CreateMilestoneInput): Promise<Milestone>;
   updateMilestone(id: number | string, input: UpdateMilestoneInput, projectCode?: string): Promise<Milestone>;
   deleteMilestone(id: number | string, projectCode?: string): Promise<boolean>;
+  listReleases?(projectCode?: string): Promise<ReleaseListReport>;
+  getReleaseNotes?(options?: GetReleaseNotesOptions): Promise<ReleaseNotesReport>;
+  cutRelease?(input: CutReleaseInput): Promise<CutReleaseResult>;
   getAnswers(id: number | string): Promise<Record<string, string>>;
   saveAnswer(id: number | string, questionIndex: number, answer: string): Promise<Record<string, string>>;
   saveDetail(

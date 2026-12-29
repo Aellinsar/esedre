@@ -9,6 +9,11 @@ import {
   Milestone,
   CreateMilestoneInput,
   UpdateMilestoneInput,
+  ReleaseListReport,
+  ReleaseNotesReport,
+  GetReleaseNotesOptions,
+  CutReleaseInput,
+  CutReleaseResult,
   TicketLinkRelation,
   TicketLease,
   ClaimLeaseInput,
@@ -33,6 +38,7 @@ import {
 } from './storage/adapter.js';
 import { EsedreConfig, isProjectAuthorized, EsedreAuthorizationError } from './config.js';
 import { isPathInside } from './utils/identity.js';
+import { isCompletedStatus, renderReleaseNotesMarkdown } from './utils/releases.js';
 
 export class SecurityFilter implements StorageAdapter {
   constructor(
@@ -249,11 +255,49 @@ export class SecurityFilter implements StorageAdapter {
     return this.redactLinks(ticket);
   }
 
+  private async assertTicketIdentifierAuthorized(
+    id: number | string,
+    fallbackProject?: string
+  ): Promise<number | string> {
+    if (!this.config.allowedProjects || this.config.allowedProjects.length === 0 || this.config.allowedProjects.includes('*')) {
+      return this.qualifyTicketId(id, fallbackProject);
+    }
+    const { lookupId, ticket } = await this.resolveTicketLookup(id, fallbackProject);
+    if (ticket) {
+      const code = ticket.projectDescriptor?.code || ticket.meta.project;
+      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(code);
+      }
+    }
+    return lookupId;
+  }
+
+  public async assertInlineLinksAuthorized(
+    links: Array<{ targetTicketId?: number | string; targetId?: number | string; targetKey?: string; targetProject?: string }> | undefined,
+    fallbackProject?: string
+  ): Promise<void> {
+    if (!Array.isArray(links) || links.length === 0) return;
+    if (!this.config.allowedProjects || this.config.allowedProjects.length === 0 || this.config.allowedProjects.includes('*')) {
+      return;
+    }
+    for (const link of links) {
+      if (!link || typeof link !== 'object') continue;
+      if (link.targetProject && !isProjectAuthorized(link.targetProject, this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(link.targetProject);
+      }
+      const rawTarget = link.targetTicketId ?? link.targetId ?? link.targetKey;
+      if (rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== '') {
+        await this.assertTicketIdentifierAuthorized(rawTarget, fallbackProject);
+      }
+    }
+  }
+
   public async createTicket(input: CreateTicketInput): Promise<EsedreTicket> {
     const targetCode = input.projectCode || input.project || this.config.projectCode;
     if (targetCode && !isProjectAuthorized(targetCode, this.config.allowedProjects)) {
       throw new EsedreAuthorizationError(targetCode);
     }
+    await this.assertInlineLinksAuthorized(input.links, targetCode);
     const created = await this.target.createTicket({
       ...input,
       ...(targetCode ? { projectCode: targetCode } : {}),
@@ -265,16 +309,18 @@ export class SecurityFilter implements StorageAdapter {
     if (!Array.isArray(inputs) || inputs.length === 0) {
       return [];
     }
-    const prepared: CreateTicketInput[] = inputs.map((item) => {
+    const prepared: CreateTicketInput[] = [];
+    for (const item of inputs) {
       const targetCode = item.projectCode || item.project || this.config.projectCode;
       if (targetCode && !isProjectAuthorized(targetCode, this.config.allowedProjects)) {
         throw new EsedreAuthorizationError(targetCode);
       }
-      return {
+      await this.assertInlineLinksAuthorized(item.links, targetCode);
+      prepared.push({
         ...item,
         ...(targetCode ? { projectCode: targetCode } : {}),
-      };
-    });
+      });
+    }
     if (this.target.createTickets) {
       const createdList = await this.target.createTickets(prepared);
       return createdList.map((t) => this.redactLinks(t));
@@ -289,15 +335,14 @@ export class SecurityFilter implements StorageAdapter {
 
   public async updateTicket(id: number | string, updates: UpdateTicketInput, lastHash?: string): Promise<EsedreTicket> {
     const { lookupId, ticket: existing } = await this.resolveTicketLookup(id, updates.project);
-    if (existing) {
-      const code = existing.projectDescriptor?.code || existing.meta.project;
-      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
-        throw new EsedreAuthorizationError(code);
-      }
+    const existingCode = existing?.projectDescriptor?.code || existing?.meta.project;
+    if (existingCode && !isProjectAuthorized(existingCode, this.config.allowedProjects)) {
+      throw new EsedreAuthorizationError(existingCode);
     }
     if (updates.project && !isProjectAuthorized(updates.project, this.config.allowedProjects)) {
       throw new EsedreAuthorizationError(updates.project);
     }
+    await this.assertInlineLinksAuthorized(updates.links, updates.project || existingCode);
     const updated = await this.target.updateTicket(lookupId, updates, lastHash);
     return this.redactLinks(updated);
   }
@@ -313,6 +358,7 @@ export class SecurityFilter implements StorageAdapter {
     if (updates.project && !isProjectAuthorized(updates.project, this.config.allowedProjects)) {
       throw new EsedreAuthorizationError(updates.project);
     }
+    await this.assertInlineLinksAuthorized(updates.links, updates.project);
     const normalizedHashLookup = new Map<string, string>();
     if (options?.lastHashes) {
       for (const [k, v] of Object.entries(options.lastHashes)) {
@@ -501,6 +547,108 @@ export class SecurityFilter implements StorageAdapter {
     return this.target.deleteMilestone(id, effectiveProject);
   }
 
+  public async listReleases(projectCode?: string): Promise<ReleaseListReport> {
+    if (
+      projectCode &&
+      projectCode.trim().toLowerCase() !== 'all' &&
+      !isProjectAuthorized(projectCode, this.config.allowedProjects)
+    ) {
+      throw new EsedreAuthorizationError(projectCode);
+    }
+    if (!this.target.listReleases) {
+      throw new Error('Release rollups are not supported by the active storage adapter.');
+    }
+    const effectiveProject =
+      projectCode && projectCode.trim().toLowerCase() === 'all'
+        ? 'all'
+        : projectCode || this.config.projectCode;
+    const report = await this.target.listReleases(effectiveProject);
+    if (!this.config.allowedProjects || this.config.allowedProjects.length === 0 || this.config.allowedProjects.includes('*')) {
+      return report;
+    }
+    const filteredReleases = report.releases.filter((r) =>
+      isProjectAuthorized(r.project, this.config.allowedProjects)
+    );
+    let scopedUnreleasedCount = report.unreleasedCompletedCount;
+    if (!effectiveProject || effectiveProject.toLowerCase() === 'all') {
+      const authorizedTickets = await this.listTickets({ project: 'all', includeCompleted: true });
+      scopedUnreleasedCount = authorizedTickets.filter(
+        (t) => isCompletedStatus(t.meta.status) && !(t.meta.release && t.meta.release.trim())
+      ).length;
+    }
+    return {
+      ...report,
+      unreleasedCompletedCount: scopedUnreleasedCount,
+      releases: filteredReleases,
+    };
+  }
+
+  public async getReleaseNotes(options: GetReleaseNotesOptions = {}): Promise<ReleaseNotesReport> {
+    const requestedProject = options.project;
+    if (
+      requestedProject &&
+      requestedProject.trim().toLowerCase() !== 'all' &&
+      !isProjectAuthorized(requestedProject, this.config.allowedProjects)
+    ) {
+      throw new EsedreAuthorizationError(requestedProject);
+    }
+    if (!this.target.getReleaseNotes) {
+      throw new Error('Release notes compilation is not supported by the active storage adapter.');
+    }
+    const effectiveProject =
+      requestedProject && requestedProject.trim().toLowerCase() === 'all'
+        ? 'all'
+        : requestedProject || this.config.projectCode;
+    const report = await this.target.getReleaseNotes({
+      ...options,
+      ...(effectiveProject ? { project: effectiveProject } : {}),
+    });
+    if (!this.config.allowedProjects || this.config.allowedProjects.length === 0 || this.config.allowedProjects.includes('*')) {
+      return report;
+    }
+    const filteredGroups = report.groups
+      .map((g) => ({
+        ...g,
+        tickets: g.tickets.filter((t) => isProjectAuthorized(t.project, this.config.allowedProjects)),
+      }))
+      .filter((g) => g.tickets.length > 0);
+    const countsByType: ReleaseNotesReport['countsByType'] = {};
+    let totalTickets = 0;
+    for (const g of filteredGroups) {
+      countsByType[g.type] = g.tickets.length;
+      totalTickets += g.tickets.length;
+    }
+    const filteredReport: ReleaseNotesReport = {
+      ...report,
+      totalTickets,
+      countsByType,
+      groups: filteredGroups,
+    };
+    if (options.format === 'md' || report.markdown !== undefined) {
+      filteredReport.markdown = renderReleaseNotesMarkdown(filteredReport);
+    }
+    return filteredReport;
+  }
+
+  public async cutRelease(input: CutReleaseInput): Promise<CutReleaseResult> {
+    const targetProject = input.project || this.config.projectCode;
+    if (targetProject && !isProjectAuthorized(targetProject, this.config.allowedProjects)) {
+      throw new EsedreAuthorizationError(targetProject);
+    }
+    if (Array.isArray(input.ticketIds)) {
+      for (const tid of input.ticketIds) {
+        await this.assertTicketIdentifierAuthorized(tid, targetProject);
+      }
+    }
+    if (!this.target.cutRelease) {
+      throw new Error('Release cutting is not supported by the active storage adapter.');
+    }
+    return this.target.cutRelease({
+      ...input,
+      ...(targetProject ? { project: targetProject } : {}),
+    });
+  }
+
   private qualifyTicketId(id: number | string, project?: string): number | string {
     const effectiveProject = project || this.config.projectCode;
     const clean = String(id).trim().replace(/^#/, '');
@@ -521,17 +669,8 @@ export class SecurityFilter implements StorageAdapter {
     targetId: number | string,
     options?: { author?: string; project?: string }
   ): Promise<{ source: EsedreTicket; target?: EsedreTicket }> {
-    const lookupSourceId = this.qualifyTicketId(sourceId, options?.project);
-    const lookupTargetId = this.qualifyTicketId(targetId, options?.project);
-    const sourceTicket = await this.target.getTicket(lookupSourceId);
-    if (sourceTicket) {
-      const code = sourceTicket.projectDescriptor?.code || sourceTicket.meta.project;
-      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
-        throw new EsedreAuthorizationError(code);
-      }
-    } else if (options?.project && !isProjectAuthorized(options.project, this.config.allowedProjects)) {
-      throw new EsedreAuthorizationError(options.project);
-    }
+    const lookupSourceId = await this.assertTicketIdentifierAuthorized(sourceId, options?.project);
+    const lookupTargetId = await this.assertTicketIdentifierAuthorized(targetId, options?.project);
     const result = await this.target.addTicketLink(lookupSourceId, relation, lookupTargetId, options);
     return {
       source: this.redactLinks(result.source),
@@ -544,17 +683,8 @@ export class SecurityFilter implements StorageAdapter {
     targetId: number | string,
     options?: { relation?: TicketLinkRelation; project?: string }
   ): Promise<{ source: EsedreTicket; target?: EsedreTicket }> {
-    const lookupSourceId = this.qualifyTicketId(sourceId, options?.project);
-    const lookupTargetId = this.qualifyTicketId(targetId, options?.project);
-    const sourceTicket = await this.target.getTicket(lookupSourceId);
-    if (sourceTicket) {
-      const code = sourceTicket.projectDescriptor?.code || sourceTicket.meta.project;
-      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
-        throw new EsedreAuthorizationError(code);
-      }
-    } else if (options?.project && !isProjectAuthorized(options.project, this.config.allowedProjects)) {
-      throw new EsedreAuthorizationError(options.project);
-    }
+    const lookupSourceId = await this.assertTicketIdentifierAuthorized(sourceId, options?.project);
+    const lookupTargetId = await this.assertTicketIdentifierAuthorized(targetId, options?.project);
     const result = await this.target.removeTicketLink(lookupSourceId, lookupTargetId, options);
     return {
       source: this.redactLinks(result.source),
@@ -568,16 +698,10 @@ export class SecurityFilter implements StorageAdapter {
     targetIds: Array<number | string>,
     options?: { author?: string; project?: string }
   ): Promise<{ source: EsedreTicket; targets: EsedreTicket[] }> {
-    const lookupSourceId = this.qualifyTicketId(sourceId, options?.project);
-    const lookupTargetIds = targetIds.map((t) => this.qualifyTicketId(t, options?.project));
-    const sourceTicket = await this.target.getTicket(lookupSourceId);
-    if (sourceTicket) {
-      const code = sourceTicket.projectDescriptor?.code || sourceTicket.meta.project;
-      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
-        throw new EsedreAuthorizationError(code);
-      }
-    } else if (options?.project && !isProjectAuthorized(options.project, this.config.allowedProjects)) {
-      throw new EsedreAuthorizationError(options.project);
+    const lookupSourceId = await this.assertTicketIdentifierAuthorized(sourceId, options?.project);
+    const lookupTargetIds: Array<number | string> = [];
+    for (const targetId of targetIds) {
+      lookupTargetIds.push(await this.assertTicketIdentifierAuthorized(targetId, options?.project));
     }
     if (this.target.addTicketLinks) {
       const result = await this.target.addTicketLinks(lookupSourceId, relation, lookupTargetIds, options);
@@ -604,16 +728,10 @@ export class SecurityFilter implements StorageAdapter {
     targetIds: Array<number | string>,
     options?: { relation?: TicketLinkRelation; project?: string }
   ): Promise<{ source: EsedreTicket; targets: EsedreTicket[] }> {
-    const lookupSourceId = this.qualifyTicketId(sourceId, options?.project);
-    const lookupTargetIds = targetIds.map((t) => this.qualifyTicketId(t, options?.project));
-    const sourceTicket = await this.target.getTicket(lookupSourceId);
-    if (sourceTicket) {
-      const code = sourceTicket.projectDescriptor?.code || sourceTicket.meta.project;
-      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
-        throw new EsedreAuthorizationError(code);
-      }
-    } else if (options?.project && !isProjectAuthorized(options.project, this.config.allowedProjects)) {
-      throw new EsedreAuthorizationError(options.project);
+    const lookupSourceId = await this.assertTicketIdentifierAuthorized(sourceId, options?.project);
+    const lookupTargetIds: Array<number | string> = [];
+    for (const targetId of targetIds) {
+      lookupTargetIds.push(await this.assertTicketIdentifierAuthorized(targetId, options?.project));
     }
     if (this.target.removeTicketLinks) {
       const result = await this.target.removeTicketLinks(lookupSourceId, lookupTargetIds, options);

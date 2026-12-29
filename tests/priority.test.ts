@@ -454,7 +454,19 @@ describe('Ticket Priority Field (Esedre-17)', () => {
       expect(res.error).toBeUndefined();
       const content = JSON.parse(res.result.content[0].text);
       expect(content.meta.priority).toBe('Critical');
-      expect(content.detail.priority).toBe('Critical');
+      expect(content.detail).toBeUndefined();
+
+      const getRes = await callRpc({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_get_ticket',
+          arguments: { ticketId: content.meta.id, project: 'Core' },
+        },
+      });
+      const fetched = JSON.parse(getRes.result.content[0].text);
+      expect(fetched.detail.priority).toBe('Critical');
     });
 
     it('updates ticket priority via esedre_update_ticket', async () => {

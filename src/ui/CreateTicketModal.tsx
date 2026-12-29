@@ -40,6 +40,7 @@ export const CreateTicketModal: React.FC<CreateTicketModalProps> = ({
   const [priority, setPriority] = useState<TicketPriority | ''>('');
   const [featureFlag, setFeatureFlag] = useState('');
   const [milestone, setMilestone] = useState('');
+  const [release, setRelease] = useState('');
   const [availableMilestones, setAvailableMilestones] = useState<Milestone[]>([]);
   const [isCustomMilestone, setIsCustomMilestone] = useState(false);
   const [rationale, setRationale] = useState('');
@@ -56,11 +57,12 @@ export const CreateTicketModal: React.FC<CreateTicketModalProps> = ({
       title.trim() ||
       priority ||
       milestone.trim() ||
+      release.trim() ||
       rationale.trim() ||
       breakdown.trim() ||
       openQuestionsText.trim()
     );
-  }, [title, priority, milestone, rationale, breakdown, openQuestionsText]);
+  }, [title, priority, milestone, release, rationale, breakdown, openQuestionsText]);
 
   const handleRequestClose = useCallback(() => {
     if (hasUnsavedChanges) {
@@ -152,6 +154,7 @@ export const CreateTicketModal: React.FC<CreateTicketModalProps> = ({
         complexity,
         featureFlag: featureFlag || undefined,
         milestone: milestone.trim() || undefined,
+        release: release.trim() || undefined,
         rationale: rationale.trim(),
         breakdown: breakdown.trim(),
         openQuestions,
@@ -394,7 +397,7 @@ export const CreateTicketModal: React.FC<CreateTicketModalProps> = ({
                   type="text"
                   value={milestone}
                   onChange={(e) => setMilestone(e.target.value)}
-                  placeholder="e.g. v2.0 Release or Project:Milestone"
+                  placeholder="e.g. Epic Wave 1 or Project:Milestone"
                   className="w-full p-2 bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-indigo-500/50 rounded-xl text-xs text-indigo-700 dark:text-indigo-300 placeholder-[var(--text-muted)] focus:outline-none"
                 />
               )}
@@ -420,6 +423,19 @@ export const CreateTicketModal: React.FC<CreateTicketModalProps> = ({
                 }
                 return null;
               })()}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+                <Tag size={13} className="text-teal-500" /> Release
+              </label>
+              <input
+                type="text"
+                value={release}
+                onChange={(e) => setRelease(e.target.value)}
+                placeholder="e.g. v8.3.0 (optional)"
+                className="w-full p-2 bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-teal-500/50 rounded-xl text-xs font-mono text-teal-700 dark:text-teal-300 placeholder-[var(--text-muted)] focus:outline-none"
+              />
             </div>
 
             <div className="space-y-1">

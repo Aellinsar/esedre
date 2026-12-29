@@ -247,10 +247,44 @@ describe('Cross-Project Ticket Linking & Dependencies', () => {
       expect(webTicket!.links![0].targetTitle).toBe('[Restricted Project]');
       expect(webTicket!.links![0].targetStatus).toBeUndefined();
 
-      // Attempting to mutate unauthorized project throws EsedreAuthorizationError
+      // Attempting to mutate unauthorized source project throws EsedreAuthorizationError
       await expect(
         webOnlySecurity.addTicketLink('Core-1', 'relates-to', 'Web-1')
       ).rejects.toThrow(EsedreAuthorizationError);
+
+      // Esedre-155: Attempting to link or unlink an unauthorized target project throws EsedreAuthorizationError
+      // without mutating restricted project meta.json or leaking ticket existence
+      const coreMetaBefore = fs.readFileSync(
+        path.join(hubDir, 'projects', 'Core', 'tickets', '1', 'meta.json'),
+        'utf-8'
+      );
+      await expect(
+        webOnlySecurity.addTicketLink('Web-1', 'blocks', 'Core-1')
+      ).rejects.toThrow(EsedreAuthorizationError);
+      await expect(
+        webOnlySecurity.addTicketLink('Web-1', 'relates-to', 'Core-9999')
+      ).rejects.toThrow(EsedreAuthorizationError);
+      await expect(
+        webOnlySecurity.addTicketLinks('Web-1', 'relates-to', ['Core-1'])
+      ).rejects.toThrow(EsedreAuthorizationError);
+      await expect(
+        webOnlySecurity.removeTicketLink('Web-1', 'Core-1')
+      ).rejects.toThrow(EsedreAuthorizationError);
+      await expect(
+        webOnlySecurity.removeTicketLinks('Web-1', ['Core-1'])
+      ).rejects.toThrow(EsedreAuthorizationError);
+      await expect(
+        webOnlySecurity.createTicket({
+          title: 'Web Ticket With Unauthorized Link',
+          projectCode: 'Web',
+          links: [{ relation: 'relates-to', targetTicketId: 'Core-1' }],
+        })
+      ).rejects.toThrow(EsedreAuthorizationError);
+      const coreMetaAfter = fs.readFileSync(
+        path.join(hubDir, 'projects', 'Core', 'tickets', '1', 'meta.json'),
+        'utf-8'
+      );
+      expect(coreMetaAfter).toBe(coreMetaBefore);
     });
   });
 

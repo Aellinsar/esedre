@@ -944,8 +944,9 @@ export class EsedreMcpServer {
             category: { type: 'string', enum: ['Feature', 'Platform', 'Tools', 'Idea', 'Bug'], description: 'Ticket category (legacy alias for type)' },
             priority: { type: 'string', enum: ['Critical', 'High', 'Medium', 'Low', 'none'], description: 'Ticket priority filter' },
             milestone: { type: 'string', description: 'Filter tickets by milestone name or ID ("none" for unassigned)' },
+            release: { type: 'string', description: 'Filter tickets by release version tag (e.g. "v8.3.0" or "8.3.0", interchangeable), "unreleased" (Completed tickets without a release), "none" (any status without a release), or "released" / "any"' },
             featureFlag: { type: 'string', description: 'Filter tickets by feature flag ("none" for unflagged)' },
-            search: { type: 'string', description: 'Case-insensitive substring search across title, ID/key, summary, breakdown, technical details, feature flags, branch, commits, and PRs' },
+            search: { type: 'string', description: 'Case-insensitive substring search across title, ID/key, summary, breakdown, technical details, release, feature flags, branch, commits, and PRs' },
             isBlocked: { type: 'boolean', description: 'Filter tickets blocked by uncompleted tickets' },
             linkedTo: { type: 'string', description: 'Filter tickets linked to a specific ticket ID or key' },
             leased: { type: 'boolean', description: 'Filter tickets by active lease presence (true = leased, false = unleased)' },
@@ -1025,6 +1026,7 @@ export class EsedreMcpServer {
                   plan: { type: 'string' },
                   planMarkdown: { type: 'string' },
                   milestone: { type: 'string' },
+                  release: { type: 'string' },
                   featureFlag: { type: 'string' },
                   status: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'] },
                   inDevelopment: { type: 'boolean' },
@@ -1066,6 +1068,7 @@ export class EsedreMcpServer {
             plan: { type: 'string', description: 'Initial implementation plan markdown content' },
             planMarkdown: { type: 'string', description: 'Initial implementation plan markdown content (alias for plan)' },
             milestone: { type: 'string', description: 'Assign ticket to milestone' },
+            release: { type: 'string', description: 'Optional target or shipped release version tag (e.g. "v8.3.0" or "8.3.0")' },
             featureFlag: { type: 'string', description: 'Optional feature flag name' },
             status: {
               type: 'string',
@@ -1111,8 +1114,9 @@ export class EsedreMcpServer {
                 required: ['relation'],
               },
             },
+            includeDetails: { type: 'boolean', description: 'When true, echoes parsed detail and comments in the response (default: false)' },
             includePlan: { type: 'boolean', description: 'When true, echoes implementation plan markdown (planMarkdown) in the response (default: false; hasPlan is always returned)' },
-            includeContent: { type: 'boolean', description: 'When true, echoes full detail and planMarkdown in the response (default: false)' },
+            includeContent: { type: 'boolean', description: 'When true, echoes full detail, comments, and planMarkdown in the response (default: false)' },
             includeRaw: { type: 'boolean', description: 'When true, includes raw unparsed markdown in ticket.detail.raw (default: false)' },
           },
         },
@@ -1146,6 +1150,7 @@ export class EsedreMcpServer {
             inDevelopment: { type: 'boolean', description: 'Active development toggle' },
             featureFlag: { type: 'string', description: 'Feature flag name' },
             milestone: { type: 'string', description: 'Update ticket milestone ("none" to clear)' },
+            release: { type: ['string', 'null'], description: 'Update ticket release version tag (e.g. "v8.3.0" or "8.3.0"; pass "none" or null to clear)' },
             branch: { type: ['string', 'null'], description: 'Durable Git branch name where the ticket was worked ("none" or null to clear)' },
             commit: {
               type: ['string', 'object'],
@@ -1428,6 +1433,7 @@ export class EsedreMcpServer {
             system: { type: 'string', description: 'Optional system or agent runtime identifier' },
             finalStatus: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Optional status to transition the ticket to upon release (automatically clears isActivePlanning when Completed or Rejected and retains the lease branch on meta.branch when Completed)' },
             status: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Alias for finalStatus: optional status to transition the ticket to upon release' },
+            release: { type: ['string', 'null'], description: 'Optional release version tag to stamp upon release (e.g. "v8.3.0" or "8.3.0"; "none" to clear)' },
             branch: { type: ['string', 'null'], description: 'Optional durable Git branch override upon release ("none" to clear; defaults to retaining the active lease branch when finalStatus is Completed)' },
             commit: {
               type: ['string', 'object'],
@@ -1494,6 +1500,10 @@ export class EsedreMcpServer {
               type: ['string', 'null'],
               description: 'Target milestone title or ID when milestoneMode is "select" (or pass "none"/null to clear)',
             },
+            keepRelease: {
+              type: 'boolean',
+              description: 'When true, preserves source ticket meta.release on the moved ticket (default: false; clears release since versions are project-scoped)',
+            },
             author: { type: 'string', description: 'Optional author name for move provenance comments and links' },
             holder: { type: 'string', description: 'Optional active lease holder identity verifying ownership of leased source tickets' },
             workerId: { type: 'string', description: 'Alias for holder' },
@@ -1518,6 +1528,41 @@ export class EsedreMcpServer {
             includePlans: { type: 'boolean', description: 'When true, embeds implementation plan markdown (planMarkdown) in snapshot entries (default: false)' },
             includePlan: { type: 'boolean', description: 'Alias for includePlans: embeds implementation plan markdown in snapshot entries' },
           },
+        },
+      },
+      {
+        name: 'esedre_release_notes',
+        description: 'Read-only release rollup and grouped release-notes compiler. Omit release (or pass "all") to list distinct project releases with counts by type plus unreleasedCompletedCount. Pass release: "unreleased" or a version tag (e.g. "v8.3.0" or "8.3.0", interchangeable) to compile a grouped changelog (Features, Enhancements & Ideas, Platform, Tools, Bug Fixes) with hydrated summaries and Git provenance in one call.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: { type: 'string', description: 'Project code (defaults to active workspace projectCode, or "all" across authorized projects)' },
+            release: { type: 'string', description: 'Release version tag (e.g. "v8.3.0" or "8.3.0"), "unreleased" (Completed tickets not yet stamped into a release), or omit/"all" to list project releases and unreleased count' },
+            format: { type: 'string', enum: ['json', 'md'], description: 'Output format: "json" (structured groups, default) or "md" (includes rendered changelog markdown)' },
+            includeCommits: { type: 'boolean', description: 'When true (default), includes attached Git commits and PRs on each ticket item' },
+          },
+        },
+      },
+      {
+        name: 'esedre_cut_release',
+        description: 'Atomically cut a release by stamping all currently unreleased Completed tickets (or an explicit ticketIds[] / branch subset) with a version tag, recording release metadata in releases.json, refreshing .esedre/snapshot.json once, and returning the grouped release-notes receipt. Pass dryRun: true to preview candidate tickets without writing to disk.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            version: { type: 'string', description: 'Release version tag to stamp (e.g. "v8.3.0" or "8.3.0", preserved as entered)' },
+            project: { type: 'string', description: 'Target project code (defaults to active workspace projectCode)' },
+            ticketIds: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Optional explicit subset of ticket IDs or compound keys to stamp instead of all unreleased Completed tickets',
+            },
+            branch: { type: 'string', description: 'Optional Git branch filter (only stamps unreleased Completed tickets on this branch) and release branch metadata' },
+            tag: { type: 'string', description: 'Optional Git tag name associated with this release (e.g. "v8.3.0")' },
+            notes: { type: 'string', description: 'Optional release header notes or highlights recorded in releases.json' },
+            dryRun: { type: 'boolean', description: 'When true, previews candidate tickets and grouped notes without mutating disk (default: false)' },
+            author: { type: 'string', description: 'Author or agent cutting the release' },
+          },
+          required: ['version'],
         },
       },
     ];
@@ -1632,11 +1677,9 @@ export class EsedreMcpServer {
     const includeRaw = Boolean(options.includeRaw);
     const includeDetails =
       options.mode === 'get' ||
-      options.mode === 'create' ||
       Boolean(options.detailModified || options.includeDetails || includeContent || includeRaw);
     const includeComments =
       options.mode === 'get' ||
-      options.mode === 'create' ||
       Boolean(options.includeDetails || includeContent);
 
     const hasPlan = Boolean(ticket.planMarkdown && ticket.planMarkdown.trim().length > 0);
@@ -1698,6 +1741,7 @@ export class EsedreMcpServer {
     mutated: {
       priority: boolean;
       milestone: boolean;
+      release: boolean;
       featureFlag: boolean;
       branch: boolean;
       commits: boolean;
@@ -1718,6 +1762,7 @@ export class EsedreMcpServer {
       sha1: ticket.sha1 || ticket.meta.sha1,
       ...(mutated.priority ? { priority: ticket.meta.priority ?? null } : {}),
       ...(mutated.milestone ? { milestone: ticket.meta.milestone ?? null } : {}),
+      ...(mutated.release ? { release: ticket.meta.release ?? null } : {}),
       ...(mutated.featureFlag ? { featureFlag: ticket.meta.featureFlag ?? null } : {}),
       ...(mutated.branch ? { branch: ticket.meta.branch ?? null } : {}),
       ...(mutated.commits
@@ -1809,6 +1854,7 @@ export class EsedreMcpServer {
         status: t.meta.status,
         ...(t.meta.priority ? { priority: t.meta.priority } : {}),
         ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+        ...(t.meta.release ? { release: t.meta.release } : {}),
         ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
         ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
         ...(t.meta.branch ? { branch: t.meta.branch } : {}),
@@ -2090,6 +2136,12 @@ export class EsedreMcpServer {
           rawStatusFilter === 'complete' ||
           rawStatusFilter === 'rejected' ||
           rawStatusFilter === 'closed';
+        const rawReleaseFilter = typeof args.release === 'string' ? args.release.trim().toLowerCase() : '';
+        const isReleaseQueryIncludingCompleted =
+          Boolean(rawReleaseFilter) && rawReleaseFilter !== 'none' && rawReleaseFilter !== 'unassigned';
+        const effectiveExplicitClosedQuery =
+          isExplicitClosedQuery ||
+          (isReleaseQueryIncludingCompleted && rawStatusFilter !== 'active' && rawStatusFilter !== 'open');
         const tickets = await this.storage.listTickets({
           project: args.project,
           status: args.status,
@@ -2097,16 +2149,17 @@ export class EsedreMcpServer {
           category: type,
           priority: args.priority,
           milestone: args.milestone,
+          release: args.release,
           featureFlag: args.featureFlag,
           search: args.search,
           isBlocked: args.isBlocked !== undefined ? Boolean(args.isBlocked) : undefined,
           linkedTo: args.linkedTo,
           leased: args.leased !== undefined ? Boolean(args.leased) : undefined,
           leasedBy: args.leasedBy,
-          ...(!isExplicitClosedQuery ? { includeCompleted } : {}),
+          ...(!effectiveExplicitClosedQuery ? { includeCompleted } : {}),
         });
         const visibleTickets =
-          includeCompleted === false && !isExplicitClosedQuery
+          includeCompleted === false && !effectiveExplicitClosedQuery
             ? tickets.filter((t) => !isTerminalTicketStatus(t.meta.status))
             : tickets;
         const results = await Promise.all(
@@ -2135,6 +2188,7 @@ export class EsedreMcpServer {
                 status: t.meta.status,
                 ...(t.meta.priority ? { priority: t.meta.priority } : {}),
                 ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+                ...(t.meta.release ? { release: t.meta.release } : {}),
                 ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
                 ...(t.meta.inheritedFeatureFlag
                   ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag }
@@ -2164,6 +2218,7 @@ export class EsedreMcpServer {
                 ...(t.meta.complexity ? { complexity: t.meta.complexity } : {}),
                 ...(t.meta.estimatedEffort ? { effort: t.meta.estimatedEffort } : {}),
                 ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+                ...(t.meta.release ? { release: t.meta.release } : {}),
                 ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
                 ...(t.meta.inheritedFeatureFlag
                   ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag }
@@ -2194,6 +2249,7 @@ export class EsedreMcpServer {
               complexity: t.meta.complexity,
               effort: t.meta.estimatedEffort,
               milestone: t.meta.milestone,
+              ...(t.meta.release ? { release: t.meta.release } : {}),
               featureFlag: t.meta.featureFlag,
               inheritedFeatureFlag: t.meta.inheritedFeatureFlag,
               ...(t.meta.branch ? { branch: t.meta.branch } : {}),
@@ -2300,6 +2356,7 @@ export class EsedreMcpServer {
             plan: item.plan || item.planMarkdown,
             planMarkdown: item.planMarkdown || item.plan,
             milestone: item.milestone ?? defaults?.milestone,
+            release: item.release !== undefined ? item.release : defaults?.release,
             featureFlag: item.featureFlag ?? defaults?.featureFlag,
             ...(resolvedStatus !== undefined ? { status: resolvedStatus } : {}),
             ...(resolvedInDev !== undefined ? { inDevelopment: Boolean(resolvedInDev) } : {}),
@@ -2342,6 +2399,7 @@ export class EsedreMcpServer {
               this.formatMcpTicketResponse(created, {
                 includeRaw: args.includeRaw,
                 includePlan: args.includePlan,
+                includeDetails: args.includeDetails,
                 includeContent: args.includeContent,
                 mode: 'create',
               })
@@ -2360,6 +2418,7 @@ export class EsedreMcpServer {
           ...this.formatMcpTicketResponse(created, {
             includeRaw: args.includeRaw,
             includePlan: args.includePlan,
+            includeDetails: args.includeDetails,
             includeContent: args.includeContent,
             mode: 'create',
           }),
@@ -2395,6 +2454,7 @@ export class EsedreMcpServer {
         if (args.inDevelopment !== undefined) updates.isActivePlanning = Boolean(args.inDevelopment);
         if (args.featureFlag !== undefined) updates.featureFlag = args.featureFlag;
         if (args.milestone !== undefined) updates.milestone = args.milestone;
+        if (args.release !== undefined) updates.release = args.release;
         if (args.summary !== undefined) updates.summary = args.summary;
         if (args.detail !== undefined) updates.detail = args.detail;
         if (args.detailMarkdown !== undefined) updates.detailMarkdown = args.detailMarkdown;
@@ -2457,6 +2517,9 @@ export class EsedreMcpServer {
 
         const inlineCommentText = args.comment ?? args.notes;
         const requestedLinks = Array.isArray(args.links) ? args.links : [];
+        if (requestedLinks.length > 0 && typeof (this.storage as any).assertInlineLinksAuthorized === 'function') {
+          await (this.storage as any).assertInlineLinksAuthorized(requestedLinks, args.project);
+        }
 
         if (hasBatchSelector) {
           if (!Array.isArray(rawBatchIds) || rawBatchIds.length === 0) {
@@ -2611,6 +2674,7 @@ export class EsedreMcpServer {
             const mutatedFlags = {
               priority: args.priority !== undefined,
               milestone: args.milestone !== undefined,
+              release: args.release !== undefined,
               featureFlag: args.featureFlag !== undefined,
               branch: args.branch !== undefined,
               commits:
@@ -2969,6 +3033,7 @@ export class EsedreMcpServer {
           linkOriginal,
           milestoneMode: args.milestoneMode,
           milestone: args.milestone,
+          keepRelease: Boolean(args.keepRelease),
           author,
           holder,
           force: Boolean(args.force),
@@ -3164,6 +3229,7 @@ export class EsedreMcpServer {
               : []),
         ];
         const hasReleaseProvenance =
+          args.release !== undefined ||
           args.branch !== undefined ||
           releaseCommits === null ||
           (Array.isArray(releaseCommits) && releaseCommits.length > 0) ||
@@ -3181,6 +3247,7 @@ export class EsedreMcpServer {
             ...(finalStatus === 'Completed' && res.previousLease?.branch
               ? { defaultBranch: res.previousLease.branch }
               : {}),
+            ...(args.release !== undefined ? { release: args.release } : {}),
             ...(args.branch !== undefined ? { branch: args.branch } : {}),
             ...(releaseCommits === null || (Array.isArray(releaseCommits) && releaseCommits.length > 0)
               ? { commits: releaseCommits }
@@ -3229,6 +3296,7 @@ export class EsedreMcpServer {
                 status: updatedTicket.meta.status,
                 isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
                 ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                ...(updatedTicket.meta.release ? { release: updatedTicket.meta.release } : {}),
                 ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
                 ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
                 ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
@@ -3243,6 +3311,72 @@ export class EsedreMcpServer {
         return {
           total: leases.length,
           leases: leases.map((l) => this.sanitizeMcpLease(l)),
+        };
+      }
+
+      case 'release_notes': {
+        const rawRelease = typeof args.release === 'string' ? args.release.trim() : '';
+        if (!rawRelease || rawRelease.toLowerCase() === 'all') {
+          if (!this.storage.listReleases) {
+            throw new Error('Release rollups are not supported by the active storage adapter.');
+          }
+          const report = await this.storage.listReleases(args.project);
+          await this.ensureProjectSnapshotsIfMissing([
+            args.project,
+            ...report.releases.map((r) => r.project),
+          ]);
+          return report;
+        }
+        if (!this.storage.getReleaseNotes) {
+          throw new Error('Release notes compilation is not supported by the active storage adapter.');
+        }
+        const report = await this.storage.getReleaseNotes({
+          project: args.project,
+          release: rawRelease,
+          format: args.format === 'md' ? 'md' : 'json',
+          includeCommits: args.includeCommits !== undefined ? Boolean(args.includeCommits) : true,
+        });
+        await this.ensureProjectSnapshotsIfMissing([args.project, report.project]);
+        return report;
+      }
+
+      case 'cut_release': {
+        if (!args.version || typeof args.version !== 'string' || !args.version.trim()) {
+          const err: any = new Error('Missing required parameter: version');
+          err.code = -32602;
+          throw err;
+        }
+        if (!this.storage.cutRelease) {
+          throw new Error('Release cutting is not supported by the active storage adapter.');
+        }
+        const targetProject =
+          args.project ||
+          this.activeProjectCode ||
+          this.options.projectCode ||
+          this.activeConfig?.projectCode ||
+          this.options.config?.projectCode;
+        const result = await this.storage.cutRelease({
+          version: args.version,
+          project: targetProject,
+          ticketIds: Array.isArray(args.ticketIds) ? args.ticketIds : undefined,
+          branch: args.branch,
+          tag: args.tag,
+          notes: args.notes,
+          dryRun: Boolean(args.dryRun),
+          author: args.author || 'mcp-agent',
+        });
+        if (result.dryRun) {
+          return {
+            ...result,
+            snapshotRefreshed: false,
+            refreshedProjects: [],
+          };
+        }
+        const snapStatus = await this.refreshProjectSnapshots([result.project]);
+        return {
+          ...result,
+          snapshotRefreshed: snapStatus.snapshotRefreshed,
+          refreshedProjects: snapStatus.refreshedProjects,
         };
       }
 

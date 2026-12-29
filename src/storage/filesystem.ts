@@ -31,6 +31,12 @@ import {
   Milestone,
   CreateMilestoneInput,
   UpdateMilestoneInput,
+  ProjectRelease,
+  ReleaseListReport,
+  ReleaseNotesReport,
+  GetReleaseNotesOptions,
+  CutReleaseInput,
+  CutReleaseResult,
   TicketLinkRelation,
   TicketLink,
   EnrichedTicketLink,
@@ -101,6 +107,14 @@ import {
   validateTicketStatus,
   validateMilestoneStatus,
 } from '../utils/formatter.js';
+import {
+  validateReleaseTag,
+  normalizeReleaseComparisonKey,
+  matchesReleaseFilter,
+  isCompletedStatus,
+  coalesceReleaseRollups,
+  buildReleaseNotesReport,
+} from '../utils/releases.js';
 
 function writeSafeFile(filePath: string, content: string | Buffer): void {
   const dir = path.dirname(filePath);
@@ -156,7 +170,7 @@ const TRACKED_TICKET_FILES = new Set([
   'lease.json',
 ]);
 
-const TICKET_DISK_CACHE_SCHEMA_VERSION = 2;
+const TICKET_DISK_CACHE_SCHEMA_VERSION = 3;
 
 export interface CachedTicketRecord {
   ticket: EsedreTicket;
@@ -189,6 +203,7 @@ function buildTicketSearchText(ticket: EsedreTicket): string {
     `${meta.project || ''}-${meta.id}`,
     meta.featureFlag || '',
     meta.inheritedFeatureFlag || '',
+    meta.release || '',
     meta.branch || '',
     ticket.detail?.summary || '',
     ...(ticket.detail?.breakdown || []),
@@ -1888,6 +1903,303 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     this.invalidateLocationTickets(loc.ticketsDir);
   }
 
+  public getReleasesPath(loc: ResolvedProjectLocation): string {
+    const parent = path.dirname(loc.ticketsDir);
+    return path.join(parent, 'releases.json');
+  }
+
+  public readProjectReleases(loc: ResolvedProjectLocation): ProjectRelease[] {
+    const rPath = this.getReleasesPath(loc);
+    if (!fs.existsSync(rPath)) {
+      return [];
+    }
+    try {
+      const raw = fs.readFileSync(rPath, 'utf-8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public writeProjectReleases(loc: ResolvedProjectLocation, releases: ProjectRelease[]): void {
+    const rPath = this.getReleasesPath(loc);
+    writeSafeFile(rPath, JSON.stringify(releases, null, 2) + '\n');
+  }
+
+  public async listReleases(projectCode?: string): Promise<ReleaseListReport> {
+    const locations = this.resolveProjectLocations();
+    const effectiveProject =
+      projectCode && projectCode.trim()
+        ? projectCode.trim()
+        : this.config.projectCode || (locations.length === 1 ? locations[0].project.code : 'all');
+    const isAll = effectiveProject.toLowerCase() === 'all';
+    const targetLocs = isAll
+      ? locations
+      : locations.filter((l) => isProjectMatch(l.project.code, effectiveProject));
+
+    const manifests: ProjectRelease[] = [];
+    for (const loc of targetLocs) {
+      for (const rel of this.readProjectReleases(loc)) {
+        manifests.push({ ...rel, project: loc.project.code });
+      }
+    }
+
+    const tickets = await this.listTickets({
+      project: isAll ? 'all' : effectiveProject,
+      includeCompleted: true,
+    });
+    const displayScope = isAll
+      ? 'all'
+      : targetLocs[0]?.project.code || effectiveProject;
+    return coalesceReleaseRollups(displayScope, tickets, manifests);
+  }
+
+  public async getReleaseNotes(options: GetReleaseNotesOptions = {}): Promise<ReleaseNotesReport> {
+    const locations = this.resolveProjectLocations();
+    const effectiveProject =
+      options.project && options.project.trim()
+        ? options.project.trim()
+        : this.config.projectCode || (locations.length === 1 ? locations[0].project.code : 'all');
+    const isAll = effectiveProject.toLowerCase() === 'all';
+    const targetLocs = isAll
+      ? locations
+      : locations.filter((l) => isProjectMatch(l.project.code, effectiveProject));
+
+    const targetReleaseRaw = (options.release || 'unreleased').trim();
+    const isUnreleased = targetReleaseRaw.toLowerCase() === 'unreleased';
+
+    const matchedTickets = await this.listTickets({
+      project: isAll ? 'all' : effectiveProject,
+      release: isUnreleased ? 'unreleased' : targetReleaseRaw,
+      includeCompleted: true,
+    });
+
+    let matchedManifest: ProjectRelease | undefined;
+    if (!isUnreleased) {
+      const targetKey = normalizeReleaseComparisonKey(targetReleaseRaw);
+      for (const loc of targetLocs) {
+        const found = this.readProjectReleases(loc).find(
+          (r) => normalizeReleaseComparisonKey(r.version) === targetKey
+        );
+        if (found) {
+          matchedManifest = { ...found, project: loc.project.code };
+          break;
+        }
+      }
+    }
+
+    const displayScope = isAll
+      ? 'all'
+      : targetLocs[0]?.project.code || effectiveProject;
+
+    return buildReleaseNotesReport(displayScope, targetReleaseRaw, matchedTickets, matchedManifest, {
+      format: options.format,
+      includeCommits: options.includeCommits,
+    });
+  }
+
+  public async cutRelease(input: CutReleaseInput): Promise<CutReleaseResult> {
+    const cleanVersion = validateReleaseTag(input.version);
+    const cleanTag =
+      input.tag && !isClearSentinel(input.tag)
+        ? normalizeDashesAndMojibake(String(input.tag)).trim()
+        : undefined;
+    const cleanBranch =
+      input.branch && !isClearSentinel(input.branch)
+        ? normalizeDashesAndMojibake(String(input.branch)).trim()
+        : undefined;
+    const cleanNotes =
+      input.notes && !isClearSentinel(input.notes)
+        ? normalizeEscapedMultiline(String(input.notes)).trim()
+        : undefined;
+
+    const locations = this.resolveProjectLocations();
+    const requestedProject = (input.project || this.config.projectCode || '').trim();
+    let targetLoc: ResolvedProjectLocation | undefined;
+    if (requestedProject && requestedProject.toLowerCase() !== 'all') {
+      targetLoc = locations.find((l) => isProjectMatch(l.project.code, requestedProject));
+      if (!targetLoc) {
+        throw new Error(`Project "${requestedProject}" could not be located.`);
+      }
+    } else if (locations.length === 1) {
+      targetLoc = locations[0];
+    } else {
+      throw new Error(
+        'Project code is required to cut a release in a multi-project workspace (pass --project <code>).'
+      );
+    }
+
+    assertProjectCompatible(targetLoc.project, { operation: 'write' });
+
+    const resolveCandidates = async (): Promise<EsedreTicket[]> => {
+      if (Array.isArray(input.ticketIds) && input.ticketIds.length > 0) {
+        const seen = new Set<string>();
+        const selected: EsedreTicket[] = [];
+        for (const rawId of input.ticketIds) {
+          const cleanId = String(rawId).trim().replace(/^#/, '');
+          const lookupKey = /^\d+$/.test(cleanId)
+            ? `${targetLoc!.project.code}-${cleanId}`
+            : cleanId;
+          const t = await this.getTicket(lookupKey);
+          if (!t) {
+            throw new Error(`Ticket #${rawId} does not exist`);
+          }
+          const tProj = t.projectDescriptor?.code || t.meta.project || '';
+          if (!isProjectMatch(tProj, targetLoc!.project.code)) {
+            throw new Error(
+              `Ticket ${tProj}-${t.meta.id} belongs to project "${tProj}", not target release project "${targetLoc!.project.code}".`
+            );
+          }
+          const key = `${targetLoc!.project.code}-${t.meta.id}`.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            selected.push(t);
+          }
+        }
+        return selected;
+      }
+
+      const allProjectTickets = await this.listTickets({
+        project: targetLoc!.project.code,
+        includeCompleted: true,
+      });
+      return allProjectTickets.filter((t) => {
+        if (!isCompletedStatus(t.meta.status)) return false;
+        if (t.meta.release && t.meta.release.trim()) return false;
+        if (cleanBranch) {
+          return Boolean(t.meta.branch && t.meta.branch.trim().toLowerCase() === cleanBranch.toLowerCase());
+        }
+        return true;
+      });
+    };
+
+    if (input.dryRun) {
+      const candidates = await resolveCandidates();
+      const stampedTicketKeys = candidates.map((t) => `${targetLoc!.project.code}-${t.meta.id}`);
+      const previewManifest: ProjectRelease = {
+        version: cleanVersion,
+        project: targetLoc.project.code,
+        status: 'Released',
+        ...(cleanTag ? { tag: cleanTag } : {}),
+        ...(cleanBranch ? { branch: cleanBranch } : {}),
+        ...(cleanNotes ? { notes: cleanNotes } : {}),
+      };
+      const report = buildReleaseNotesReport(
+        targetLoc.project.code,
+        cleanVersion,
+        candidates,
+        previewManifest
+      );
+      return {
+        success: true,
+        dryRun: true,
+        project: targetLoc.project.code,
+        version: cleanVersion,
+        ...(cleanTag ? { tag: cleanTag } : {}),
+        ...(cleanBranch ? { branch: cleanBranch } : {}),
+        ...(cleanNotes ? { notes: cleanNotes } : {}),
+        count: candidates.length,
+        stampedTicketKeys,
+        report,
+      };
+    }
+
+    return this.withLocationsLock([targetLoc], async () => {
+      const now = new Date().toISOString();
+      const candidates = await resolveCandidates();
+      const stampedTicketKeys: string[] = [];
+
+      for (const candidate of candidates) {
+        const locInfo = this.findTicketLocation(
+          `${targetLoc!.project.code}-${candidate.meta.id}`
+        );
+        if (!locInfo) continue;
+        const metaPath = path.join(locInfo.ticketDir, 'meta.json');
+        let diskMeta: Record<string, any> = {};
+        if (fs.existsSync(metaPath)) {
+          try {
+            diskMeta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+          } catch {}
+        }
+        const nextMeta: TicketMeta = {
+          ...(diskMeta as TicketMeta),
+          id: candidate.meta.id,
+          title: diskMeta.title ?? candidate.meta.title,
+          type: (diskMeta.type || diskMeta.category || candidate.meta.type || 'Feature') as TicketType,
+          category: (diskMeta.type || diskMeta.category || candidate.meta.category || 'Feature') as TicketType,
+          status: (diskMeta.status || candidate.meta.status) as TicketStatus,
+          complexity: diskMeta.complexity || candidate.meta.complexity || 'Medium',
+          release: cleanVersion,
+          updatedAt: now,
+          revision: (diskMeta.revision || candidate.meta.revision || 1) + 1,
+          ...this.resolveTicketVersionStamps(targetLoc!.project, diskMeta),
+        };
+        writeSafeFile(metaPath, JSON.stringify(nextMeta, null, 2) + '\n');
+        this.invalidateTicketCache(locInfo.ticketDir);
+        stampedTicketKeys.push(`${targetLoc!.project.code}-${candidate.meta.id}`);
+      }
+
+      const existingReleases = this.readProjectReleases(targetLoc!);
+      const normKey = normalizeReleaseComparisonKey(cleanVersion);
+      const existingIdx = existingReleases.findIndex(
+        (r) => normalizeReleaseComparisonKey(r.version) === normKey
+      );
+      const prevEntry = existingIdx >= 0 ? existingReleases[existingIdx] : undefined;
+      const releaseEntry: ProjectRelease = {
+        version: cleanVersion,
+        project: targetLoc!.project.code,
+        status: 'Released',
+        releasedAt: now,
+        ...(cleanTag ? { tag: cleanTag } : prevEntry?.tag ? { tag: prevEntry.tag } : {}),
+        ...(cleanBranch ? { branch: cleanBranch } : prevEntry?.branch ? { branch: prevEntry.branch } : {}),
+        ...(cleanNotes ? { notes: cleanNotes } : prevEntry?.notes ? { notes: prevEntry.notes } : {}),
+        createdAt: prevEntry?.createdAt || now,
+        updatedAt: now,
+      };
+      if (existingIdx >= 0) {
+        existingReleases[existingIdx] = releaseEntry;
+      } else {
+        existingReleases.push(releaseEntry);
+      }
+      this.writeProjectReleases(targetLoc!, existingReleases);
+
+      this.recordHubSyncMutation(targetLoc, {
+        action: 'cut-release',
+        project: targetLoc!.project.code,
+        releaseVersion: cleanVersion,
+        count: stampedTicketKeys.length,
+      });
+
+      const releaseTickets = await this.listTickets({
+        project: targetLoc!.project.code,
+        release: cleanVersion,
+        includeCompleted: true,
+      });
+      const report = buildReleaseNotesReport(
+        targetLoc!.project.code,
+        cleanVersion,
+        releaseTickets,
+        releaseEntry
+      );
+
+      return {
+        success: true,
+        dryRun: false,
+        project: targetLoc!.project.code,
+        version: cleanVersion,
+        releasedAt: now,
+        ...(releaseEntry.tag ? { tag: releaseEntry.tag } : {}),
+        ...(releaseEntry.branch ? { branch: releaseEntry.branch } : {}),
+        ...(releaseEntry.notes ? { notes: releaseEntry.notes } : {}),
+        count: stampedTicketKeys.length,
+        stampedTicketKeys,
+        release: releaseEntry,
+        report,
+      };
+    });
+  }
+
   private parseExplicitMilestoneProjectPrefix(
     rawRef: string,
     locations: ResolvedProjectLocation[]
@@ -2644,11 +2956,15 @@ export class FilesystemStorageAdapter implements StorageAdapter {
     }
 
     const rawStatusFilter = typeof filter?.status === 'string' ? filter.status.trim().toLowerCase() : '';
+    const rawReleaseFilter = typeof filter?.release === 'string' ? filter.release.trim().toLowerCase() : '';
+    const isReleaseQueryIncludingCompleted =
+      Boolean(rawReleaseFilter) && rawReleaseFilter !== 'none' && rawReleaseFilter !== 'unassigned';
     const isExplicitClosedQuery =
       rawStatusFilter === 'completed' ||
       rawStatusFilter === 'complete' ||
       rawStatusFilter === 'rejected' ||
-      rawStatusFilter === 'closed';
+      rawStatusFilter === 'closed' ||
+      (isReleaseQueryIncludingCompleted && rawStatusFilter !== 'active' && rawStatusFilter !== 'open');
 
     for (const loc of locations) {
       if (filter?.project && filter.project.trim().toLowerCase() !== 'all') {
@@ -2749,6 +3065,11 @@ export class FilesystemStorageAdapter implements StorageAdapter {
           if (isClearSentinel(filter.featureFlag)) {
             if (meta.featureFlag) continue;
           } else if (!meta.featureFlag || meta.featureFlag.toLowerCase() !== filter.featureFlag.trim().toLowerCase()) {
+            continue;
+          }
+        }
+        if (filter?.release !== undefined) {
+          if (!matchesReleaseFilter(meta.release, meta.status, filter.release, Boolean(rawStatusFilter))) {
             continue;
           }
         }
@@ -3974,6 +4295,11 @@ ${body.trim()}\n`;
       cleanFeatureFlag = initialFlag;
     }
 
+    const cleanRelease =
+      input.release !== undefined && !isClearSentinel(input.release)
+        ? validateReleaseTag(input.release)
+        : undefined;
+
     const cleanBranch =
       input.branch && !isClearSentinel(input.branch)
         ? normalizeDashesAndMojibake(String(input.branch)).trim()
@@ -4025,6 +4351,7 @@ ${body.trim()}\n`;
       category: effectiveType,
       ...(cleanPriority ? { priority: cleanPriority } : {}),
       ...(cleanMilestone ? { milestone: cleanMilestone } : {}),
+      ...(cleanRelease ? { release: cleanRelease } : {}),
       ...(cleanFeatureFlag ? { featureFlag: cleanFeatureFlag } : {}),
       ...(inheritedFlag ? { inheritedFeatureFlag: inheritedFlag } : {}),
       ...(cleanBranch ? { branch: cleanBranch } : {}),
@@ -4227,6 +4554,9 @@ ${cleanSummary || 'Summary to be defined.'}
       if (!norm) {
         throw new Error(`Invalid priority "${updates.priority}". Allowed values: Critical, High, Medium, Low, none`);
       }
+    }
+    if ('release' in updates && updates.release !== undefined && !isClearSentinel(updates.release)) {
+      validateReleaseTag(updates.release);
     }
 
     const locations = this.resolveProjectLocations();
@@ -4457,6 +4787,7 @@ ${cleanSummary || 'Summary to be defined.'}
       priority: _p,
       featureFlag: _ff,
       milestone: _ms,
+      release: _rel,
       branch: _br,
       defaultBranch: _dbr,
       commits: _cm,
@@ -4606,6 +4937,14 @@ ${cleanSummary || 'Summary to be defined.'}
         }
       } else {
         updatedMeta.featureFlag = normalizeDashesAndMojibake(String(rawFlag)).trim();
+      }
+    }
+
+    if ('release' in updates && updates.release !== undefined) {
+      if (isClearSentinel(updates.release)) {
+        delete updatedMeta.release;
+      } else {
+        updatedMeta.release = validateReleaseTag(updates.release);
       }
     }
 
@@ -6470,6 +6809,7 @@ ${cleanSummary || 'Summary to be defined.'}
           category: effectiveType,
           ...(sourceTicket.meta.priority ? { priority: sourceTicket.meta.priority } : {}),
           ...(newMilestone ? { milestone: newMilestone } : {}),
+          ...(input.keepRelease && sourceTicket.meta.release ? { release: sourceTicket.meta.release } : {}),
           ...(effectiveTargetFlag ? { featureFlag: effectiveTargetFlag } : {}),
           ...(targetInheritedFlag ? { inheritedFeatureFlag: targetInheritedFlag } : {}),
           complexity: cleanComplexity,

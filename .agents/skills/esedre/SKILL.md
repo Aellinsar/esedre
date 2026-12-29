@@ -27,15 +27,15 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 
 | Tool | Purpose | Key Arguments |
 |---|---|---|
-| `esedre_list_tickets` | List roadmap tickets with filters | `project` (e.g. `Core`, `Web`, `Esedre`, or `all`), `status`, `type`, `priority`, `milestone`, `featureFlag`, `leased`, `leasedBy`, `isBlocked`, `linkedTo`, `search`, `includePlan`, `compact`, `includeCompleted` |
+| `esedre_list_tickets` | List roadmap tickets with filters | `project` (e.g. `Core`, `Web`, `Esedre`, or `all`), `status`, `type`, `priority`, `milestone`, `release` (`"unreleased"`, `"none"`, `"released"`, or version tag e.g. `"v8.3.0"`/`"8.3.0"`), `featureFlag`, `leased`, `leasedBy`, `isBlocked`, `linkedTo`, `search`, `includePlan`, `compact`, `includeCompleted` |
 | `esedre_get_ticket` | Full specification, summary, comments, links, lease, `hasPlan`, revision & sha1 (omits `planMarkdown` and `detail.raw` by default; use `esedre_get_plan` or `includePlan: true` for plans, and `detail.hasUnparsedMarkdown: true` hints code blocks/tables) | `ticketId` (numeric e.g. `12` or compound e.g. `Core-12`), `project`, `includePlan`, `includeRaw` |
 | `esedre_get_plan` | Read active implementation plan markdown (preferred tool when inspecting a ticket plan) | `ticketId` (numeric or compound), `project` |
 | `esedre_save_plan` | Save implementation plan markdown with OCC | `ticketId`, `planMarkdown`/`plan`/`content`, `lastHash` |
-| `esedre_create_ticket` | Mint one or more tickets with auto sequential IDs (supports `tickets[]` atomic batch mode with single snapshot refresh, retro-ticketing `status`, and initial `comment`/`notes` at revision 1; omits `planMarkdown` echo unless `includePlan`/`includeContent: true`) | `title` (max 48 chars) or `tickets[]`, `type`, `project`, `status`, `priority`, `milestone`, `featureFlag`, `effort`, `summary`, `detail`, `plan`, `comment`/`notes`, `branch`, `commit`/`commits`, `pr`/`prs`, `links` (`[{ relation, targetTicketId }]`), `includePlan`, `includeContent`, `includeRaw` |
-| `esedre_update_ticket` | Update one or more tickets' attributes & Git provenance with OCC (pass `ticketIds[]` + optional `lastHashes` to apply shared fields atomically with one snapshot refresh and compact receipt; single-ticket mode also supports `title`, `summary`, `detail`, `plan`, and `lastHash`) | `ticketId`/`ticketIds`, `status`, `type`, `priority`, `milestone`, `title`, `summary`, `detail`, `detailMarkdown`, `plan`, `branch`, `commit`/`commits`, `unlinkCommit`, `pr`/`prs`, `unlinkPr`, `comment`, `links`, `complexity`, `effort`, `inDevelopment`, `featureFlag`, `lastHash`/`lastHashes`, `includePlan`, `includeDetails`, `includeContent`, `includeRaw` |
+| `esedre_create_ticket` | Mint one or more tickets with auto sequential IDs (supports `tickets[]` atomic batch mode with single snapshot refresh, retro-ticketing `status`, and initial `comment`/`notes` at revision 1; omits `detail`, `comments`, and `planMarkdown` unless `includeDetails`/`includePlan`/`includeContent: true`) | `title` (max 48 chars) or `tickets[]`, `type`, `project`, `status`, `priority`, `milestone`, `release`, `featureFlag`, `effort`, `summary`, `detail`, `plan`, `comment`/`notes`, `branch`, `commit`/`commits`, `pr`/`prs`, `links` (`[{ relation, targetTicketId }]`), `includeDetails`, `includePlan`, `includeContent`, `includeRaw` |
+| `esedre_update_ticket` | Update one or more tickets' attributes & Git provenance with OCC (pass `ticketIds[]` + optional `lastHashes` to apply shared fields atomically with one snapshot refresh and compact receipt; single-ticket mode also supports `title`, `summary`, `detail`, `plan`, and `lastHash`) | `ticketId`/`ticketIds`, `status`, `type`, `priority`, `milestone`, `release`, `title`, `summary`, `detail`, `detailMarkdown`, `plan`, `branch`, `commit`/`commits`, `unlinkCommit`, `pr`/`prs`, `unlinkPr`, `comment`, `links`, `complexity`, `effort`, `inDevelopment`, `featureFlag`, `lastHash`/`lastHashes`, `includePlan`, `includeDetails`, `includeContent`, `includeRaw` |
 | `esedre_claim_ticket` | Claim an ephemeral TTL lease on a ticket (`In Development`, returns updated `sha1` & `revision`, preserves OCC `lastHash` continuity, and adopts pre-claimed leases on matching same-host `sessionId`) | `ticketId`, `holder`/`workerId`, `agentType`/`system`, `sessionId`, `ttlMinutes`, `branch`, `force` |
 | `esedre_renew_lease` | Extend an active ticket lease TTL (recognizes matching `holder` or same-host `sessionId` relay ownership) | `ticketId`, `holder`/`workerId`, `sessionId`, `system`, `ttlMinutes`, `force` |
-| `esedre_release_ticket` | Release a ticket lease (recognizes matching `holder` or same-host `sessionId`), retain lease `branch` on `Completed`, and optionally record commits/PRs | `ticketId`, `holder`/`workerId`, `sessionId`, `system`, `finalStatus`, `branch`, `commit`/`commits`, `pr`/`prs`, `notes`, `force` |
+| `esedre_release_ticket` | Release a ticket lease (recognizes matching `holder` or same-host `sessionId`), retain lease `branch` on `Completed`, and optionally record `release` / commits / PRs | `ticketId`, `holder`/`workerId`, `sessionId`, `system`, `finalStatus`, `release`, `branch`, `commit`/`commits`, `pr`/`prs`, `notes`, `force` |
 | `esedre_list_leases` | List all active unexpired ticket leases | `project` |
 | `esedre_link_ticket` | Establish bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `relation` (`relates-to` \| `blocks` \| `parent-of` \| `duplicates`), `targetTicketId`/`targetTicketIds`, `author` |
 | `esedre_unlink_ticket` | Remove bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `targetTicketId`/`targetTicketIds`, `relation` |
@@ -44,6 +44,8 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 | `esedre_get_milestone` | Get milestone specs, umbrella flag, and member tickets (pass `compact: true` to omit verbose summaries and `links[]`) | `milestoneId` (numeric or title), `project`, `compact`, `includeDetails`, `includeComments`, `includePlan`, `includeRaw` |
 | `esedre_create_milestone` | Create a project milestone with optional umbrella flag | `title`, `project`, `featureFlag`, `status`, `targetDate`, `description` |
 | `esedre_update_milestone` | Update milestone status, umbrella flag, or title | `milestoneId`, `project`, `title`, `featureFlag`, `status`, `targetDate`, `description` |
+| `esedre_release_notes` | Read-only release rollup & grouped changelog compiler (omit `release`/`"all"` to list releases + `unreleasedCompletedCount`; pass `"unreleased"` or version tag for grouped notes with hydrated summaries) | `project`, `release`, `format` (`"json"` \| `"md"`), `includeCommits` |
+| `esedre_cut_release` | Atomically stamp unreleased `Completed` tickets (or `ticketIds[]`/`branch` subset) into a release version and update `releases.json` | `version`, `project`, `ticketIds`, `branch`, `tag`, `notes`, `dryRun` |
 | `esedre_add_comment` | Append developer or agent comment (auto-normalizes single-line escaped `\\n` line breaks) | `ticketId`, `text`/`content`/`comment`, `file`, `author` |
 | `esedre_update_comment` | Edit an existing ticket comment by `commentId` | `ticketId`, `commentId`, `text`/`content`/`comment`, `file`, `author` |
 | `esedre_delete_comment` | Delete an existing ticket comment by `commentId` | `ticketId`, `commentId` |
@@ -55,7 +57,7 @@ Both `esedre` and `ese` work interchangeably. On POSIX shells use `.esedre/ese <
 
 ### List Tickets
 ```bash
-.esedre/ese list [-p|--project <code|all>] [-s|--status <status>] [-t|--type <type>] [-P|--priority <priority>] [-m|--milestone <name|none>] [--flag <flag|none>] [--blocked] [--leased] [--leased-by <holder>] [--linked-to <ticketKey>] [-q|--search <q>] [--compact] [--include-completed | --no-include-completed] [--json]
+.esedre/ese list [-p|--project <code|all>] [-s|--status <status>] [-t|--type <type>] [-P|--priority <priority>] [-m|--milestone <name|none>] [-R|--release <ver|unreleased|none|released>] [--flag <flag|none>] [--blocked] [--leased] [--leased-by <holder>] [--linked-to <ticketKey>] [-q|--search <q>] [--compact] [--include-completed | --no-include-completed] [--json]
 ```
 
 ### Read Ticket Details
@@ -132,6 +134,13 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 .esedre/ese milestone create --title "..." [-p|--project <code>] [--flag <flag>] [--status <status>] [--target-date <YYYY-MM-DD>] [--description "..."] [--json]
 .esedre/ese milestone update <id|title> [-p|--project <code>] [--title "..."] [--flag <flag|none>] [--status <status>] [--target-date <YYYY-MM-DD>] [--description "..."] [--json]
 .esedre/ese milestone delete <id|title> [-p|--project <code>] [--json]
+```
+
+### Manage Releases & Unreleased Rollups
+```bash
+.esedre/ese release list [-p|--project <code>] [--json]
+.esedre/ese release notes [unreleased|<version>] [-p|--project <code>] [--format <md|json>] [--json]
+.esedre/ese release cut <version> [-p|--project <code>] [--tickets <id,...>] [--branch <b>] [--tag <tag>] [--notes "..."] [--dry-run] [--json]
 ```
 
 ### Regenerate Snapshot

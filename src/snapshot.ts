@@ -9,6 +9,7 @@ import {
   TicketPriority,
   Milestone,
   MilestoneStatus,
+  ProjectReleaseStatus,
   CURRENT_ESEDRE_VERSION,
   TicketLink,
   TicketCommitRef,
@@ -17,6 +18,7 @@ import {
   isTerminalTicketStatus,
 } from './types.js';
 import { StorageAdapter } from './storage/adapter.js';
+import { coalesceReleaseRollups } from './utils/releases.js';
 
 export interface GenerateSnapshotOptions {
   includePlans?: boolean;
@@ -133,6 +135,7 @@ export interface TicketSnapshotEntry {
   project: string;
   summary?: string;
   milestone?: string;
+  release?: string;
   featureFlag?: string;
   inheritedFeatureFlag?: string;
   branch?: string;
@@ -167,14 +170,24 @@ export interface MilestoneSnapshotEntry {
   progressPercent: number;
 }
 
+export interface ReleaseSnapshotEntry {
+  version: string;
+  status?: ProjectReleaseStatus;
+  releasedAt?: string;
+  totalTickets: number;
+  completedTickets: number;
+}
+
 export interface ProjectSnapshot {
   version: string;
   projectCode: string;
   generatedAt: string;
   totalTickets: number;
   lastTicketId: number;
+  unreleasedCompletedCount?: number;
   tickets: TicketSnapshotEntry[];
   milestones?: MilestoneSnapshotEntry[];
+  releases?: ReleaseSnapshotEntry[];
   activeLeases?: TicketLease[];
 }
 
@@ -196,6 +209,7 @@ export function computeTicketHash(ticket: {
   planMarkdown?: string;
 }): string {
   const hash = crypto.createHash('sha1');
+  const metaRelease = (ticket.meta as any).release;
   const metaBranch = (ticket.meta as any).branch;
   const metaCommits = (ticket.meta as any).commits;
   const metaPrs = (ticket.meta as any).prs;
@@ -209,6 +223,7 @@ export function computeTicketHash(ticket: {
     effort: ticket.meta.estimatedEffort || '',
     project: ticket.meta.project || '',
     milestone: (ticket.meta as any).milestone || '',
+    ...(metaRelease ? { release: metaRelease } : {}),
     featureFlag: (ticket.meta as any).featureFlag || '',
     ...(metaBranch ? { branch: metaBranch } : {}),
     ...(Array.isArray(metaCommits) && metaCommits.length > 0 ? { commits: metaCommits } : {}),
@@ -302,6 +317,7 @@ export async function generateProjectSnapshot(
         status: ticketObj.meta.status,
         project: pCode,
         ...(ticketObj.meta.milestone ? { milestone: ticketObj.meta.milestone } : {}),
+        ...(ticketObj.meta.release ? { release: ticketObj.meta.release } : {}),
         ...(ticketObj.meta.featureFlag ? { featureFlag: ticketObj.meta.featureFlag } : {}),
         ...(ticketObj.meta.inheritedFeatureFlag
           ? { inheritedFeatureFlag: ticketObj.meta.inheritedFeatureFlag }
@@ -334,6 +350,7 @@ export async function generateProjectSnapshot(
         project: pCode,
         summary: ticketObj.detail?.summary,
         milestone: ticketObj.meta.milestone,
+        ...(ticketObj.meta.release ? { release: ticketObj.meta.release } : {}),
         featureFlag: ticketObj.meta.featureFlag,
         inheritedFeatureFlag: ticketObj.meta.inheritedFeatureFlag,
         ...(ticketObj.meta.branch ? { branch: ticketObj.meta.branch } : {}),
@@ -395,6 +412,30 @@ export async function generateProjectSnapshot(
     });
   } catch {}
 
+  let releaseSnapshots: ReleaseSnapshotEntry[] | undefined;
+  let unreleasedCompletedCount = 0;
+  try {
+    const releaseReport = storage.listReleases
+      ? await storage.listReleases(projectCode)
+      : coalesceReleaseRollups(projectCode, tickets);
+    unreleasedCompletedCount = releaseReport.unreleasedCompletedCount;
+    if (releaseReport.releases.length > 0) {
+      releaseSnapshots = releaseReport.releases.map((r) => ({
+        version: r.version,
+        ...(r.status ? { status: r.status } : {}),
+        ...(r.releasedAt ? { releasedAt: r.releasedAt } : {}),
+        totalTickets: r.totalTickets,
+        completedTickets: r.completedTickets,
+      }));
+    }
+  } catch {
+    unreleasedCompletedCount = entries.filter(
+      (e) =>
+        (e.status === 'Completed' || (e.status as string) === 'Complete') &&
+        !(e.release && e.release.trim())
+    ).length;
+  }
+
   const activeLeases = entries
     .map((e) => e.lease)
     .filter((l): l is TicketLease => Boolean(l));
@@ -407,8 +448,10 @@ export async function generateProjectSnapshot(
     generatedAt: new Date().toISOString(),
     totalTickets: entries.length,
     lastTicketId,
+    ...(unreleasedCompletedCount > 0 ? { unreleasedCompletedCount } : {}),
     tickets: entries,
     ...(milestoneSnapshots && milestoneSnapshots.length > 0 ? { milestones: milestoneSnapshots } : {}),
+    ...(releaseSnapshots && releaseSnapshots.length > 0 ? { releases: releaseSnapshots } : {}),
     ...(activeLeases.length > 0 ? { activeLeases } : {}),
   };
 

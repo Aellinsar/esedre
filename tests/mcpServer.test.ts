@@ -864,8 +864,8 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       expect((unlinkPayload as any).target).toBeUndefined();
     });
 
-    it('omits detail.raw by default in create_ticket and update_ticket unless includeRaw is true', async () => {
-      // 1. Create ticket without includeRaw
+    it('omits detail and detail.raw by default in create_ticket and omits detail.raw in update_ticket unless requested', async () => {
+      // 1. Create ticket with includeDetails: true (without includeRaw) -> parsed detail present, raw omitted
       const createCleanRes = await callRpc(wsServer, {
         jsonrpc: '2.0',
         id: 202,
@@ -877,6 +877,7 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
             project: 'Conquest',
             summary: 'Clean summary',
             detail: '### Summary\nClean summary\n\n### Technical Details\n- Clean item',
+            includeDetails: true,
           },
         },
       });
@@ -1909,6 +1910,7 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
               '## Technical Approach',
               '- Parse canonical, alias, and custom ## sections deterministically',
             ].join('\n'),
+            includeDetails: true,
           },
         },
       });
@@ -2069,12 +2071,13 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       expect(getSchema.inputSchema.properties.includePlan).toBeDefined();
       expect(getSchema.description).toContain('esedre_get_plan');
       expect(createSchema.inputSchema.properties.includePlan).toBeDefined();
+      expect(createSchema.inputSchema.properties.includeDetails).toBeDefined();
       expect(createSchema.inputSchema.properties.includeContent).toBeDefined();
       expect(updateSchema.inputSchema.properties.includePlan).toBeDefined();
       expect(updateSchema.inputSchema.properties.includeDetails).toBeDefined();
       expect(updateSchema.inputSchema.properties.includeContent).toBeDefined();
 
-      // 1. Create ticket WITH a large planMarkdown -> omits planMarkdown echo by default while setting hasPlan: true
+      // 1. Create ticket WITH a large planMarkdown -> omits detail, comments, and planMarkdown echo by default while setting hasPlan: true (Esedre-146)
       const largePlan = '## Detailed Implementation Plan\n' + '- Step item with architectural notes\n'.repeat(120);
       const createRes = await callRpc(wsServer, {
         jsonrpc: '2.0',
@@ -2094,7 +2097,32 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       const created = JSON.parse(createRes.result.content[0].text);
       expect(created.hasPlan).toBe(true);
       expect(created.planMarkdown).toBeUndefined();
-      expect(created.detail?.summary).toBe('Initial summary text.');
+      expect(created.detail).toBeUndefined();
+      expect(created.comments).toBeUndefined();
+
+      // 1a. Create ticket with includeContent: true -> echoes full detail, comments, and planMarkdown (Esedre-146)
+      const createFullRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 12111,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            title: 'Expanded MCP Payload Ticket',
+            project: 'Conquest',
+            detail: '### Summary\nExpanded summary text.\n\n### Feature Breakdown\n1. Deliverable one',
+            planMarkdown: '# Plan\n- Step 1',
+            comment: 'Initial note',
+            includeContent: true,
+          },
+        },
+      });
+      expect(createFullRes.error).toBeUndefined();
+      const createdFull = JSON.parse(createFullRes.result.content[0].text);
+      expect(createdFull.hasPlan).toBe(true);
+      expect(createdFull.planMarkdown).toContain('# Plan');
+      expect(createdFull.detail?.summary).toBe('Expanded summary text.');
+      expect(createdFull.comments).toHaveLength(1);
 
       // 1b. Create ticket without plan -> hasPlan: false, planMarkdown omitted; with includePlan: true -> planMarkdown: null
       const noPlanCreateRes = await callRpc(wsServer, {
@@ -2268,8 +2296,19 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       expect(created.meta.completedAt).toBeDefined();
       expect(created.meta.revision).toBe(1);
       expect(created.meta.isActivePlanning).toBe(false);
-      expect(created.comments).toHaveLength(1);
-      expect(created.comments[0].text).toBe('Retro-filed after commit verification.');
+      expect(created.detail).toBeUndefined();
+      expect(created.comments).toBeUndefined();
+      expect(created.commentsCount).toBe(1);
+
+      const getRetroRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 13801,
+        method: 'tools/call',
+        params: { name: 'esedre_get_ticket', arguments: { ticketId: created.meta.id, project: 'Conquest' } },
+      });
+      const fetchedRetro = JSON.parse(getRetroRes.result.content[0].text);
+      expect(fetchedRetro.comments).toHaveLength(1);
+      expect(fetchedRetro.comments[0].text).toBe('Retro-filed after commit verification.');
 
       const listWithCompleted = await callRpc(wsServer, {
         jsonrpc: '2.0',
@@ -2405,8 +2444,43 @@ describe('EsedreMcpServer (JSON-RPC 2.0)', () => {
       expect(t2.meta.priority).toBe('Low');
       expect(t2.meta.status).toBe('Completed');
       expect(t2.meta.completedAt).toBeDefined();
-      expect(t2.comments).toHaveLength(1);
+      expect(t1.detail).toBeUndefined();
+      expect(t2.detail).toBeUndefined();
+      expect(t2.comments).toBeUndefined();
+      expect(t2.commentsCount).toBe(1);
       expect(t3.meta.type).toBe('Bug');
+
+      // Verify persisted comment on disk via esedre_get_ticket
+      const getT2Res = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 14101,
+        method: 'tools/call',
+        params: { name: 'esedre_get_ticket', arguments: { ticketId: t2.meta.id, project: 'Conquest' } },
+      });
+      const fetchedT2 = JSON.parse(getT2Res.result.content[0].text);
+      expect(fetchedT2.comments).toHaveLength(1);
+      expect(fetchedT2.comments[0].text).toBe('Already done');
+
+      // Verify includeContent: true echoes detail and comments in batch mode (Esedre-146)
+      const batchExpandedRes = await callRpc(wsServer, {
+        jsonrpc: '2.0',
+        id: 14102,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_create_ticket',
+          arguments: {
+            project: 'Conquest',
+            includeContent: true,
+            tickets: [
+              { title: 'Batch Expanded Item', summary: 'Echoed summary', notes: 'Echoed note' },
+            ],
+          },
+        },
+      });
+      expect(batchExpandedRes.error).toBeUndefined();
+      const batchExpanded = JSON.parse(batchExpandedRes.result.content[0].text);
+      expect(batchExpanded.tickets[0].detail?.summary).toBe('Echoed summary');
+      expect(batchExpanded.tickets[0].comments).toHaveLength(1);
 
       // Atomic validation failure: second item has empty title -> zero tickets written
       const beforeListRes = await callRpc(wsServer, {

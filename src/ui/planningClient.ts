@@ -13,6 +13,8 @@ import {
   TicketLinkRelation,
   MoveTicketsInput,
   MoveTicketsResultUI,
+  ReleaseListReportUI,
+  CutReleaseResultUI,
 } from './types';
 
 export interface PlanningServiceProvider {
@@ -45,6 +47,7 @@ export interface PlanningServiceProvider {
     submittedBy?: string;
     featureFlag?: string;
     milestone?: string;
+    release?: string;
     projectId?: number;
     project?: ProjectName | string | number;
   }): Promise<{ ticketId: string; meta: TicketMeta }>;
@@ -55,6 +58,17 @@ export interface PlanningServiceProvider {
   createMilestone?(data: CreateMilestoneInput): Promise<Milestone>;
   updateMilestone?(id: string | number, data: UpdateMilestoneInput, project?: string): Promise<Milestone>;
   deleteMilestone?(id: string | number, project?: string): Promise<boolean>;
+  listReleases?(project?: string): Promise<ReleaseListReportUI>;
+  getReleaseNotes?(options?: { project?: string; release?: string; format?: 'json' | 'md' }): Promise<any>;
+  cutRelease?(input: {
+    version: string;
+    project?: string;
+    ticketIds?: Array<number | string>;
+    branch?: string;
+    tag?: string;
+    notes?: string;
+    dryRun?: boolean;
+  }): Promise<CutReleaseResultUI>;
   linkTicket?(sourceId: string | number, relation: TicketLinkRelation, targetId: string | number, author?: string): Promise<{ success: boolean; source?: any; target?: any; error?: string }>;
   unlinkTicket?(sourceId: string | number, targetId: string | number): Promise<{ success: boolean; source?: any; target?: any; error?: string }>;
   moveTickets?(input: MoveTicketsInput): Promise<MoveTicketsResultUI>;
@@ -297,6 +311,35 @@ export class EsedreHttpPlanningProvider implements PlanningServiceProvider {
       body: JSON.stringify({ id, projectCode: project }),
     });
     return Boolean(res?.success);
+  }
+
+  async listReleases(project?: string): Promise<ReleaseListReportUI> {
+    const q = project && project !== 'all' ? `?project=${encodeURIComponent(project)}` : '';
+    return await this.request<ReleaseListReportUI>(`/planning/releases${q}`);
+  }
+
+  async getReleaseNotes(options?: { project?: string; release?: string; format?: 'json' | 'md' }): Promise<any> {
+    const params = new URLSearchParams();
+    if (options?.project && options.project !== 'all') params.set('project', options.project);
+    if (options?.release) params.set('release', options.release);
+    if (options?.format) params.set('format', options.format);
+    const qs = params.toString();
+    return await this.request(`/planning/releases/notes${qs ? `?${qs}` : ''}`);
+  }
+
+  async cutRelease(input: {
+    version: string;
+    project?: string;
+    ticketIds?: Array<number | string>;
+    branch?: string;
+    tag?: string;
+    notes?: string;
+    dryRun?: boolean;
+  }): Promise<CutReleaseResultUI> {
+    return await this.request<CutReleaseResultUI>('/planning/releases/cut', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
   }
 
   async linkTicket(sourceId: string | number, relation: TicketLinkRelation, targetId: string | number, author?: string): Promise<{ success: boolean; source?: any; target?: any; error?: string }> {

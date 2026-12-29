@@ -13,6 +13,11 @@ import {
   Milestone,
   CreateMilestoneInput,
   UpdateMilestoneInput,
+  ReleaseListReport,
+  ReleaseNotesReport,
+  GetReleaseNotesOptions,
+  CutReleaseInput,
+  CutReleaseResult,
   TicketLinkRelation,
   TicketLease,
   ClaimLeaseInput,
@@ -265,6 +270,7 @@ export class HttpStorageAdapter implements StorageAdapter {
     else if (filter?.category) params.set('category', String(filter.category));
     if (filter?.priority) params.set('priority', String(filter.priority));
     if (filter?.milestone) params.set('milestone', String(filter.milestone));
+    if (filter?.release) params.set('release', String(filter.release));
     if (filter?.featureFlag) params.set('featureFlag', String(filter.featureFlag));
     if (filter?.isBlocked !== undefined) params.set('isBlocked', String(filter.isBlocked));
     if (filter?.linkedTo) params.set('linkedTo', String(filter.linkedTo));
@@ -781,6 +787,38 @@ export class HttpStorageAdapter implements StorageAdapter {
       }
     );
     return Boolean(data?.success);
+  }
+
+  public async listReleases(projectCode?: string): Promise<ReleaseListReport> {
+    const effectiveProject = projectCode ?? this.config.projectCode;
+    const qs = effectiveProject ? `?project=${encodeURIComponent(effectiveProject)}` : '';
+    const { data } = await this.request<ReleaseListReport>('GET', `/api/planning/releases${qs}`);
+    return data;
+  }
+
+  public async getReleaseNotes(options: GetReleaseNotesOptions = {}): Promise<ReleaseNotesReport> {
+    const params = new URLSearchParams();
+    const effectiveProject = options.project ?? this.config.projectCode;
+    if (effectiveProject) params.set('project', effectiveProject);
+    if (options.release) params.set('release', options.release);
+    if (options.format) params.set('format', options.format);
+    if (options.includeCommits !== undefined) {
+      params.set('includeCommits', String(options.includeCommits));
+    }
+    const qs = params.toString();
+    const { data } = await this.request<ReleaseNotesReport>(
+      'GET',
+      `/api/planning/releases/notes${qs ? `?${qs}` : ''}`
+    );
+    return data;
+  }
+
+  public async cutRelease(input: CutReleaseInput): Promise<CutReleaseResult> {
+    const { data } = await this.request<CutReleaseResult>('POST', '/api/planning/releases/cut', {
+      ...input,
+      project: input.project || this.config.projectCode,
+    });
+    return data;
   }
 
   public async getAnswers(id: number | string): Promise<Record<string, string>> {

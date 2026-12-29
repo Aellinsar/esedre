@@ -39,6 +39,9 @@ All storage engines implement the `StorageAdapter` contract defined in `src/stor
 - `createMilestone(input: CreateMilestoneInput): Promise<Milestone>`
 - `updateMilestone(id: number | string, updates: UpdateMilestoneInput, project?: string): Promise<Milestone>`
 - `deleteMilestone(id: number | string, project?: string): Promise<boolean>`
+- `listReleases?(project?: string): Promise<ReleaseListReport>`
+- `getReleaseNotes?(options?: GetReleaseNotesOptions): Promise<ReleaseNotesReport>`
+- `cutRelease?(input: CutReleaseInput): Promise<CutReleaseResult>`
 - `getAnswers(id: number | string): Promise<Record<string, string>>`
 - `saveAnswer(id: number | string, questionIndex: number, answer: string): Promise<Record<string, string>>`
 - `saveDetail(id: number | string, detailMarkdown: string, metaUpdates?: Partial<TicketMeta>): Promise<{ success: boolean; meta?: TicketMeta; detail?: string }>`
@@ -75,6 +78,7 @@ Methods accept both numeric IDs (`96`) and compound project keys (`Profe-96`, `E
     └── <ProjectCode>/
         ├── project.json                  # Project descriptor
         ├── milestones.json               # Project milestones & umbrella feature flags
+        ├── releases.json                 # Optional lightweight release manifests (version, status, releasedAt, tag, notes)
         └── tickets/
             ├── 1/
             │   ├── meta.json             # Core metadata (id, title, type, priority, milestone, sha1)
@@ -221,8 +225,8 @@ Tickets with uncompleted `blocked-by` links have `isBlocked: true` projected dyn
 
 1. **Lifecycle-Tiered Compaction (`TicketSnapshotEntry`)**:
    - `.esedre/snapshot.json` provides a zero-latency local index (`version`, `projectCode`, `generatedAt`, `totalTickets`, `lastTicketId`, `tickets`, `milestones`, `activeLeases`).
-   - **Active Tickets (`Planned`, `In Development`)**: Project `id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `complexity`, `estimatedEffort`, `project`, `milestone`, `featureFlag`, `inheritedFeatureFlag`, `branch`, `commits`, `prs`, `summary`, `links`, `isBlocked`, `lease` (with `worktree` redacted), `hasPlan`, `createdAt`, `updatedAt`, `revision`, `daysSinceUpdate`, and `sha1`.
-   - **Terminal Tickets (`Completed`, `Rejected`)**: Compacted to lightweight index entries (`id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `project`, `milestone`, `branch`, `commits`, `prs`, `hasPlan`, `completedAt`, `revision`, `sha1`), omitting `summary`, `links`, and staleness counters while preserving Git provenance (`branch`, `commits`, `prs`) when present.
+   - **Active Tickets (`Planned`, `In Development`)**: Project `id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `complexity`, `estimatedEffort`, `project`, `milestone`, `release`, `featureFlag`, `inheritedFeatureFlag`, `branch`, `commits`, `prs`, `summary`, `links`, `isBlocked`, `lease` (with `worktree` redacted), `hasPlan`, `createdAt`, `updatedAt`, `revision`, `daysSinceUpdate`, and `sha1`.
+   - **Terminal Tickets (`Completed`, `Rejected`)**: Compacted to lightweight index entries (`id`, `ticketKey`, `title`, `type`, `category`, `priority`, `status`, `project`, `milestone`, `release`, `branch`, `commits`, `prs`, `hasPlan`, `completedAt`, `revision`, `sha1`), omitting `summary`, `links`, and staleness counters while preserving `release` and Git provenance (`branch`, `commits`, `prs`) when present. Top-level `ProjectSnapshot` also projects `unreleasedCompletedCount` and coalesced `releases[]`.
 2. **Intentional Omissions vs Dynamic Reads**:
    - Full implementation plans (`planMarkdown`) and parsed `detail.md` arrays (`breakdown[]`, `technicalDetails[]`, `openQuestions[]`, `comments[]`) are omitted from `.esedre/snapshot.json` by default to keep workspace snapshots small and fast to parse (`includePlans: true` / `--include-plans` embeds `planMarkdown` when requested).
    - Agents inspect `detail.openQuestions[]`, `detail.breakdown[]`, `detail.technicalDetails[]`, and `comments[]` via `esedre_get_ticket` / `ese get`, and full plans via `esedre_get_plan` / `ese plan`.

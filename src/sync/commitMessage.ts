@@ -99,6 +99,15 @@ function coalesceEventsForAnchor(anchor: string, events: SyncMutationEvent[]): s
     if (actions.has('create-milestone') || actions.has('update-milestone')) {
       return 'Update project milestones';
     }
+    if (actions.has('cut-release')) {
+      const cutEv = [...events].reverse().find((e) => e.action === 'cut-release');
+      const ver = cutEv?.releaseVersion ? sanitizeCommitText(cutEv.releaseVersion) : '';
+      const count = typeof cutEv?.count === 'number' ? cutEv.count : undefined;
+      if (ver && count !== undefined) {
+        return `Cut release ${ver} (${count} ticket${count === 1 ? '' : 's'})`;
+      }
+      return ver ? `Cut release ${ver}` : 'Cut project release';
+    }
     if (actions.has('upgrade-project') || actions.has('update-project')) {
       return 'Update project metadata';
     }
@@ -122,6 +131,7 @@ function coalesceEventsForAnchor(anchor: string, events: SyncMutationEvent[]): s
 function inferEntriesFromStagedFiles(stagedFiles: string[], existingAnchors: Set<string>): CoalescedEntry[] {
   const byTicket = new Map<string, Set<string>>();
   const milestoneProjects = new Set<string>();
+  const releaseProjects = new Set<string>();
   let touchedProjectManifest = false;
 
   for (const rawFile of stagedFiles) {
@@ -145,6 +155,15 @@ function inferEntriesFromStagedFiles(stagedFiles: string[], existingAnchors: Set
       const anchor = `#${msMatch[1]}`;
       if (!existingAnchors.has(anchor.toLowerCase())) {
         milestoneProjects.add(msMatch[1]);
+      }
+      continue;
+    }
+
+    const relMatch = norm.match(/^projects\/([^/]+)\/releases\.json$/);
+    if (relMatch) {
+      const anchor = `#${relMatch[1]}`;
+      if (!existingAnchors.has(anchor.toLowerCase())) {
+        releaseProjects.add(relMatch[1]);
       }
       continue;
     }
@@ -181,6 +200,10 @@ function inferEntriesFromStagedFiles(stagedFiles: string[], existingAnchors: Set
 
   for (const proj of milestoneProjects) {
     inferred.push({ anchor: `#${proj}`, summary: 'Update project milestones' });
+  }
+
+  for (const proj of releaseProjects) {
+    inferred.push({ anchor: `#${proj}`, summary: 'Update project releases' });
   }
 
   if (inferred.length === 0 && touchedProjectManifest && existingAnchors.size === 0) {

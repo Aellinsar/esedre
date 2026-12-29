@@ -231,6 +231,7 @@ async function buildPlanningAllPayload(
     const searchText = [
       t.meta.title || '',
       summaryText,
+      t.meta.release || '',
       t.meta.branch || '',
       ...commitSearchTokens,
       ...prSearchTokens,
@@ -288,7 +289,7 @@ async function buildPlanningAllPayload(
       .map((l: any) => `${l.relation}:${l.targetKey || l.targetId}:${l.targetStatus || ''}:${l.isBlockedByUncompleted ? 1 : 0}`)
       .join(',');
     revHash.update(
-      `t:${prefixedKey}:${t.sha1 || ''}:${t.isBlocked ? 1 : 0}:${activeLease?.expiresAt || ''}:${t.meta.inheritedFeatureFlag || ''}:${linkSig}\n`
+      `t:${prefixedKey}:${t.sha1 || ''}:${t.isBlocked ? 1 : 0}:${activeLease?.expiresAt || ''}:${t.meta.inheritedFeatureFlag || ''}:${t.meta.release || ''}:${linkSig}\n`
     );
 
     metasMap[prefixedKey] = metaWithLinks;
@@ -448,6 +449,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           const category = type;
           const priority = (url.searchParams.get('priority') as any) || undefined;
           const milestone = url.searchParams.get('milestone') || undefined;
+          const release = url.searchParams.get('release') || undefined;
           const featureFlag = url.searchParams.get('featureFlag') || undefined;
           const isBlockedRaw = url.searchParams.get('isBlocked');
           const isBlocked =
@@ -481,6 +483,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             category,
             priority,
             milestone,
+            release,
             featureFlag,
             isBlocked,
             linkedTo,
@@ -713,6 +716,39 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           const project = url.searchParams.get('project') || undefined;
           const milestones = await reqStorage.listMilestones(project);
           sendJson(res, 200, { milestones });
+          return true;
+        }
+
+        if (pathname === '/api/planning/releases') {
+          if (!reqStorage.listReleases) {
+            sendJson(res, 501, { error: 'Release rollups are not supported by the active storage adapter.' });
+            return true;
+          }
+          const project = url.searchParams.get('project') || undefined;
+          const report = await reqStorage.listReleases(project);
+          sendJson(res, 200, report);
+          return true;
+        }
+
+        if (pathname === '/api/planning/releases/notes') {
+          if (!reqStorage.getReleaseNotes) {
+            sendJson(res, 501, { error: 'Release notes compilation is not supported by the active storage adapter.' });
+            return true;
+          }
+          const project = url.searchParams.get('project') || undefined;
+          const release = url.searchParams.get('release') || undefined;
+          const formatRaw = url.searchParams.get('format');
+          const format = formatRaw === 'md' || formatRaw === 'markdown' ? 'md' : 'json';
+          const includeCommitsRaw = url.searchParams.get('includeCommits');
+          const includeCommits =
+            includeCommitsRaw === 'false' || includeCommitsRaw === '0' ? false : true;
+          const report = await reqStorage.getReleaseNotes({
+            project,
+            release,
+            format,
+            includeCommits,
+          });
+          sendJson(res, 200, report);
           return true;
         }
 
@@ -1102,6 +1138,33 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           return true;
         }
 
+        if (pathname === '/api/planning/releases/cut') {
+          if (!reqStorage.cutRelease) {
+            sendJson(res, 501, { error: 'Release cutting is not supported by the active storage adapter.' });
+            return true;
+          }
+          const { version, project, ticketIds, branch, tag, notes, dryRun, author } = body || {};
+          if (!version || typeof version !== 'string' || !version.trim()) {
+            sendJson(res, 400, { error: 'version is required to cut a release.' });
+            return true;
+          }
+          if (!dryRun) {
+            invalidateApiCache();
+          }
+          const result = await reqStorage.cutRelease({
+            version,
+            project,
+            ticketIds: Array.isArray(ticketIds) ? ticketIds : undefined,
+            branch,
+            tag,
+            notes,
+            dryRun: Boolean(dryRun),
+            author,
+          });
+          sendJson(res, 200, result);
+          return true;
+        }
+
         if (pathname === '/api/planning/tickets/move') {
           invalidateApiCache();
           const {
@@ -1115,6 +1178,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             link,
             milestoneMode,
             milestone,
+            keepRelease,
             author,
             holder,
             force,
@@ -1143,6 +1207,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
                   : true,
             milestoneMode,
             milestone,
+            keepRelease: Boolean(keepRelease),
             author,
             holder,
             force: Boolean(force),
@@ -1263,6 +1328,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             finalStatus,
             status,
             notes,
+            release,
             branch,
             commit,
             commits,
@@ -1316,6 +1382,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           ];
 
           const hasProvenanceUpdates =
+            release !== undefined ||
             branch !== undefined ||
             commitsList === null ||
             (Array.isArray(commitsList) && commitsList.length > 0) ||
@@ -1333,6 +1400,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
               ...(targetStatus === 'Completed' && result.previousLease?.branch
                 ? { defaultBranch: result.previousLease.branch }
                 : {}),
+              ...(release !== undefined ? { release } : {}),
               ...(branch !== undefined ? { branch } : {}),
               ...(commitsList === null || (Array.isArray(commitsList) && commitsList.length > 0)
                 ? { commits: commitsList }

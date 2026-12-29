@@ -12,6 +12,7 @@ import { MilestonesView } from './MilestonesView';
 import { MilestoneModal } from './MilestoneModal';
 import { LinkTicketModal } from './LinkTicketModal';
 import { MoveTicketModal } from './MoveTicketModal';
+import { CutReleaseModal } from './CutReleaseModal';
 import { TicketGitProvenancePanel } from './TicketGitProvenancePanel';
 import { EsedreIcon } from './EsedreIcon';
 
@@ -649,6 +650,13 @@ export function PlannedWorkView({
     }
     return 'all';
   });
+  const [releaseFilter, setReleaseFilter] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      return sessionStorage.getItem('dev_plan_release_filter') || 'all';
+    }
+    return 'all';
+  });
+  const [isCutReleaseOpen, setIsCutReleaseOpen] = useState(false);
   const [projectFilter, setProjectFilter] = useState<string>(() => {
     let candidate = initialProject;
     if (!candidate && typeof window !== 'undefined') {
@@ -768,12 +776,13 @@ export function PlannedWorkView({
   const [mobileView, setMobileView] = useState<'list' | 'detail'>('detail');
   const [headerPopover, setHeaderPopover] = useState<{
     ticketId: string;
-    type: 'flag' | 'category' | 'complexity' | 'priority' | 'flagPicker' | 'status' | 'project';
+    type: 'flag' | 'category' | 'complexity' | 'priority' | 'flagPicker' | 'status' | 'project' | 'release';
     x: number;
     y: number;
   } | null>(null);
   const headerPopoverRef = useRef<HTMLDivElement>(null);
   const [customFlagText, setCustomFlagText] = useState('');
+  const [customReleaseText, setCustomReleaseText] = useState('');
   const [expandedFeatureId, setExpandedFeatureId] = useState<string | null>(() => {
     if (typeof window !== 'undefined') {
       if (!isEmbedded && window.location.hash) {
@@ -2270,6 +2279,49 @@ export function PlannedWorkView({
     );
   }, [parsedData, matchesProject, isFeatureCompleted]);
 
+  const normalizeUiReleaseKey = (val?: string | null): string => {
+    if (!val) return '';
+    return val.trim().toLowerCase().replace(/^v(?=\d)/i, '');
+  };
+
+  const unreleasedCompletedFeatures = React.useMemo(() => {
+    return completedFeatures.filter((f) => {
+      const rel = metasMap[f.ticketId]?.release || f.release;
+      return !(rel && rel.trim());
+    });
+  }, [completedFeatures, metasMap]);
+
+  const availableReleases = React.useMemo(() => {
+    const buckets = new Map<string, { label: string; count: number; spellings: Map<string, number> }>();
+    for (const f of parsedData.plannedFeatures) {
+      if (!matchesProject(f)) continue;
+      const rawRel = (metasMap[f.ticketId]?.release || f.release || '').trim();
+      if (!rawRel) continue;
+      const key = normalizeUiReleaseKey(rawRel);
+      if (!key) continue;
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = { label: rawRel, count: 0, spellings: new Map() };
+        buckets.set(key, bucket);
+      }
+      bucket.count++;
+      bucket.spellings.set(rawRel, (bucket.spellings.get(rawRel) || 0) + 1);
+    }
+    const list: Array<{ key: string; label: string; count: number }> = [];
+    for (const [key, b] of buckets.entries()) {
+      let bestLabel = b.label;
+      let bestCount = -1;
+      for (const [spelling, cnt] of b.spellings.entries()) {
+        if (cnt > bestCount || (cnt === bestCount && /^v\d/i.test(spelling) && !/^v\d/i.test(bestLabel))) {
+          bestLabel = spelling;
+          bestCount = cnt;
+        }
+      }
+      list.push({ key, label: bestLabel, count: b.count });
+    }
+    return list.sort((a, b) => b.key.localeCompare(a.key, undefined, { numeric: true }));
+  }, [parsedData.plannedFeatures, matchesProject, metasMap]);
+
   const rejectedFeatures = React.useMemo(() => {
     return parsedData.plannedFeatures.filter(
       (f) => matchesProject(f) && isFeatureRejected(f)
@@ -2343,9 +2395,16 @@ export function PlannedWorkView({
         })
       ));
 
+    const itemRelease = (metasMap[f.ticketId]?.release || f.release || '').trim();
+    const matchesRelease =
+      releaseFilter === 'all' ||
+      (releaseFilter === 'unreleased' && !itemRelease) ||
+      (releaseFilter === 'none' && !itemRelease) ||
+      (Boolean(itemRelease) && normalizeUiReleaseKey(itemRelease) === normalizeUiReleaseKey(releaseFilter));
+
     const matchesInDev = !inDevOnly || isFeatureInDevelopment(f);
 
-    return matchesSearch && matchesComplexity && matchesPriority && matchesType && matchesMilestone && matchesInDev;
+    return matchesSearch && matchesComplexity && matchesPriority && matchesType && matchesMilestone && matchesRelease && matchesInDev;
   });
 
   const getLastUpdated = React.useCallback(
@@ -2442,6 +2501,7 @@ export function PlannedWorkView({
     complexityFilter,
     priorityFilter,
     milestoneFilter,
+    releaseFilter,
     inDevOnly,
     sortBy,
     sortOrder,
@@ -3098,6 +3158,60 @@ export function PlannedWorkView({
                           </button>
                         )}
                       </div>
+                      <div className="flex items-center gap-1">
+                        <span className="text-[10px] text-[var(--text-muted)] font-mono">Release:</span>
+                        <select
+                          value={releaseFilter}
+                          onChange={(e) => {
+                            setReleaseFilter(e.target.value);
+                            try {
+                              sessionStorage.setItem('dev_plan_release_filter', e.target.value);
+                            } catch {}
+                          }}
+                          className={`bg-[var(--bg-input)] border text-xs rounded-lg px-2 py-0.5 focus:outline-none cursor-pointer max-w-[150px] truncate ${
+                            releaseFilter !== 'all'
+                              ? 'border-teal-500/60 text-teal-700 dark:text-teal-300 font-semibold bg-teal-500/10'
+                              : 'border-[var(--border-subtle)] text-[var(--text-primary)] focus:border-[var(--border-accent)]'
+                          }`}
+                        >
+                          <option value="all" className="bg-[var(--bg-surface)] text-[var(--text-primary)]">All</option>
+                          <option value="unreleased" className="bg-[var(--bg-surface)] text-amber-600 dark:text-amber-400 font-semibold">
+                            Unreleased{activeTab === 'completed' ? ` (${unreleasedCompletedFeatures.length})` : ''}
+                          </option>
+                          <option value="none" className="bg-[var(--bg-surface)] text-[var(--text-muted)] italic">None (Unset)</option>
+                          {availableReleases.map((rel) => (
+                            <option key={rel.key} value={rel.label} className="bg-[var(--bg-surface)] text-[var(--text-primary)]">
+                              {rel.label} ({rel.count})
+                            </option>
+                          ))}
+                        </select>
+                        {releaseFilter !== 'all' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReleaseFilter('all');
+                              try {
+                                sessionStorage.setItem('dev_plan_release_filter', 'all');
+                              } catch {}
+                            }}
+                            className="text-[var(--text-muted)] hover:text-rose-500 p-0.5 transition-colors cursor-pointer"
+                            title="Clear release filter"
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+                      {activeTab === 'completed' && projectFilter !== 'all' && isOwner && unreleasedCompletedFeatures.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setIsCutReleaseOpen(true)}
+                          className="px-2 py-0.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-mono font-semibold flex items-center gap-1 transition-colors cursor-pointer shadow-xs"
+                          title={`Stamp ${unreleasedCompletedFeatures.length} unreleased completed ticket(s) into a release`}
+                        >
+                          <Tag size={11} />
+                          <span>Cut Release ({unreleasedCompletedFeatures.length})</span>
+                        </button>
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                       <div className="flex items-center gap-1">
@@ -3211,7 +3325,7 @@ export function PlannedWorkView({
                           Try clearing your search query or adjusting type, priority, complexity, or milestone filters.
                         </p>
                       </div>
-                      {(searchQuery || complexityFilter !== 'all' || priorityFilter !== 'all' || typeFilter !== 'all' || milestoneFilter !== 'all' || inDevOnly) && (
+                      {(searchQuery || complexityFilter !== 'all' || priorityFilter !== 'all' || typeFilter !== 'all' || milestoneFilter !== 'all' || releaseFilter !== 'all' || inDevOnly) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -3220,6 +3334,7 @@ export function PlannedWorkView({
                             setPriorityFilter('all');
                             setTypeFilter('all');
                             setMilestoneFilter('all');
+                            setReleaseFilter('all');
                             setInDevOnly(false);
                           }}
                           className="mt-1 px-3 py-1.5 bg-[var(--bg-surface)] hover:bg-[var(--accent-bg-subtle)] text-[var(--accent-primary)] border border-[var(--border-subtle)] hover:border-[var(--accent-border-subtle)] rounded-xl text-xs font-semibold transition-colors cursor-pointer"
@@ -3712,6 +3827,71 @@ export function PlannedWorkView({
                                       <span className="truncate">{msDisplay}</span>
                                     </button>
                                   );
+                                })()}
+
+                                {/* Release Pill (or Unreleased indicator on Completed cards) */}
+                                {(() => {
+                                  const relTag = (metasMap[feat.ticketId]?.release || feat.release || '').trim();
+                                  const isDone = isFeatureCompleted(feat);
+                                  if (relTag) {
+                                    return isOwner ? (
+                                      <button
+                                        type="button"
+                                        data-popover-trigger="true"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          const rect = e.currentTarget.getBoundingClientRect();
+                                          setCustomReleaseText(relTag);
+                                          setHeaderPopover((prev) =>
+                                            prev?.ticketId === feat.ticketId && prev?.type === 'release'
+                                              ? null
+                                              : { ticketId: feat.ticketId, type: 'release', x: rect.left + rect.width / 2, y: rect.bottom + 4 }
+                                          );
+                                        }}
+                                        className="max-w-[120px] truncate flex items-center justify-center gap-1 px-2 py-0.5 rounded-full bg-teal-100 dark:bg-teal-500/20 text-teal-950 dark:text-teal-300 border border-teal-300 dark:border-teal-500/40 hover:bg-teal-200/70 dark:hover:bg-teal-500/30 text-[10px] font-mono font-semibold transition-colors cursor-pointer shrink-0"
+                                        title={`Release: ${relTag}. Click to edit or clear.`}
+                                      >
+                                        <Tag size={10} className="text-teal-700 dark:text-teal-400 shrink-0" />
+                                        <span className="truncate">{relTag}</span>
+                                      </button>
+                                    ) : (
+                                      <span
+                                        className="max-w-[120px] truncate flex items-center justify-center gap-1 px-2 py-0.5 rounded-full bg-teal-100 dark:bg-teal-500/20 text-teal-950 dark:text-teal-300 border border-teal-300 dark:border-teal-500/40 text-[10px] font-mono font-semibold shrink-0 cursor-default"
+                                      >
+                                        <Tag size={10} className="text-teal-700 dark:text-teal-400 shrink-0" />
+                                        <span className="truncate">{relTag}</span>
+                                      </span>
+                                    );
+                                  }
+                                  if (isDone) {
+                                    return isOwner ? (
+                                      <button
+                                        type="button"
+                                        data-popover-trigger="true"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          const rect = e.currentTarget.getBoundingClientRect();
+                                          setCustomReleaseText('');
+                                          setHeaderPopover((prev) =>
+                                            prev?.ticketId === feat.ticketId && prev?.type === 'release'
+                                              ? null
+                                              : { ticketId: feat.ticketId, type: 'release', x: rect.left + rect.width / 2, y: rect.bottom + 4 }
+                                          );
+                                        }}
+                                        className="flex items-center justify-center gap-1 px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-500/15 text-amber-900 dark:text-amber-300 border border-amber-300/80 dark:border-amber-500/35 hover:bg-amber-200/70 dark:hover:bg-amber-500/25 text-[10px] font-mono font-semibold transition-colors cursor-pointer shrink-0"
+                                        title="Unreleased completed ticket. Click to stamp into a release."
+                                      >
+                                        <Tag size={10} className="text-amber-700 dark:text-amber-400 shrink-0" />
+                                        <span>Unreleased</span>
+                                      </button>
+                                    ) : (
+                                      <span className="flex items-center justify-center gap-1 px-2 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-500/15 text-amber-900 dark:text-amber-300 border border-amber-300/80 dark:border-amber-500/35 text-[10px] font-mono font-semibold shrink-0 cursor-default">
+                                        <Tag size={10} className="text-amber-700 dark:text-amber-400 shrink-0" />
+                                        <span>Unreleased</span>
+                                      </span>
+                                    );
+                                  }
+                                  return null;
                                 })()}
 
                                 {/* Git Provenance Pills: PRs, Commits & Durable Branch */}
@@ -5707,6 +5887,104 @@ export function PlannedWorkView({
             </div>
           )}
 
+          {/* Popover 6: Release Tag Picker */}
+          {headerPopover.type === 'release' && (
+            <div className="space-y-1.5 w-52">
+              <div className="text-[10px] font-mono font-bold text-[var(--text-muted)] uppercase tracking-wider px-1.5 py-0.5">
+                Set Release Version
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const ticketId = headerPopover.ticketId;
+                  const cleanVal = customReleaseText.trim();
+                  setHeaderPopover(null);
+                  try {
+                    const updatedMeta = await activePlanningProvider.updateMeta(ticketId, {
+                      release: cleanVal || 'none',
+                    });
+                    setMetasMap((prev) => ({
+                      ...prev,
+                      [ticketId]: updatedMeta,
+                    }));
+                  } catch (err) {
+                    console.error('Failed to update release:', err);
+                  }
+                }}
+                className="flex items-center gap-1 px-1"
+              >
+                <input
+                  type="text"
+                  value={customReleaseText}
+                  onChange={(e) => setCustomReleaseText(e.target.value)}
+                  placeholder="e.g. v8.3.0"
+                  className="flex-1 min-w-0 px-2 py-1 bg-[var(--bg-input)] border border-[var(--border-subtle)] focus:border-teal-500/60 rounded-lg text-xs font-mono text-[var(--text-primary)] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-2 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                >
+                  Set
+                </button>
+              </form>
+              {availableReleases.length > 0 && (
+                <div className="max-h-36 overflow-y-auto space-y-0.5 border-t border-[var(--border-subtle)] pt-1">
+                  {availableReleases.slice(0, 8).map((rel) => (
+                    <button
+                      key={rel.key}
+                      type="button"
+                      onClick={async () => {
+                        const ticketId = headerPopover.ticketId;
+                        setHeaderPopover(null);
+                        try {
+                          const updatedMeta = await activePlanningProvider.updateMeta(ticketId, {
+                            release: rel.label,
+                          });
+                          setMetasMap((prev) => ({
+                            ...prev,
+                            [ticketId]: updatedMeta,
+                          }));
+                        } catch (err) {
+                          console.error('Failed to update release:', err);
+                        }
+                      }}
+                      className="w-full text-left px-2 py-1 rounded-lg text-xs font-mono text-[var(--text-primary)] hover:bg-[var(--accent-bg-subtle)] flex items-center justify-between cursor-pointer"
+                    >
+                      <span className="truncate">{rel.label}</span>
+                      <span className="text-[10px] text-[var(--text-muted)]">({rel.count})</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {metasMap[headerPopover.ticketId]?.release && (
+                <div className="border-t border-[var(--border-subtle)] pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ticketId = headerPopover.ticketId;
+                      setHeaderPopover(null);
+                      try {
+                        const updatedMeta = await activePlanningProvider.updateMeta(ticketId, {
+                          release: 'none',
+                        });
+                        setMetasMap((prev) => ({
+                          ...prev,
+                          [ticketId]: updatedMeta,
+                        }));
+                      } catch (err) {
+                        console.error('Failed to clear release:', err);
+                      }
+                    }}
+                    className="w-full text-left px-2 py-1 rounded-lg text-xs font-mono text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <XCircle size={11} className="shrink-0" />
+                    <span>Clear Release</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           </div>
         );
       })()}
@@ -5817,6 +6095,22 @@ export function PlannedWorkView({
           sourceTicket={linkingTicket}
           availableTickets={parsedData.plannedFeatures}
           onLinked={() => {
+            handleRefresh();
+          }}
+        />
+      )}
+
+      {/* Cut Release Modal */}
+      {isCutReleaseOpen && projectFilter !== 'all' && (
+        <CutReleaseModal
+          isOpen={isCutReleaseOpen}
+          onClose={() => setIsCutReleaseOpen(false)}
+          projectCode={projectFilter}
+          unreleasedTickets={unreleasedCompletedFeatures}
+          onCut={(res) => {
+            if (res.version) {
+              setReleaseFilter(res.version);
+            }
             handleRefresh();
           }}
         />

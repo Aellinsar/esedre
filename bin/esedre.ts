@@ -7,7 +7,8 @@ import { FilesystemStorageAdapter } from '../src/storage/filesystem.js';
 import { StorageAdapter, MoveMilestoneMode } from '../src/storage/adapter.js';
 import { createStorageAdapter } from '../src/storage/index.js';
 import { SecurityFilter } from '../src/securityFilter.js';
-import { formatTicketListTable, formatTicketDetail, formatMilestoneListTable, formatLeaseListTable, colors, normalizeDashesAndMojibake, normalizePriority, isClearSentinel, validateTicketType, validateTicketStatus } from '../src/utils/formatter.js';
+import { formatTicketListTable, formatTicketDetail, formatMilestoneListTable, formatLeaseListTable, formatReleaseListTable, colors, normalizeDashesAndMojibake, normalizePriority, isClearSentinel, validateTicketType, validateTicketStatus } from '../src/utils/formatter.js';
+import { renderReleaseNotesMarkdown } from '../src/utils/releases.js';
 import { parseCliArgs, ParsedCliArgs } from '../src/utils/cliArgs.js';
 import { EsedreMcpServer } from '../src/mcp/server.js';
 import { handleAntigravityPreToolHookCli } from '../src/mcp/antigravityHook.js';
@@ -125,6 +126,12 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
                • update: ese milestone update <id> [--title "..."] [--flag <name>] [--status <status>] [--target-date <date>] [--desc "..."]
                • delete: ese milestone delete <id> [-p <project>]
 
+  ${colors.bold}release${colors.reset}     [list | notes [<ver|unreleased>] | cut <ver>] [options] [--json]
+               Inspect unreleased completed tickets, compile grouped release notes, and stamp releases.
+               • list:   ese release list [-p <project>] [--json]
+               • notes:  ese release notes [unreleased|<ver>] [-p <project>] [--format <md|json>] [--json]
+               • cut:    ese release cut <ver> [-p <project>] [--tickets <id,...>] [--branch <b>] [--tag <tag>] [--notes "..."] [--dry-run] [--json]
+
 ${colors.bold}SERVICE DAEMON COMMANDS:${colors.reset}
   ${colors.bold}start${colors.reset}       [--port <n>] [--foreground | -f] [--quiet] [--json]
                Start the Esedre background server and web UI daemon (default port ${DEFAULT_ESEDRE_PORT}).
@@ -182,6 +189,7 @@ ${colors.bold}OPTIONS:${colors.reset}
   -n, --name <name>    Project display name (e.g. "Web Application").
   -t, --type <type>    Ticket type ('Feature', 'Platform', 'Tools', 'Idea', 'Bug').
   -P, --priority <prio> Ticket priority ('Critical', 'High', 'Medium', 'Low', 'none').
+  -R, --release <ver>  Release version tag (e.g. "v8.3.0", "unreleased", "none", "released").
   -m, --milestone <name|id> Ticket milestone association ('none' to unlink).
   -s, --status <stat>  Ticket status ('Planned', 'In Development', 'Completed', 'Rejected').
   -q, --search <query> Case-insensitive substring search across title, ID, detail, flags, branch, commits, and PRs.
@@ -1895,11 +1903,16 @@ async function main(): Promise<void> {
               ? Boolean(flags['includeCompleted'])
               : true;
         const rawStatusLower = typeof status === 'string' ? status.trim().toLowerCase() : '';
+        const release = (flags['release'] as string) || undefined;
+        const rawReleaseLower = typeof release === 'string' ? release.trim().toLowerCase() : '';
+        const isReleaseQueryIncludingCompleted =
+          Boolean(rawReleaseLower) && rawReleaseLower !== 'none' && rawReleaseLower !== 'unassigned';
         const isExplicitClosedQuery =
           rawStatusLower === 'completed' ||
           rawStatusLower === 'complete' ||
           rawStatusLower === 'rejected' ||
-          rawStatusLower === 'closed';
+          rawStatusLower === 'closed' ||
+          (isReleaseQueryIncludingCompleted && rawStatusLower !== 'active' && rawStatusLower !== 'open');
         const type = ((flags['type'] as TicketType) || (flags['category'] as TicketType)) || undefined;
         const category = type;
         const rawPriority = flags['priority'] as string;
@@ -1932,6 +1945,7 @@ async function main(): Promise<void> {
           category,
           priority,
           milestone,
+          release,
           featureFlag,
           search,
           isBlocked,
@@ -1963,6 +1977,7 @@ async function main(): Promise<void> {
                 ...(t.meta.complexity ? { complexity: normalizeDashesAndMojibake(t.meta.complexity) } : {}),
                 ...(t.meta.estimatedEffort ? { effort: normalizeDashesAndMojibake(t.meta.estimatedEffort) } : {}),
                 ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+                ...(t.meta.release ? { release: t.meta.release } : {}),
                 ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
                 ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
                 project: projectCode,
@@ -1983,6 +1998,7 @@ async function main(): Promise<void> {
               complexity: normalizeDashesAndMojibake(t.meta.complexity),
               effort: normalizeDashesAndMojibake(t.meta.estimatedEffort),
               milestone: t.meta.milestone,
+              ...(t.meta.release ? { release: t.meta.release } : {}),
               featureFlag: t.meta.featureFlag,
               inheritedFeatureFlag: t.meta.inheritedFeatureFlag,
               project: projectCode,
@@ -2153,6 +2169,7 @@ async function main(): Promise<void> {
         const detailArg = flags['detail'] as string;
         const fileArg = flags['file'] as string;
         const milestone = (flags['milestone'] as string) || (flags['m'] as string) || undefined;
+        const release = typeof flags['release'] === 'string' ? flags['release'] : undefined;
         const featureFlag = ((flags['flag'] as string) || (flags['feature-flag'] as string)) || undefined;
 
         let detailMarkdown: string | undefined = detailArg ? normalizeCliMultiline(detailArg) : undefined;
@@ -2200,6 +2217,7 @@ async function main(): Promise<void> {
           plan: planMarkdown,
           planMarkdown,
           milestone,
+          ...(release !== undefined ? { release } : {}),
           featureFlag,
           ...(status !== undefined ? { status } : {}),
           ...(inDevelopment !== undefined ? { inDevelopment } : {}),
@@ -2302,6 +2320,9 @@ async function main(): Promise<void> {
         if (inDev !== undefined) updates.isActivePlanning = inDev;
         if (flag !== undefined) updates.featureFlag = String(flag);
         if (rawMilestone !== undefined) updates.milestone = rawMilestone as string;
+        if (flags['release'] !== undefined && typeof flags['release'] === 'string') {
+          updates.release = flags['release'];
+        }
         if (flags['summary'] !== undefined && typeof flags['summary'] === 'string') {
           updates.summary = normalizeCliMultiline(flags['summary']);
         }
@@ -2777,6 +2798,7 @@ async function main(): Promise<void> {
                 ...(t.meta.complexity ? { complexity: t.meta.complexity } : {}),
                 ...(t.meta.estimatedEffort ? { effort: t.meta.estimatedEffort } : {}),
                 ...(t.meta.milestone ? { milestone: t.meta.milestone } : {}),
+                ...(t.meta.release ? { release: t.meta.release } : {}),
                 ...(t.meta.featureFlag ? { featureFlag: t.meta.featureFlag } : {}),
                 ...(t.meta.inheritedFeatureFlag ? { inheritedFeatureFlag: t.meta.inheritedFeatureFlag } : {}),
                 ...(t.meta.branch ? { branch: t.meta.branch } : {}),
@@ -3221,6 +3243,7 @@ async function main(): Promise<void> {
           linkOriginal,
           milestoneMode,
           milestone: rawMilestoneFlag,
+          keepRelease: Boolean(flags['keep-release'] || flags['keepRelease']),
           author,
           holder,
           force: isForce,
@@ -3485,8 +3508,127 @@ async function main(): Promise<void> {
         return;
       }
 
+      case 'releases':
+      case 'release': {
+        const firstPos = (positionals[0] || '').trim();
+        const looksLikeTicketIdForLease =
+          command === 'release' &&
+          Boolean(firstPos) &&
+          (/^#?\d+$/.test(firstPos) || /^#?[a-zA-Z0-9]{1,8}[-_:]\d+$/.test(firstPos));
+
+        if (!looksLikeTicketIdForLease) {
+          const subAction = (firstPos || 'list').toLowerCase();
+          const project =
+            flags['all'] || flags['a'] || flags['project'] === 'all'
+              ? 'all'
+              : (flags['project'] as string) || discovered.config?.projectCode;
+
+          if (subAction === 'list' || subAction === 'ls' || subAction === 'status') {
+            if (!storage.listReleases) {
+              console.error(`${colors.red}Error: Release rollups are not supported by the active storage adapter.${colors.reset}`);
+              process.exit(1);
+            }
+            const report = await storage.listReleases(project);
+            if (isJson) {
+              console.log(JSON.stringify(report, null, 2));
+            } else {
+              console.log(formatReleaseListTable(report));
+            }
+            return;
+          }
+
+          if (subAction === 'notes' || subAction === 'changelog') {
+            if (!storage.getReleaseNotes) {
+              console.error(`${colors.red}Error: Release notes compilation is not supported by the active storage adapter.${colors.reset}`);
+              process.exit(1);
+            }
+            const targetRelease = (positionals[1] || (flags['release'] as string) || 'unreleased').trim();
+            const rawFormat = String(flags['format'] || (isJson ? 'json' : 'md')).trim().toLowerCase();
+            const format = rawFormat === 'md' || rawFormat === 'markdown' ? 'md' : 'json';
+            const report = await storage.getReleaseNotes({
+              project,
+              release: targetRelease,
+              format,
+            });
+            if (isJson) {
+              console.log(JSON.stringify(report, null, 2));
+            } else if (format === 'md') {
+              console.log(report.markdown || renderReleaseNotesMarkdown(report));
+            } else {
+              console.log(JSON.stringify(report, null, 2));
+            }
+            return;
+          }
+
+          if (subAction === 'cut' || subAction === 'stamp') {
+            if (!storage.cutRelease) {
+              console.error(`${colors.red}Error: Release cutting is not supported by the active storage adapter.${colors.reset}`);
+              process.exit(1);
+            }
+            const version = (positionals[1] || (flags['release'] as string) || '').trim();
+            if (!version) {
+              console.error(`${colors.red}Error: Release version is required (e.g. ese release cut v8.3.0)${colors.reset}`);
+              process.exit(1);
+            }
+            const explicitTickets: string[] = [];
+            const rawTicketsFlag = collectCliRefValues(multiFlags, flags, ['tickets']);
+            if (rawTicketsFlag) {
+              for (const entry of rawTicketsFlag) {
+                for (const part of entry.split(',')) {
+                  const trimmed = part.trim();
+                  if (trimmed) explicitTickets.push(trimmed);
+                }
+              }
+            }
+            if (positionals.length > 2) {
+              for (const p of positionals.slice(2)) {
+                const trimmed = p.trim();
+                if (trimmed) explicitTickets.push(trimmed);
+              }
+            }
+            const dryRun = Boolean(flags['dry-run'] || flags['dryRun']);
+            const cutRes = await storage.cutRelease({
+              version,
+              project: project === 'all' ? undefined : project,
+              ...(explicitTickets.length > 0 ? { ticketIds: explicitTickets } : {}),
+              branch: typeof flags['branch'] === 'string' ? flags['branch'] : undefined,
+              tag: typeof flags['tag'] === 'string' ? flags['tag'] : undefined,
+              notes: typeof flags['notes'] === 'string' ? normalizeCliMultiline(flags['notes']) : undefined,
+              dryRun,
+              author:
+                (flags['author'] as string) ||
+                (flags['by'] as string) ||
+                discovered.config?.defaultAuthor ||
+                'Developer',
+            });
+            if (!cutRes.dryRun) {
+              await refreshCliSnapshotAfterMutation(storage, discovered, [cutRes.project]);
+            }
+            if (isJson) {
+              console.log(JSON.stringify(cutRes, null, 2));
+            } else {
+              const prefix = cutRes.dryRun ? '[DRY RUN] Would cut' : 'Cut';
+              console.log(
+                `${colors.green}✔ ${prefix} release ${colors.bold}${cutRes.version}${colors.reset} in ${cutRes.project} (${cutRes.count} ticket${cutRes.count === 1 ? '' : 's'})`
+              );
+              if (cutRes.stampedTicketKeys.length > 0) {
+                console.log(`${colors.dim}Tickets: ${cutRes.stampedTicketKeys.join(', ')}${colors.reset}`);
+              }
+              console.log('');
+              console.log(renderReleaseNotesMarkdown(cutRes.report));
+            }
+            return;
+          }
+
+          console.error(
+            `${colors.red}Error: Unknown release subcommand '${subAction}'. Use: ese release [list|notes|cut]${colors.reset}`
+          );
+          process.exit(1);
+        }
+        // Falls through to lease release alias when positional[0] is a ticket ID (e.g. ese release 69)
+      }
+
       case 'claim':
-      case 'release':
       case 'renew':
       case 'leases':
       case 'lease': {
@@ -3618,6 +3760,7 @@ async function main(): Promise<void> {
           }
           const finalStatus = ((flags['status'] || flags['final-status'] || flags['finalStatus']) as TicketStatus) || undefined;
           const notes = (flags['notes'] as string) || undefined;
+          const releaseTag = typeof flags['release'] === 'string' ? flags['release'] : undefined;
           const releaseBranch = typeof flags['branch'] === 'string' ? flags['branch'] : undefined;
           const releaseCommits = collectCliRefValues(multiFlags, flags, ['commit', 'commits']);
           const releaseRemoveCommits = collectCliRefValues(multiFlags, flags, [
@@ -3658,7 +3801,8 @@ async function main(): Promise<void> {
           if (false) ({
           });
           const hasReleaseProvenance = Boolean(
-            releaseBranch !== undefined ||
+            releaseTag !== undefined ||
+              releaseBranch !== undefined ||
               releaseCommits ||
               releaseRemoveCommits ||
               releasePrs ||
@@ -3673,6 +3817,7 @@ async function main(): Promise<void> {
               ...(finalStatus === 'Completed' && res.previousLease?.branch
                 ? { defaultBranch: res.previousLease.branch }
                 : {}),
+              ...(releaseTag !== undefined ? { release: releaseTag } : {}),
               ...(releaseBranch !== undefined ? { branch: releaseBranch } : {}),
               ...(releaseCommits ? { commits: releaseCommits } : {}),
               ...(releaseRemoveCommits ? { removeCommits: releaseRemoveCommits } : {}),

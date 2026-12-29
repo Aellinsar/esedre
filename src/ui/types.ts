@@ -295,6 +295,7 @@ export interface TicketMeta {
   isActivePlanning?: boolean;
   featureFlag?: string;
   milestone?: string;
+  release?: string;
   inheritedFeatureFlag?: string;
   branch?: string;
   commits?: TicketCommitRef[];
@@ -373,6 +374,7 @@ export interface PlannedFeature {
   rawDetail?: string;
   featureFlag?: string;
   milestone?: string;
+  release?: string;
   inheritedFeatureFlag?: string;
   projectId?: number;
   project?: string;
@@ -397,6 +399,35 @@ export interface PlannedFeature {
   links?: EnrichedTicketLink[];
   isBlocked?: boolean;
   lease?: TicketLease | null;
+}
+
+export interface ReleaseRollupEntryUI {
+  version: string;
+  project: string;
+  status?: 'Planned' | 'Released';
+  releasedAt?: string;
+  tag?: string;
+  branch?: string;
+  notes?: string;
+  totalTickets: number;
+  completedTickets: number;
+  countsByType?: Partial<Record<TicketType, number>>;
+}
+
+export interface ReleaseListReportUI {
+  project: string;
+  unreleasedCompletedCount: number;
+  releases: ReleaseRollupEntryUI[];
+}
+
+export interface CutReleaseResultUI {
+  success: boolean;
+  dryRun: boolean;
+  project: string;
+  version: string;
+  releasedAt?: string;
+  count: number;
+  stampedTicketKeys: string[];
 }
 
 export const KNOWN_FEATURE_FLAGS: readonly string[] = [] as const;

@@ -519,6 +519,61 @@ describe('Esedre MCP Server Security & Project Isolation', () => {
       expect(ghostSnapRes.error.code).toBe(-32603);
       expect(ghostSnapRes.error.message).toMatch(/Access Denied/i);
       expect(fs.existsSync(labSnapPath)).toBe(false);
+
+      // Esedre-155: Reject cross-project link/unlink/create/update targeting restricted Secret project atomically
+      const secretMetaBefore = fs.readFileSync(
+        path.join(hubRoot, 'projects', 'Secret', 'tickets', '1', 'meta.json'),
+        'utf-8'
+      );
+      const linkSecretRes = await callRpc(leafServer, {
+        jsonrpc: '2.0',
+        id: 204,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_link_ticket',
+          arguments: { sourceTicketId: 'Lab151-1', relation: 'relates-to', targetTicketId: 'Secret-1' },
+        },
+      });
+      expect(linkSecretRes.error?.code).toBe(-32603);
+      expect(linkSecretRes.error?.message).toMatch(/Access Denied/i);
+
+      // Non-existent ticket in restricted project returns identical Access Denied (no existence oracle)
+      const linkSecretMissingRes = await callRpc(leafServer, {
+        jsonrpc: '2.0',
+        id: 205,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_link_ticket',
+          arguments: { sourceTicketId: 'Lab151-1', relation: 'relates-to', targetTicketId: 'Secret-9999' },
+        },
+      });
+      expect(linkSecretMissingRes.error?.code).toBe(-32603);
+      expect(linkSecretMissingRes.error?.message).toMatch(/Access Denied/i);
+
+      // esedre_update_ticket with status + unauthorized link target rejects atomically without mutating status
+      const updateWithSecretLinkRes = await callRpc(leafServer, {
+        jsonrpc: '2.0',
+        id: 206,
+        method: 'tools/call',
+        params: {
+          name: 'esedre_update_ticket',
+          arguments: {
+            ticketId: 'Lab151-1',
+            status: 'Planned',
+            links: [{ relation: 'relates-to', targetTicketId: 'Secret-1' }],
+          },
+        },
+      });
+      expect(updateWithSecretLinkRes.error?.code).toBe(-32603);
+      expect(updateWithSecretLinkRes.error?.message).toMatch(/Access Denied/i);
+      const labAfterFailedUpdate = await filteredLeaf.getTicket('Lab151-1');
+      expect(labAfterFailedUpdate?.meta.status).toBe('Completed');
+
+      const secretMetaAfter = fs.readFileSync(
+        path.join(hubRoot, 'projects', 'Secret', 'tickets', '1', 'meta.json'),
+        'utf-8'
+      );
+      expect(secretMetaAfter).toBe(secretMetaBefore);
     });
   });
 });
