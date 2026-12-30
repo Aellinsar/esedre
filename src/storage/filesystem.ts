@@ -144,6 +144,43 @@ function writeSafeFile(filePath: string, content: string | Buffer): void {
   }
 }
 
+function pickNonEmptyTimestamp(value?: string): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolvePreservedCreationTimestamps(options: {
+  createdAt?: string;
+  timestamp?: string;
+  completedAt?: string;
+  fallbackNow: string;
+}): { createdAt: string; timestamp: string } {
+  const explicitCreatedAt = pickNonEmptyTimestamp(options.createdAt);
+  const legacyTimestamp = pickNonEmptyTimestamp(options.timestamp);
+  const completedAt = pickNonEmptyTimestamp(options.completedAt);
+
+  let resolvedCreatedAt = explicitCreatedAt || legacyTimestamp || options.fallbackNow;
+
+  if (completedAt) {
+    const completedMs = Date.parse(completedAt);
+    const createdMs = Date.parse(resolvedCreatedAt);
+    if (!Number.isNaN(completedMs) && !Number.isNaN(createdMs) && createdMs > completedMs) {
+      const legacyMs = legacyTimestamp ? Date.parse(legacyTimestamp) : Number.NaN;
+      if (legacyTimestamp && !Number.isNaN(legacyMs) && legacyMs <= completedMs) {
+        resolvedCreatedAt = legacyTimestamp;
+      } else {
+        resolvedCreatedAt = completedAt;
+      }
+    }
+  }
+
+  return {
+    createdAt: resolvedCreatedAt,
+    timestamp: legacyTimestamp || resolvedCreatedAt,
+  };
+}
+
 export interface ResolvedProjectLocation {
   project: ProjectDescriptor;
   ticketsDir: string;
@@ -6665,6 +6702,11 @@ ${cleanSummary || 'Summary to be defined.'}
                 .map((m) => (typeof m.id === 'number' ? m.id : parseInt(String(m.id), 10)))
                 .filter((n) => !isNaN(n));
               const nextMsId = existingMsIds.length > 0 ? Math.max(...existingMsIds) + 1 : 1;
+              const clonedMsTimes = resolvePreservedCreationTimestamps({
+                createdAt: sourceMsObj?.createdAt,
+                completedAt: sourceMsObj?.completedAt,
+                fallbackNow: now,
+              });
               const createdMs: Milestone = {
                 id: nextMsId,
                 project: targetLoc.project.code,
@@ -6674,7 +6716,7 @@ ${cleanSummary || 'Summary to be defined.'}
                 ...(sourceMsObj?.featureFlag ? { featureFlag: sourceMsObj.featureFlag } : {}),
                 ...(sourceMsObj?.targetDate ? { targetDate: sourceMsObj.targetDate } : {}),
                 ...(sourceMsObj?.completedAt ? { completedAt: sourceMsObj.completedAt } : {}),
-                createdAt: now,
+                createdAt: clonedMsTimes.createdAt,
                 updatedAt: now,
               };
               targetMilestones.push(createdMs);
@@ -6802,6 +6844,23 @@ ${cleanSummary || 'Summary to be defined.'}
           sourceTicket.meta.estimatedEffort || rawMeta.estimatedEffort || '2.0 - 4.0 hours'
         );
 
+        const targetCompletedAt =
+          targetStatus === 'Completed'
+            ? pickNonEmptyTimestamp(rawMeta.completedAt) ||
+              pickNonEmptyTimestamp(sourceTicket.meta.completedAt) ||
+              now
+            : undefined;
+        const preservedTimes = resolvePreservedCreationTimestamps({
+          createdAt:
+            pickNonEmptyTimestamp(rawMeta.createdAt) ||
+            pickNonEmptyTimestamp(sourceTicket.meta.createdAt),
+          timestamp:
+            pickNonEmptyTimestamp(rawMeta.timestamp) ||
+            pickNonEmptyTimestamp(sourceTicket.meta.timestamp),
+          completedAt: targetCompletedAt,
+          fallbackNow: now,
+        });
+
         const targetMeta: TicketMeta = {
           id: newId,
           title: cleanTitle,
@@ -6815,12 +6874,10 @@ ${cleanSummary || 'Summary to be defined.'}
           complexity: cleanComplexity,
           estimatedEffort: cleanEffort,
           submittedBy: rawMeta.submittedBy || sourceTicket.meta.submittedBy || effectiveAuthor,
-          timestamp: rawMeta.timestamp || now,
-          createdAt: now,
+          timestamp: preservedTimes.timestamp,
+          createdAt: preservedTimes.createdAt,
           updatedAt: now,
-          ...(targetStatus === 'Completed'
-            ? { completedAt: rawMeta.completedAt || sourceTicket.meta.completedAt || now }
-            : {}),
+          ...(targetCompletedAt ? { completedAt: targetCompletedAt } : {}),
           revision: 1,
           isActivePlanning:
             targetStatus === 'In Development' ? Boolean(sourceTicket.meta.isActivePlanning) : false,

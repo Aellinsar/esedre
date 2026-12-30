@@ -646,4 +646,129 @@ Solver core with screenshot ![chart](/api/planning/attachment?ticketId=Lab151-1&
     expect(parsedOut.moved[0].toKey).toBe('Sleep-1');
     expect(parsedOut.moved[0].linkedOriginal).toBe(false);
   });
+
+  it('preserves original createdAt (falling back to legacy timestamp and keeping createdAt <= completedAt) on moved tickets and cloned milestones (Esedre-160)', async () => {
+    // 1. Modern uncompleted ticket with explicit historical createdAt
+    await storage.createTicket({
+      title: 'Historical Planned Ticket',
+      projectCode: 'Lab151',
+      type: 'Feature',
+    });
+    const plannedMetaPath = path.join(hubDir, 'projects', 'Lab151', 'tickets', '1', 'meta.json');
+    const plannedMeta = JSON.parse(fs.readFileSync(plannedMetaPath, 'utf-8'));
+    plannedMeta.timestamp = '2026-08-15T10:00:00.000Z';
+    plannedMeta.createdAt = '2026-08-15T10:00:00.000Z';
+    plannedMeta.updatedAt = '2026-09-01T12:00:00.000Z';
+    fs.writeFileSync(plannedMetaPath, JSON.stringify(plannedMeta, null, 2) + '\n', 'utf-8');
+
+    // 2. Legacy completed ticket with timestamp + completedAt but NO createdAt (e.g. Sleep-96..98, 104)
+    await storage.createTicket({
+      title: 'Legacy Completed Ticket',
+      projectCode: 'Lab151',
+      type: 'Feature',
+      status: 'Completed',
+    });
+    const legacyMetaPath = path.join(hubDir, 'projects', 'Lab151', 'tickets', '2', 'meta.json');
+    const legacyMeta = JSON.parse(fs.readFileSync(legacyMetaPath, 'utf-8'));
+    legacyMeta.timestamp = '2026-09-08T00:00:00.000Z';
+    delete legacyMeta.createdAt;
+    legacyMeta.completedAt = '2026-11-29T16:00:25.032Z';
+    fs.writeFileSync(legacyMetaPath, JSON.stringify(legacyMeta, null, 2) + '\n', 'utf-8');
+
+    // 3. Previously affected completed ticket with inverted createdAt > completedAt, while timestamp <= completedAt
+    await storage.createTicket({
+      title: 'Previously Inverted Ticket',
+      projectCode: 'Lab151',
+      type: 'Tools',
+      status: 'Completed',
+    });
+    const invertedMetaPath = path.join(hubDir, 'projects', 'Lab151', 'tickets', '3', 'meta.json');
+    const invertedMeta = JSON.parse(fs.readFileSync(invertedMetaPath, 'utf-8'));
+    invertedMeta.timestamp = '2026-09-08T00:00:00.000Z';
+    invertedMeta.createdAt = '2026-12-30T17:20:47.847Z';
+    invertedMeta.completedAt = '2026-11-26T02:49:05.467Z';
+    fs.writeFileSync(invertedMetaPath, JSON.stringify(invertedMeta, null, 2) + '\n', 'utf-8');
+
+    // 4. Completed ticket with only completedAt (missing both createdAt and timestamp) + completed milestone
+    await storage.createMilestone({
+      projectCode: 'Lab151',
+      title: 'Shipped Legacy Milestone',
+      status: 'Completed',
+    });
+    const msPath = path.join(hubDir, 'projects', 'Lab151', 'milestones.json');
+    const msList = JSON.parse(fs.readFileSync(msPath, 'utf-8'));
+    msList[0].createdAt = '2026-09-01T00:00:00.000Z';
+    msList[0].completedAt = '2026-10-15T18:30:00.000Z';
+    fs.writeFileSync(msPath, JSON.stringify(msList, null, 2) + '\n', 'utf-8');
+
+    await storage.createTicket({
+      title: 'Completed Without Creation Date',
+      projectCode: 'Lab151',
+      type: 'Bug',
+      status: 'Completed',
+      milestone: 'Shipped Legacy Milestone',
+    });
+    const noCreateMetaPath = path.join(hubDir, 'projects', 'Lab151', 'tickets', '4', 'meta.json');
+    const noCreateMeta = JSON.parse(fs.readFileSync(noCreateMetaPath, 'utf-8'));
+    delete noCreateMeta.timestamp;
+    delete noCreateMeta.createdAt;
+    noCreateMeta.completedAt = '2026-10-10T09:15:00.000Z';
+    fs.writeFileSync(noCreateMetaPath, JSON.stringify(noCreateMeta, null, 2) + '\n', 'utf-8');
+
+    // Clear cache by instantiating a fresh adapter so disk edits are read directly
+    storage.closeWatchers();
+    storage = new FilesystemStorageAdapter(tempRoot, {
+      dataDir: hubDir,
+      projectCode: 'Lab151',
+      allowedProjects: ['*'],
+    });
+
+    const beforeMoveIso = new Date().toISOString();
+    const moveRes = await storage.moveTickets({
+      ticketIds: ['Lab151-1', 'Lab151-2', 'Lab151-3', 'Lab151-4'],
+      targetProject: 'Sleep',
+      milestoneMode: 'clone',
+      linkOriginal: true,
+    });
+
+    expect(moveRes.moved).toHaveLength(4);
+
+    // 1. Modern planned ticket preserves original createdAt & timestamp, updates updatedAt
+    const movedPlanned = await storage.getTicket('Sleep-1');
+    expect(movedPlanned!.meta.createdAt).toBe('2026-08-15T10:00:00.000Z');
+    expect(movedPlanned!.meta.timestamp).toBe('2026-08-15T10:00:00.000Z');
+    expect(Date.parse(movedPlanned!.meta.updatedAt!)).toBeGreaterThanOrEqual(Date.parse(beforeMoveIso) - 1000);
+
+    // 2. Legacy completed ticket inherits createdAt from timestamp and maintains createdAt <= completedAt
+    const movedLegacy = await storage.getTicket('Sleep-2');
+    expect(movedLegacy!.meta.timestamp).toBe('2026-09-08T00:00:00.000Z');
+    expect(movedLegacy!.meta.createdAt).toBe('2026-09-08T00:00:00.000Z');
+    expect(movedLegacy!.meta.completedAt).toBe('2026-11-29T16:00:25.032Z');
+    expect(Date.parse(movedLegacy!.meta.createdAt!)).toBeLessThanOrEqual(
+      Date.parse(movedLegacy!.meta.completedAt!)
+    );
+
+    // 3. Previously inverted ticket heals createdAt back to legacy timestamp <= completedAt
+    const movedInverted = await storage.getTicket('Sleep-3');
+    expect(movedInverted!.meta.timestamp).toBe('2026-09-08T00:00:00.000Z');
+    expect(movedInverted!.meta.createdAt).toBe('2026-09-08T00:00:00.000Z');
+    expect(movedInverted!.meta.completedAt).toBe('2026-11-26T02:49:05.467Z');
+    expect(Date.parse(movedInverted!.meta.createdAt!)).toBeLessThanOrEqual(
+      Date.parse(movedInverted!.meta.completedAt!)
+    );
+
+    // 4. Ticket missing both createdAt and timestamp clamps createdAt to completedAt (never > completedAt)
+    const movedNoCreate = await storage.getTicket('Sleep-4');
+    expect(movedNoCreate!.meta.createdAt).toBe('2026-10-10T09:15:00.000Z');
+    expect(movedNoCreate!.meta.timestamp).toBe('2026-10-10T09:15:00.000Z');
+    expect(movedNoCreate!.meta.completedAt).toBe('2026-10-10T09:15:00.000Z');
+
+    // Cloned completed milestone preserves original createdAt <= completedAt
+    expect(moveRes.clonedMilestones).toHaveLength(1);
+    expect(moveRes.clonedMilestones[0].createdAt).toBe('2026-09-01T00:00:00.000Z');
+    expect(moveRes.clonedMilestones[0].completedAt).toBe('2026-10-15T18:30:00.000Z');
+    expect(Date.parse(moveRes.clonedMilestones[0].createdAt!)).toBeLessThanOrEqual(
+      Date.parse(moveRes.clonedMilestones[0].completedAt!)
+    );
+  });
 });
