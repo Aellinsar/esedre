@@ -1381,12 +1381,22 @@ export class EsedreMcpServer {
       },
       {
         name: 'esedre_claim_ticket',
-        description: 'Claim an advisory TTL-backed lease on a ticket to coordinate multi-agent and multi-machine work and prevent duplicate effort. Automatically transitions Planned tickets to In Development, returns the updated sha1 and revision, and preserves OCC lastHash continuity across the claim transition.',
+        description: 'Claim an advisory TTL-backed lease on one or more tickets to coordinate multi-agent and multi-machine work and prevent duplicate effort. Pass ticketId for a single ticket, or pass ticketIds[] to claim multiple tickets atomically with a single snapshot refresh. Automatically transitions Planned tickets to In Development, returns the updated sha1 and revision, and preserves OCC lastHash continuity across the claim transition.',
         inputSchema: {
           type: 'object',
           properties: {
-            ticketId: { type: ['number', 'integer', 'string'], description: 'Ticket ID or prefixed key (e.g. 69 or "Esedre-69")' },
+            ticketId: { type: ['number', 'integer', 'string'], description: 'Ticket ID or prefixed key (e.g. 69 or "Esedre-69") for single-ticket claim' },
             id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: ticket ID or prefixed key' },
+            ticketIds: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Batch array of ticket IDs or prefixed keys to claim atomically with a single snapshot refresh',
+            },
+            ids: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Alias for ticketIds: batch array of ticket IDs or prefixed keys',
+            },
             holder: { type: 'string', description: 'Agent or developer identity claiming the ticket (e.g. "agy-subagent-1" or "desktop-worker")' },
             workerId: { type: 'string', description: 'Alias for holder: agent or worker identity claiming the ticket' },
             agentType: { type: 'string', description: 'Optional agent runtime identifier (e.g. "antigravity", "claude-code", "codex")' },
@@ -1397,42 +1407,62 @@ export class EsedreMcpServer {
             force: { type: 'boolean', description: 'Override an existing active lease held by another worker' },
             worktree: { type: 'string', description: 'Optional project repository root or Git worktree path (defaults to resolved project repository)' },
             workspace: { type: 'string', description: 'Alias for worktree: project repository root or Git worktree path' },
-            project: { type: 'string', description: 'Optional project code when numeric ticketId is used' },
+            project: { type: 'string', description: 'Optional project code when numeric ticketId or ticketIds are used' },
           },
         },
       },
       {
         name: 'esedre_renew_lease',
-        description: 'Renew (heartbeat) an active ticket lease to extend its expiration timestamp. Recognizes matching holder or matching non-empty sessionId on the same hostname for relay handover.',
+        description: 'Renew (heartbeat) one or more active ticket leases to extend their expiration timestamp. Pass ticketId for a single ticket, or pass ticketIds[] to renew multiple leases atomically with a single snapshot refresh. Recognizes matching holder or matching non-empty sessionId on the same hostname for relay handover.',
         inputSchema: {
           type: 'object',
           properties: {
-            ticketId: { type: ['number', 'integer', 'string'], description: 'Ticket ID or prefixed key' },
+            ticketId: { type: ['number', 'integer', 'string'], description: 'Ticket ID or prefixed key for single-ticket renewal' },
             id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: ticket ID or prefixed key' },
+            ticketIds: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Batch array of ticket IDs or prefixed keys to renew atomically with a single snapshot refresh',
+            },
+            ids: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Alias for ticketIds: batch array of ticket IDs or prefixed keys',
+            },
             holder: { type: 'string', description: 'Holder identity verifying lease ownership (or adopting holder on matching same-host sessionId)' },
             workerId: { type: 'string', description: 'Alias for holder: worker identity verifying lease ownership' },
             sessionId: { type: 'string', description: 'Optional conversation or session identifier for same-host relay lease ownership matching' },
             system: { type: 'string', description: 'Optional system or agent runtime identifier' },
             ttlMinutes: { type: 'number', description: 'New TTL in minutes from now (default: 60)' },
             force: { type: 'boolean', description: 'Force renewal even if held by another identity' },
-            project: { type: 'string', description: 'Optional project code' },
+            project: { type: 'string', description: 'Optional project code when numeric ticketId or ticketIds are used' },
           },
         },
       },
       {
         name: 'esedre_release_ticket',
-        description: 'Release an active lease on a ticket when work is paused, handed off, or completed. Recognizes matching holder or matching non-empty sessionId on the same hostname for relay handover.',
+        description: 'Release active leases on one or more tickets when work is paused, handed off, or completed. Pass ticketId for a single ticket, or pass ticketIds[] to release multiple leases atomically with shared finalStatus, release, Git provenance, and notes in a single snapshot refresh. Recognizes matching holder or matching non-empty sessionId on the same hostname for relay handover.',
         inputSchema: {
           type: 'object',
           properties: {
-            ticketId: { type: ['number', 'integer', 'string'], description: 'Ticket ID or prefixed key' },
+            ticketId: { type: ['number', 'integer', 'string'], description: 'Ticket ID or prefixed key for single-ticket release' },
             id: { type: ['number', 'integer', 'string'], description: 'Alias for ticketId: ticket ID or prefixed key' },
+            ticketIds: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Batch array of ticket IDs or prefixed keys to release atomically with a single snapshot refresh',
+            },
+            ids: {
+              type: 'array',
+              items: { type: ['number', 'integer', 'string'] },
+              description: 'Alias for ticketIds: batch array of ticket IDs or prefixed keys',
+            },
             holder: { type: 'string', description: 'Holder identity verifying lease ownership' },
             workerId: { type: 'string', description: 'Alias for holder: worker identity verifying lease ownership' },
             sessionId: { type: 'string', description: 'Optional conversation or session identifier for same-host relay lease ownership matching' },
             system: { type: 'string', description: 'Optional system or agent runtime identifier' },
-            finalStatus: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Optional status to transition the ticket to upon release (automatically clears isActivePlanning when Completed or Rejected and retains the lease branch on meta.branch when Completed)' },
-            status: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Alias for finalStatus: optional status to transition the ticket to upon release' },
+            finalStatus: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Optional status to transition the ticket(s) to upon release (automatically clears isActivePlanning when Completed or Rejected and retains the lease branch on meta.branch when Completed)' },
+            status: { type: 'string', enum: ['Planned', 'In Development', 'Completed', 'Rejected'], description: 'Alias for finalStatus: optional status to transition the ticket(s) to upon release' },
             release: { type: ['string', 'null'], description: 'Optional release version tag to stamp upon release (e.g. "v8.3.0" or "8.3.0"; "none" to clear)' },
             branch: { type: ['string', 'null'], description: 'Optional durable Git branch override upon release ("none" to clear; defaults to retaining the active lease branch when finalStatus is Completed)' },
             commit: {
@@ -1455,7 +1485,7 @@ export class EsedreMcpServer {
             },
             notes: { type: 'string', description: 'Optional verification or handoff comment to append upon release' },
             force: { type: 'boolean', description: 'Force release even if held by another identity' },
-            project: { type: 'string', description: 'Optional project code' },
+            project: { type: 'string', description: 'Optional project code when numeric ticketId or ticketIds are used' },
           },
         },
       },
@@ -3071,6 +3101,138 @@ export class EsedreMcpServer {
       }
 
       case 'claim_ticket': {
+        const hasSingleSelector =
+          (args.ticketId !== undefined && args.ticketId !== null && String(args.ticketId).trim() !== '') ||
+          (args.id !== undefined && args.id !== null && String(args.id).trim() !== '');
+        const rawBatchIds = args.ticketIds !== undefined ? args.ticketIds : args.ids;
+        const hasBatchSelector = rawBatchIds !== undefined;
+
+        if (hasSingleSelector && hasBatchSelector) {
+          const err: any = new Error('Provide either ticketId/id or ticketIds/ids, not both.');
+          err.code = -32602;
+          throw err;
+        }
+
+        if (hasBatchSelector) {
+          if (!Array.isArray(rawBatchIds) || rawBatchIds.length === 0) {
+            const err: any = new Error('ticketIds must be a non-empty array of ticket IDs or prefixed keys');
+            err.code = -32602;
+            throw err;
+          }
+          const parsedIds: Array<string | number> = [];
+          const seenParsed = new Set<string>();
+          for (const raw of rawBatchIds) {
+            const parsed = this.parseTicketId(raw, 'Ticket ID', args.project);
+            const norm = String(parsed).trim().toLowerCase();
+            if (!seenParsed.has(norm)) {
+              seenParsed.add(norm);
+              parsedIds.push(parsed);
+            }
+          }
+
+          let projectCode = args.project?.trim();
+          if (!projectCode) {
+            const rawFirstStr = String(rawBatchIds[0] ?? '').trim().replace(/^#/, '');
+            const prefixMatch = rawFirstStr.match(/^([a-zA-Z0-9]{1,8})[-_:]/);
+            if (prefixMatch) {
+              projectCode = prefixMatch[1];
+            }
+          }
+          if (!projectCode) {
+            projectCode = this.activeProjectCode || this.options.projectCode || this.activeConfig?.projectCode || this.options.config?.projectCode;
+          }
+
+          let targetWorktree = (args.worktree || args.workspace)?.trim();
+          if (!targetWorktree && projectCode) {
+            const projectRepoRoot = await this.resolveProjectRepoRoot(projectCode);
+            if (projectRepoRoot) {
+              targetWorktree =
+                isPathInside(process.cwd(), projectRepoRoot) && isWorkspaceOrGitDir(process.cwd())
+                  ? process.cwd()
+                  : projectRepoRoot;
+            }
+          }
+          if (!targetWorktree) {
+            const wsRoot = this.activeWorkspaceRoot || this.options.workspaceRoot;
+            if (wsRoot && isWorkspaceOrGitDir(wsRoot)) {
+              targetWorktree = wsRoot;
+            }
+          }
+
+          const identity = resolveWorkerIdentity({
+            holder: args.holder || args.workerId,
+            agentType: args.agentType || args.system || 'mcp-agent',
+            sessionId: args.sessionId,
+            branch: args.branch,
+            worktree: targetWorktree,
+          });
+
+          const results = this.storage.claimTickets
+            ? await this.storage.claimTickets({
+                ticketIds: parsedIds,
+                holder: identity.holder,
+                agentType: identity.agentType,
+                hostname: identity.hostname,
+                sessionId: identity.sessionId,
+                branch: identity.branch,
+                worktree: identity.worktree,
+                ttlMinutes: args.ttlMinutes,
+                force: Boolean(args.force),
+                project: args.project,
+              })
+            : await Promise.all(
+                parsedIds.map((pid) =>
+                  this.storage.claimTicket({
+                    ticketId: pid,
+                    holder: identity.holder,
+                    agentType: identity.agentType,
+                    hostname: identity.hostname,
+                    sessionId: identity.sessionId,
+                    branch: identity.branch,
+                    worktree: identity.worktree,
+                    ttlMinutes: args.ttlMinutes,
+                    force: Boolean(args.force),
+                    project: args.project,
+                  })
+                )
+              );
+
+          const affectedProjSet = new Set<string>();
+          for (const res of results) {
+            const pCode =
+              res.ticket?.projectDescriptor?.code ||
+              res.ticket?.meta?.project ||
+              res.lease?.project ||
+              args.project ||
+              projectCode;
+            if (pCode) affectedProjSet.add(pCode);
+          }
+          const snapStatus = await this.refreshProjectSnapshots(Array.from(affectedProjSet));
+          return {
+            success: true,
+            count: results.length,
+            claimed: results.map((res) => ({
+              ticketKey: res.lease.ticketKey,
+              renewed: res.renewed,
+              overridden: res.overridden || false,
+              revision: res.ticket.meta.revision,
+              sha1: res.ticket.sha1,
+              lease: this.sanitizeMcpLease(res.lease),
+              ticket: {
+                id: res.ticket.meta.id,
+                project: res.ticket.meta.project,
+                title: res.ticket.meta.title,
+                status: res.ticket.meta.status,
+                revision: res.ticket.meta.revision,
+                sha1: res.ticket.sha1,
+              },
+            })),
+            affectedProjects: Array.from(affectedProjSet),
+            snapshotRefreshed: snapStatus.snapshotRefreshed,
+            refreshedProjects: snapStatus.refreshedProjects,
+          };
+        }
+
         const rawTicketArg = args.ticketId ?? args.id;
         const parsedTicketId = this.parseTicketId(rawTicketArg, 'Ticket ID', args.project);
 
@@ -3152,11 +3314,81 @@ export class EsedreMcpServer {
       }
 
       case 'renew_lease': {
+        const hasSingleSelector =
+          (args.ticketId !== undefined && args.ticketId !== null && String(args.ticketId).trim() !== '') ||
+          (args.id !== undefined && args.id !== null && String(args.id).trim() !== '');
+        const rawBatchIds = args.ticketIds !== undefined ? args.ticketIds : args.ids;
+        const hasBatchSelector = rawBatchIds !== undefined;
+
+        if (hasSingleSelector && hasBatchSelector) {
+          const err: any = new Error('Provide either ticketId/id or ticketIds/ids, not both.');
+          err.code = -32602;
+          throw err;
+        }
+
         const explicitHolder = args.holder || args.workerId;
         const identity = resolveWorkerIdentity({
           holder: explicitHolder,
           sessionId: args.sessionId,
         });
+
+        if (hasBatchSelector) {
+          if (!Array.isArray(rawBatchIds) || rawBatchIds.length === 0) {
+            const err: any = new Error('ticketIds must be a non-empty array of ticket IDs or prefixed keys');
+            err.code = -32602;
+            throw err;
+          }
+          const parsedIds: Array<string | number> = [];
+          const seenParsed = new Set<string>();
+          for (const raw of rawBatchIds) {
+            const parsed = this.parseTicketId(raw, 'Ticket ID', args.project);
+            const norm = String(parsed).trim().toLowerCase();
+            if (!seenParsed.has(norm)) {
+              seenParsed.add(norm);
+              parsedIds.push(parsed);
+            }
+          }
+
+          const leases = this.storage.renewLeases
+            ? await this.storage.renewLeases({
+                ticketIds: parsedIds,
+                holder: explicitHolder,
+                hostname: identity.hostname,
+                sessionId: identity.sessionId,
+                ttlMinutes: args.ttlMinutes,
+                force: Boolean(args.force),
+                project: args.project,
+              })
+            : await Promise.all(
+                parsedIds.map((pid) =>
+                  this.storage.renewLease({
+                    ticketId: pid,
+                    holder: explicitHolder,
+                    hostname: identity.hostname,
+                    sessionId: identity.sessionId,
+                    ttlMinutes: args.ttlMinutes,
+                    force: Boolean(args.force),
+                    project: args.project,
+                  })
+                )
+              );
+
+          const affectedProjSet = new Set<string>();
+          for (const l of leases) {
+            const pCode = l?.project || args.project;
+            if (pCode) affectedProjSet.add(pCode);
+          }
+          const snapStatus = await this.refreshProjectSnapshots(Array.from(affectedProjSet));
+          return {
+            success: true,
+            count: leases.length,
+            leases: leases.map((l) => this.sanitizeMcpLease(l)),
+            affectedProjects: Array.from(affectedProjSet),
+            snapshotRefreshed: snapStatus.snapshotRefreshed,
+            refreshedProjects: snapStatus.refreshedProjects,
+          };
+        }
+
         const lease = await this.storage.renewLease({
           ticketId: this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project),
           holder: explicitHolder,
@@ -3177,19 +3409,22 @@ export class EsedreMcpServer {
       }
 
       case 'release_ticket': {
+        const hasSingleSelector =
+          (args.ticketId !== undefined && args.ticketId !== null && String(args.ticketId).trim() !== '') ||
+          (args.id !== undefined && args.id !== null && String(args.id).trim() !== '');
+        const rawBatchIds = args.ticketIds !== undefined ? args.ticketIds : args.ids;
+        const hasBatchSelector = rawBatchIds !== undefined;
+
+        if (hasSingleSelector && hasBatchSelector) {
+          const err: any = new Error('Provide either ticketId/id or ticketIds/ids, not both.');
+          err.code = -32602;
+          throw err;
+        }
+
         const holder = args.holder || args.workerId;
         const identity = resolveWorkerIdentity({
           holder,
           sessionId: args.sessionId,
-        });
-        const parsedId = this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project);
-        const res = await this.storage.releaseTicket({
-          ticketId: parsedId,
-          holder,
-          hostname: identity.hostname,
-          sessionId: identity.sessionId,
-          force: Boolean(args.force),
-          project: args.project,
         });
 
         const finalStatus = (args.finalStatus || args.status) as TicketStatus | undefined;
@@ -3237,6 +3472,190 @@ export class EsedreMcpServer {
           releasePrs === null ||
           (Array.isArray(releasePrs) && releasePrs.length > 0) ||
           releaseRemovePrs.length > 0;
+
+        if (hasBatchSelector) {
+          if (!Array.isArray(rawBatchIds) || rawBatchIds.length === 0) {
+            const err: any = new Error('ticketIds must be a non-empty array of ticket IDs or prefixed keys');
+            err.code = -32602;
+            throw err;
+          }
+          const parsedIds: Array<string | number> = [];
+          const seenParsed = new Set<string>();
+          for (const raw of rawBatchIds) {
+            const parsed = this.parseTicketId(raw, 'Ticket ID', args.project);
+            const norm = String(parsed).trim().toLowerCase();
+            if (!seenParsed.has(norm)) {
+              seenParsed.add(norm);
+              parsedIds.push(parsed);
+            }
+          }
+
+          const affectedProjSet = new Set<string>();
+          let mutatedAny = false;
+          let refreshed = false;
+
+          try {
+            const releaseResults = this.storage.releaseTickets
+              ? await this.storage.releaseTickets({
+                  ticketIds: parsedIds,
+                  holder,
+                  hostname: identity.hostname,
+                  sessionId: identity.sessionId,
+                  force: Boolean(args.force),
+                  project: args.project,
+                })
+              : await Promise.all(
+                  parsedIds.map((pid) =>
+                    this.storage.releaseTicket({
+                      ticketId: pid,
+                      holder,
+                      hostname: identity.hostname,
+                      sessionId: identity.sessionId,
+                      force: Boolean(args.force),
+                      project: args.project,
+                    })
+                  )
+                );
+            mutatedAny = releaseResults.some((r) => r.released);
+
+            for (const r of releaseResults) {
+              let pCode = args.project;
+              if (!pCode && r.ticketKey) {
+                const match = String(r.ticketKey).match(/^([a-zA-Z0-9]+)-/);
+                if (match) pCode = match[1];
+              }
+              if (!pCode && r.previousLease?.project) {
+                pCode = r.previousLease.project;
+              }
+              if (pCode) affectedProjSet.add(pCode);
+            }
+
+            const updatedByKey = new Map<string, EsedreTicket>();
+            if (finalStatus || hasReleaseProvenance) {
+              const isTerminalStatus = finalStatus === 'Completed' || finalStatus === 'Rejected';
+              const baseUpdates: any = {
+                ...(finalStatus ? { status: finalStatus } : {}),
+                ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+                ...(args.release !== undefined ? { release: args.release } : {}),
+                ...(args.branch !== undefined ? { branch: args.branch } : {}),
+                ...(releaseCommits === null || (Array.isArray(releaseCommits) && releaseCommits.length > 0)
+                  ? { commits: releaseCommits }
+                  : {}),
+                ...(releaseRemoveCommits.length > 0
+                  ? { removeCommits: releaseRemoveCommits.map((v) => String(v)) }
+                  : {}),
+                ...(releasePrs === null || (Array.isArray(releasePrs) && releasePrs.length > 0)
+                  ? { prs: releasePrs }
+                  : {}),
+                ...(releaseRemovePrs.length > 0 ? { removePrs: releaseRemovePrs } : {}),
+              };
+              const groups = new Map<string, { keys: string[]; defaultBranch?: string; author: string }>();
+              for (const r of releaseResults) {
+                const defBranch =
+                  finalStatus === 'Completed' && args.branch === undefined ? r.previousLease?.branch : undefined;
+                const effectiveAuthor = holder || r.previousLease?.holder || 'mcp-agent';
+                const groupKey = `${defBranch || ''}||${effectiveAuthor}`;
+                let grp = groups.get(groupKey);
+                if (!grp) {
+                  grp = { keys: [], defaultBranch: defBranch, author: effectiveAuthor };
+                  groups.set(groupKey, grp);
+                }
+                grp.keys.push(r.ticketKey);
+              }
+              for (const grp of groups.values()) {
+                const groupUpdates = {
+                  ...baseUpdates,
+                  ...(grp.defaultBranch ? { defaultBranch: grp.defaultBranch } : {}),
+                  author: grp.author,
+                };
+                if (this.storage.updateTickets && grp.keys.length > 1) {
+                  const updatedList = await this.storage.updateTickets(grp.keys, groupUpdates);
+                  mutatedAny = true;
+                  for (const t of updatedList) {
+                    const pCode = t.projectDescriptor?.code || t.meta.project;
+                    if (pCode) affectedProjSet.add(pCode);
+                    const key = `${pCode}-${t.meta.id}`.toLowerCase();
+                    updatedByKey.set(key, t);
+                    if (finalStatus && t.meta.links) {
+                      for (const lnk of t.meta.links) {
+                        if (lnk.targetProject) affectedProjSet.add(lnk.targetProject);
+                      }
+                    }
+                  }
+                } else {
+                  for (const key of grp.keys) {
+                    const t = await this.storage.updateTicket(key, groupUpdates);
+                    mutatedAny = true;
+                    const pCode = t.projectDescriptor?.code || t.meta.project;
+                    if (pCode) affectedProjSet.add(pCode);
+                    updatedByKey.set(key.toLowerCase(), t);
+                    if (finalStatus && t.meta.links) {
+                      for (const lnk of t.meta.links) {
+                        if (lnk.targetProject) affectedProjSet.add(lnk.targetProject);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            if (args.notes) {
+              for (const r of releaseResults) {
+                await this.storage.addComment(r.ticketKey, {
+                  author: holder || r.previousLease?.holder || 'mcp-agent',
+                  text: args.notes,
+                });
+                mutatedAny = true;
+              }
+            }
+
+            const snapStatus = await this.refreshProjectSnapshots(Array.from(affectedProjSet));
+            refreshed = true;
+
+            return {
+              success: true,
+              count: releaseResults.length,
+              released: releaseResults.map((r) => {
+                const updatedTicket = updatedByKey.get(r.ticketKey.toLowerCase());
+                return {
+                  ...r,
+                  ...(r.previousLease ? { previousLease: this.sanitizeMcpLease(r.previousLease) } : {}),
+                  ...(updatedTicket
+                    ? {
+                        status: updatedTicket.meta.status,
+                        isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
+                        ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                        ...(updatedTicket.meta.release ? { release: updatedTicket.meta.release } : {}),
+                        ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
+                        ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
+                        ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
+                        sha1: updatedTicket.sha1,
+                      }
+                    : {}),
+                };
+              }),
+              affectedProjects: Array.from(affectedProjSet),
+              snapshotRefreshed: snapStatus.snapshotRefreshed,
+              refreshedProjects: snapStatus.refreshedProjects,
+            };
+          } finally {
+            if (mutatedAny && !refreshed && affectedProjSet.size > 0) {
+              try {
+                await this.refreshProjectSnapshots(Array.from(affectedProjSet));
+              } catch {}
+            }
+          }
+        }
+
+        const parsedId = this.parseTicketId(args.ticketId ?? args.id, 'Ticket ID', args.project);
+        const res = await this.storage.releaseTicket({
+          ticketId: parsedId,
+          holder,
+          hostname: identity.hostname,
+          sessionId: identity.sessionId,
+          force: Boolean(args.force),
+          project: args.project,
+        });
 
         let updatedTicket: EsedreTicket | undefined;
         if (finalStatus || hasReleaseProvenance) {

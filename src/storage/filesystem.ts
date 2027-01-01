@@ -45,9 +45,13 @@ import {
   TicketPullRequestRef,
   TicketLease,
   ClaimLeaseInput,
+  BatchClaimLeaseInput,
   RenewLeaseInput,
+  BatchRenewLeaseInput,
   ReleaseLeaseInput,
+  BatchReleaseLeaseInput,
   ClaimLeaseResult,
+  ReleaseLeaseResult,
   EsedreLeaseConflictError,
   DEFAULT_LEASE_TTL_MINUTES,
   CURRENT_ESEDRE_VERSION,
@@ -6246,6 +6250,168 @@ ${cleanSummary || 'Summary to be defined.'}
     });
   }
 
+  public async claimTickets(input: BatchClaimLeaseInput): Promise<ClaimLeaseResult[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+
+    const resolvedItems: Array<NonNullable<ReturnType<FilesystemStorageAdapter['resolveTicketIdentifier']>>> = [];
+    const seenKeys = new Set<string>();
+    for (const rawId of input.ticketIds) {
+      const resolved = this.resolveTicketIdentifier(rawId, input.project || this.config.projectCode);
+      if (!resolved) {
+        throw new Error(`Ticket #${rawId} could not be located.`);
+      }
+      assertProjectCompatible(resolved.loc.project, { operation: 'write', feature: 'ticket-leases' });
+      const lowerKey = resolved.key.toLowerCase();
+      if (!seenKeys.has(lowerKey)) {
+        seenKeys.add(lowerKey);
+        resolvedItems.push(resolved);
+      }
+    }
+
+    const ttlMinutes =
+      typeof input.ttlMinutes === 'number' && input.ttlMinutes > 0
+        ? Math.min(Math.max(1, Math.round(input.ttlMinutes)), 24 * 60)
+        : DEFAULT_LEASE_TTL_MINUTES;
+
+    const isRemoteHostname = Boolean(
+      input.hostname?.trim() && input.hostname.trim().toLowerCase() !== os.hostname().toLowerCase(),
+    );
+
+    return this.withLocationsLock(
+      resolvedItems.map((r) => r.loc),
+      async () => {
+        const identityByProject = new Map<string, ReturnType<typeof resolveWorkerIdentity>>();
+        const prepared: Array<{
+          resolved: (typeof resolvedItems)[number];
+          identity: ReturnType<typeof resolveWorkerIdentity>;
+          existingLease: TicketLease | null;
+          renewed: boolean;
+          overridden: boolean;
+        }> = [];
+
+        // Upfront conflict validation across all tickets before writing any lease or mutating status
+        for (const resolved of resolvedItems) {
+          const projKey = resolved.project.toLowerCase();
+          let identity = identityByProject.get(projKey);
+          if (!identity) {
+            let effectiveWorktree: string | undefined;
+            if (input.worktree?.trim()) {
+              effectiveWorktree = path.resolve(input.worktree.trim());
+            } else if (!isRemoteHostname) {
+              const projectRepoRoot = this.getProjectRepoRoot(resolved.project);
+              if (projectRepoRoot) {
+                effectiveWorktree =
+                  isPathInside(process.cwd(), projectRepoRoot) && isWorkspaceOrGitDir(process.cwd())
+                    ? process.cwd()
+                    : projectRepoRoot;
+              } else if (isWorkspaceOrGitDir(this.workspaceRoot)) {
+                effectiveWorktree = this.workspaceRoot;
+              }
+            }
+            identity = resolveWorkerIdentity({
+              holder: input.holder,
+              agentType: input.agentType,
+              hostname: input.hostname,
+              sessionId: input.sessionId,
+              branch: input.branch,
+              worktree: effectiveWorktree,
+              configDefaultAuthor: this.config.defaultAuthor,
+            });
+            identityByProject.set(projKey, identity);
+          }
+
+          const existingLease = this.readValidLeaseFromDir(resolved.ticketDir, resolved.project, resolved.id);
+          let renewed = false;
+          let overridden = false;
+          if (existingLease) {
+            const isSameOwner = isMatchingLeaseOwner(existingLease, {
+              holder: identity.holder,
+              hostname: identity.hostname,
+              sessionId: identity.sessionId,
+            });
+            if (!isSameOwner && !input.force) {
+              throw new EsedreLeaseConflictError(resolved.key, existingLease);
+            }
+            if (isSameOwner) {
+              renewed = true;
+            } else {
+              overridden = true;
+            }
+          }
+
+          prepared.push({ resolved, identity, existingLease, renewed, overridden });
+        }
+
+        const now = new Date();
+        const nowIso = now.toISOString();
+        const expiresIso = new Date(now.getTime() + ttlMinutes * 60 * 1000).toISOString();
+        const results: ClaimLeaseResult[] = [];
+
+        for (const item of prepared) {
+          const { resolved, identity, existingLease, renewed, overridden } = item;
+          const effectiveAgentType = identity.agentType || (renewed ? existingLease?.agentType : undefined);
+          const lease: TicketLease = {
+            ticketId: resolved.id,
+            ticketKey: resolved.key,
+            project: resolved.project,
+            holder: normalizeDashesAndMojibake(identity.holder),
+            ...(effectiveAgentType ? { agentType: normalizeDashesAndMojibake(effectiveAgentType) } : {}),
+            ...(identity.hostname ? { hostname: normalizeDashesAndMojibake(identity.hostname) } : {}),
+            ...(identity.sessionId ? { sessionId: normalizeDashesAndMojibake(identity.sessionId) } : {}),
+            ...(identity.branch ? { branch: normalizeDashesAndMojibake(identity.branch) } : {}),
+            ...(identity.worktree ? { worktree: identity.worktree } : {}),
+            claimedAt: renewed && existingLease ? existingLease.claimedAt : nowIso,
+            renewedAt: nowIso,
+            expiresAt: expiresIso,
+            ttlMinutes,
+          };
+
+          const leasePath = path.join(resolved.ticketDir, 'lease.json');
+          writeSafeFile(leasePath, JSON.stringify(lease, null, 2) + '\n');
+          this.invalidateTicketCache(resolved.ticketDir);
+
+          let ticket = (await this.getTicket(resolved.key))!;
+          const preClaimSha1 = ticket.sha1 || computeTicketHash(ticket);
+          const targetStatus = input.statusOnClaim ?? (ticket.meta.status === 'Planned' ? 'In Development' : undefined);
+          if (targetStatus && ticket.meta.status !== targetStatus) {
+            ticket = await this.updateTicket(resolved.key, {
+              status: targetStatus,
+              isActivePlanning: targetStatus === 'In Development' ? true : ticket.meta.isActivePlanning,
+            });
+            if (preClaimSha1 && ticket.meta.revision) {
+              lease.preClaimSha1 = preClaimSha1;
+              lease.claimRevision = ticket.meta.revision;
+              writeSafeFile(leasePath, JSON.stringify(lease, null, 2) + '\n');
+              this.invalidateTicketCache(resolved.ticketDir);
+              ticket = (await this.getTicket(resolved.key))!;
+            }
+          } else if (
+            renewed &&
+            existingLease?.preClaimSha1 &&
+            existingLease?.claimRevision === ticket.meta.revision
+          ) {
+            lease.preClaimSha1 = existingLease.preClaimSha1;
+            lease.claimRevision = existingLease.claimRevision;
+            writeSafeFile(leasePath, JSON.stringify(lease, null, 2) + '\n');
+            this.invalidateTicketCache(resolved.ticketDir);
+            ticket = (await this.getTicket(resolved.key))!;
+          }
+
+          results.push({
+            lease,
+            ticket,
+            renewed,
+            ...(overridden ? { overridden: true } : {}),
+          });
+        }
+
+        return results;
+      }
+    );
+  }
+
   public async renewLease(input: RenewLeaseInput): Promise<TicketLease> {
     const resolved = this.resolveTicketIdentifier(input.ticketId, input.project || this.config.projectCode);
     if (!resolved) {
@@ -6292,9 +6458,87 @@ ${cleanSummary || 'Summary to be defined.'}
     });
   }
 
+  public async renewLeases(input: BatchRenewLeaseInput): Promise<TicketLease[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+
+    const resolvedItems: Array<NonNullable<ReturnType<FilesystemStorageAdapter['resolveTicketIdentifier']>>> = [];
+    const seenKeys = new Set<string>();
+    for (const rawId of input.ticketIds) {
+      const resolved = this.resolveTicketIdentifier(rawId, input.project || this.config.projectCode);
+      if (!resolved) {
+        throw new Error(`Ticket #${rawId} could not be located.`);
+      }
+      const lowerKey = resolved.key.toLowerCase();
+      if (!seenKeys.has(lowerKey)) {
+        seenKeys.add(lowerKey);
+        resolvedItems.push(resolved);
+      }
+    }
+
+    const hasOwnershipClaim = Boolean(input.holder?.trim() || input.sessionId?.trim());
+    const callerHostname = input.hostname?.trim() || os.hostname() || 'local-host';
+
+    return this.withLocationsLock(
+      resolvedItems.map((r) => r.loc),
+      async () => {
+        const prepared: Array<{
+          resolved: (typeof resolvedItems)[number];
+          existingLease: TicketLease;
+        }> = [];
+
+        // Upfront existence and ownership validation across all tickets before writing
+        for (const resolved of resolvedItems) {
+          const existingLease = this.readValidLeaseFromDir(resolved.ticketDir, resolved.project, resolved.id);
+          if (!existingLease) {
+            throw new Error(`Ticket ${resolved.key} does not have an active lease to renew.`);
+          }
+          if (hasOwnershipClaim && !input.force) {
+            const isSameOwner = isMatchingLeaseOwner(existingLease, {
+              holder: input.holder,
+              hostname: callerHostname,
+              sessionId: input.sessionId,
+            });
+            if (!isSameOwner) {
+              throw new EsedreLeaseConflictError(resolved.key, existingLease);
+            }
+          }
+          prepared.push({ resolved, existingLease });
+        }
+
+        const now = new Date();
+        const nowIso = now.toISOString();
+        const updatedLeases: TicketLease[] = [];
+
+        for (const { resolved, existingLease } of prepared) {
+          const ttlMinutes =
+            typeof input.ttlMinutes === 'number' && input.ttlMinutes > 0
+              ? Math.min(Math.max(1, Math.round(input.ttlMinutes)), 24 * 60)
+              : existingLease.ttlMinutes || DEFAULT_LEASE_TTL_MINUTES;
+
+          const updatedLease: TicketLease = {
+            ...existingLease,
+            ...(input.holder?.trim() ? { holder: normalizeDashesAndMojibake(input.holder.trim()) } : {}),
+            renewedAt: nowIso,
+            expiresAt: new Date(now.getTime() + ttlMinutes * 60 * 1000).toISOString(),
+            ttlMinutes,
+          };
+
+          const leasePath = path.join(resolved.ticketDir, 'lease.json');
+          writeSafeFile(leasePath, JSON.stringify(updatedLease, null, 2) + '\n');
+          this.invalidateTicketCache(resolved.ticketDir);
+          updatedLeases.push(updatedLease);
+        }
+
+        return updatedLeases;
+      }
+    );
+  }
+
   public async releaseTicket(
     input: ReleaseLeaseInput
-  ): Promise<{ released: boolean; ticketKey: string; previousLease?: TicketLease }> {
+  ): Promise<ReleaseLeaseResult> {
     const resolved = this.resolveTicketIdentifier(input.ticketId, input.project || this.config.projectCode);
     if (!resolved) {
       throw new Error(`Ticket #${input.ticketId} could not be located.`);
@@ -6331,6 +6575,75 @@ ${cleanSummary || 'Summary to be defined.'}
         previousLease: existingLease,
       };
     });
+  }
+
+  public async releaseTickets(input: BatchReleaseLeaseInput): Promise<ReleaseLeaseResult[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+
+    const resolvedItems: Array<NonNullable<ReturnType<FilesystemStorageAdapter['resolveTicketIdentifier']>>> = [];
+    const seenKeys = new Set<string>();
+    for (const rawId of input.ticketIds) {
+      const resolved = this.resolveTicketIdentifier(rawId, input.project || this.config.projectCode);
+      if (!resolved) {
+        throw new Error(`Ticket #${rawId} could not be located.`);
+      }
+      const lowerKey = resolved.key.toLowerCase();
+      if (!seenKeys.has(lowerKey)) {
+        seenKeys.add(lowerKey);
+        resolvedItems.push(resolved);
+      }
+    }
+
+    const hasOwnershipClaim = Boolean(input.holder?.trim() || input.sessionId?.trim());
+    const callerHostname = input.hostname?.trim() || os.hostname() || 'local-host';
+
+    return this.withLocationsLock(
+      resolvedItems.map((r) => r.loc),
+      async () => {
+        const prepared: Array<{
+          resolved: (typeof resolvedItems)[number];
+          existingLease: TicketLease | null;
+        }> = [];
+
+        // Upfront ownership validation across all tickets before unlinking any lease
+        for (const resolved of resolvedItems) {
+          const existingLease = this.readValidLeaseFromDir(resolved.ticketDir, resolved.project, resolved.id);
+          if (existingLease && hasOwnershipClaim && !input.force) {
+            const isSameOwner = isMatchingLeaseOwner(existingLease, {
+              holder: input.holder,
+              hostname: callerHostname,
+              sessionId: input.sessionId,
+            });
+            if (!isSameOwner) {
+              throw new EsedreLeaseConflictError(resolved.key, existingLease);
+            }
+          }
+          prepared.push({ resolved, existingLease });
+        }
+
+        const results: ReleaseLeaseResult[] = [];
+        for (const { resolved, existingLease } of prepared) {
+          if (!existingLease) {
+            results.push({ released: false, ticketKey: resolved.key });
+            continue;
+          }
+          const leasePath = path.join(resolved.ticketDir, 'lease.json');
+          if (fs.existsSync(leasePath)) {
+            try { fs.unlinkSync(leasePath); } catch {}
+          }
+          this.invalidateTicketCache(resolved.ticketDir);
+          results.push({
+            released: true,
+            ticketKey: resolved.key,
+            previousLease: existingLease,
+          });
+        }
+
+        return results;
+      }
+    );
   }
 
   public async getTicketLease(id: number | string, projectCode?: string): Promise<TicketLease | null> {

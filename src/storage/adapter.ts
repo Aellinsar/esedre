@@ -23,9 +23,13 @@ import {
   TicketPullRequestRef,
   TicketLease,
   ClaimLeaseInput,
+  BatchClaimLeaseInput,
   RenewLeaseInput,
+  BatchRenewLeaseInput,
   ReleaseLeaseInput,
+  BatchReleaseLeaseInput,
   ClaimLeaseResult,
+  ReleaseLeaseResult,
   GitSyncStatusReport,
   GitSyncResult,
   MoveMilestoneMode,
@@ -234,8 +238,11 @@ export interface StorageAdapter {
   closeWatchers?(): void;
 
   claimTicket(input: ClaimLeaseInput): Promise<ClaimLeaseResult>;
+  claimTickets?(input: BatchClaimLeaseInput): Promise<ClaimLeaseResult[]>;
   renewLease(input: RenewLeaseInput): Promise<TicketLease>;
-  releaseTicket(input: ReleaseLeaseInput): Promise<{ released: boolean; ticketKey: string; previousLease?: TicketLease }>;
+  renewLeases?(input: BatchRenewLeaseInput): Promise<TicketLease[]>;
+  releaseTicket(input: ReleaseLeaseInput): Promise<ReleaseLeaseResult>;
+  releaseTickets?(input: BatchReleaseLeaseInput): Promise<ReleaseLeaseResult[]>;
   getTicketLease(id: number | string, projectCode?: string): Promise<TicketLease | null>;
   listLeases(projectCode?: string): Promise<TicketLease[]>;
 

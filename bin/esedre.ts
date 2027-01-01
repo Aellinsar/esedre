@@ -111,7 +111,7 @@ ${colors.bold}ROADMAP COMMANDS (Pair Programming & LLM Agents):${colors.reset}
                Move one or more tickets to another project (clones ticket artifacts & links into target project and marks original Rejected).
                • Shorthand: ese move <id...> <targetProject>
 
-  ${colors.bold}lease${colors.reset}       [claim <id> | release <id> | renew <id> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
+  ${colors.bold}lease${colors.reset}       [claim <id...> | release <id...> | renew <id...> | list] [--by|--worker-id <holder>] [--ttl <mins>] [--branch <b>] [--status <stat>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
                Coordinate multi-agent / multi-machine ticket ownership via TTL-backed advisory leases.
 
   ${colors.bold}snapshot, refresh${colors.reset} [-p|--project <code|c1,c2|all>] [--projects <c1,c2>] [-a|--all] [--include-plans] [--full] [--json]
@@ -3636,7 +3636,20 @@ async function main(): Promise<void> {
         const subAction = isTopLevelAlias
           ? (command === 'leases' ? 'list' : command)
           : (positionals[0]?.toLowerCase() || 'list');
-        const targetArg = isTopLevelAlias ? positionals[0] : positionals[1];
+        const rawTargetArgs = isTopLevelAlias ? positionals : positionals.slice(1);
+        const targetArgs: string[] = [];
+        const seenTargetArgs = new Set<string>();
+        for (const raw of rawTargetArgs) {
+          const clean = String(raw || '').trim().replace(/^#/, '');
+          if (!clean) continue;
+          const lower = clean.toLowerCase();
+          if (!seenTargetArgs.has(lower)) {
+            seenTargetArgs.add(lower);
+            targetArgs.push(clean);
+          }
+        }
+        const targetArg = targetArgs[0];
+        const isBatchLease = targetArgs.length > 1;
         const project = (flags['project'] as string) || discovered.config?.projectCode;
         const holder =
           (flags['by'] as string) ||
@@ -3676,7 +3689,7 @@ async function main(): Promise<void> {
 
         if (subAction === 'claim') {
           if (!targetArg) {
-            console.error(`${colors.red}Error: Ticket ID is required (e.g. ese lease claim 69 --by "agent-1")${colors.reset}`);
+            console.error(`${colors.red}Error: Ticket ID is required (e.g. ese lease claim 69 --by "agent-1" or ese lease claim 69 70 --by "agent-1")${colors.reset}`);
             process.exit(1);
           }
           const identity = resolveWorkerIdentity({
@@ -3688,6 +3701,85 @@ async function main(): Promise<void> {
             worktree: ((flags['worktree'] || flags['workspace']) as string)?.trim() || discovered.workspaceRoot,
             configDefaultAuthor: discovered.config?.defaultAuthor,
           });
+          if (isBatchLease) {
+            const results = storage.claimTickets
+              ? await storage.claimTickets({
+                  ticketIds: targetArgs,
+                  holder: identity.holder,
+                  agentType: identity.agentType,
+                  hostname: identity.hostname,
+                  sessionId: identity.sessionId,
+                  branch: identity.branch,
+                  worktree: identity.worktree,
+                  ttlMinutes: ttlRaw,
+                  force: isForce,
+                  project,
+                })
+              : await Promise.all(
+                  targetArgs.map((tid) =>
+                    storage.claimTicket({
+                      ticketId: tid,
+                      holder: identity.holder,
+                      agentType: identity.agentType,
+                      hostname: identity.hostname,
+                      sessionId: identity.sessionId,
+                      branch: identity.branch,
+                      worktree: identity.worktree,
+                      ttlMinutes: ttlRaw,
+                      force: isForce,
+                      project,
+                    })
+                  )
+                );
+            const affectedProjects = Array.from(
+              new Set(
+                results
+                  .map((r) => r.ticket?.projectDescriptor?.code || r.ticket?.meta?.project || r.lease?.project || project)
+                  .filter((p): p is string => Boolean(p))
+              )
+            );
+            await refreshCliSnapshotAfterMutation(storage, discovered, affectedProjects);
+            if (isJson) {
+              console.log(
+                JSON.stringify(
+                  {
+                    success: true,
+                    count: results.length,
+                    claimed: results.map((res) => ({
+                      ticketKey: res.lease.ticketKey,
+                      renewed: res.renewed,
+                      overridden: res.overridden || false,
+                      revision: res.ticket.meta.revision,
+                      sha1: res.ticket.sha1,
+                      lease: res.lease,
+                      ticket: {
+                        id: res.ticket.meta.id,
+                        project: res.ticket.meta.project,
+                        title: res.ticket.meta.title,
+                        status: res.ticket.meta.status,
+                        revision: res.ticket.meta.revision,
+                        sha1: res.ticket.sha1,
+                      },
+                    })),
+                  },
+                  null,
+                  2
+                )
+              );
+            } else {
+              console.log(
+                `${colors.green}✔ Claimed ${results.length} ticket lease(s)${colors.reset} for ${colors.bold}${identity.holder}${colors.reset}:`
+              );
+              for (const res of results) {
+                const actionLabel = res.overridden ? 'Overrode & claimed' : res.renewed ? 'Renewed' : 'Claimed';
+                console.log(
+                  `  - ${res.lease.ticketKey} (${actionLabel}, status: ${res.ticket.meta.status}, expires ${res.lease.expiresAt})`
+                );
+              }
+            }
+            return;
+          }
+
           const res = await storage.claimTicket({
             ticketId: targetArg,
             holder: identity.holder,
@@ -3703,8 +3795,6 @@ async function main(): Promise<void> {
           await refreshCliSnapshotAfterMutation(storage, discovered, [
             res.lease?.project || project,
           ]);
-          if (false) ({
-          });
           if (isJson) {
             console.log(JSON.stringify(res, null, 2));
           } else {
@@ -3720,7 +3810,7 @@ async function main(): Promise<void> {
 
         if (subAction === 'renew' || subAction === 'heartbeat') {
           if (!targetArg) {
-            console.error(`${colors.red}Error: Ticket ID is required (e.g. ese lease renew 69)${colors.reset}`);
+            console.error(`${colors.red}Error: Ticket ID is required (e.g. ese lease renew 69 or ese lease renew 69 70)${colors.reset}`);
             process.exit(1);
           }
           const identity = resolveWorkerIdentity({
@@ -3729,6 +3819,47 @@ async function main(): Promise<void> {
             sessionId,
             configDefaultAuthor: discovered.config?.defaultAuthor,
           });
+          if (isBatchLease) {
+            const leases = storage.renewLeases
+              ? await storage.renewLeases({
+                  ticketIds: targetArgs,
+                  holder,
+                  hostname: identity.hostname,
+                  sessionId: identity.sessionId,
+                  ttlMinutes: ttlRaw,
+                  force: isForce,
+                  project,
+                })
+              : await Promise.all(
+                  targetArgs.map((tid) =>
+                    storage.renewLease({
+                      ticketId: tid,
+                      holder,
+                      hostname: identity.hostname,
+                      sessionId: identity.sessionId,
+                      ttlMinutes: ttlRaw,
+                      force: isForce,
+                      project,
+                    })
+                  )
+                );
+            const affectedProjects = Array.from(
+              new Set(leases.map((l) => l.project || project).filter((p): p is string => Boolean(p)))
+            );
+            await refreshCliSnapshotAfterMutation(storage, discovered, affectedProjects);
+            if (isJson) {
+              console.log(JSON.stringify({ success: true, count: leases.length, leases }, null, 2));
+            } else {
+              console.log(`${colors.green}✔ Renewed ${leases.length} ticket lease(s):${colors.reset}`);
+              for (const lease of leases) {
+                console.log(
+                  `  - ${lease.ticketKey} for ${colors.bold}${lease.holder}${colors.reset} (expires ${lease.expiresAt})`
+                );
+              }
+            }
+            return;
+          }
+
           const lease = await storage.renewLease({
             ticketId: targetArg,
             holder,
@@ -3741,8 +3872,6 @@ async function main(): Promise<void> {
           await refreshCliSnapshotAfterMutation(storage, discovered, [
             lease.project || project,
           ]);
-          if (false) ({
-          });
           if (isJson) {
             console.log(JSON.stringify({ success: true, lease }, null, 2));
           } else {
@@ -3755,7 +3884,7 @@ async function main(): Promise<void> {
 
         if (subAction === 'release' || subAction === 'unlock') {
           if (!targetArg) {
-            console.error(`${colors.red}Error: Ticket ID is required (e.g. ese lease release 69)${colors.reset}`);
+            console.error(`${colors.red}Error: Ticket ID is required (e.g. ese lease release 69 or ese lease release 69 70)${colors.reset}`);
             process.exit(1);
           }
           const finalStatus = ((flags['status'] || flags['final-status'] || flags['finalStatus']) as TicketStatus) || undefined;
@@ -3787,19 +3916,6 @@ async function main(): Promise<void> {
             sessionId,
             configDefaultAuthor: discovered.config?.defaultAuthor,
           });
-          const res = await storage.releaseTicket({
-            ticketId: targetArg,
-            holder,
-            hostname: identity.hostname,
-            sessionId: identity.sessionId,
-            force: isForce,
-            project,
-          });
-          await refreshCliSnapshotAfterMutation(storage, discovered, [
-            res.previousLease?.project || project,
-          ]);
-          if (false) ({
-          });
           const hasReleaseProvenance = Boolean(
             releaseTag !== undefined ||
               releaseBranch !== undefined ||
@@ -3808,70 +3924,258 @@ async function main(): Promise<void> {
               releasePrs ||
               releaseRemovePrs
           );
-          let updatedTicket;
-          if (finalStatus || hasReleaseProvenance) {
-            const isTerminalStatus = finalStatus === 'Completed' || finalStatus === 'Rejected';
-            updatedTicket = await storage.updateTicket(res.ticketKey || targetArg, {
-              ...(finalStatus ? { status: finalStatus } : {}),
-              ...(isTerminalStatus ? { isActivePlanning: false } : {}),
-              ...(finalStatus === 'Completed' && res.previousLease?.branch
-                ? { defaultBranch: res.previousLease.branch }
-                : {}),
-              ...(releaseTag !== undefined ? { release: releaseTag } : {}),
-              ...(releaseBranch !== undefined ? { branch: releaseBranch } : {}),
-              ...(releaseCommits ? { commits: releaseCommits } : {}),
-              ...(releaseRemoveCommits ? { removeCommits: releaseRemoveCommits } : {}),
-              ...(releasePrs ? { prs: releasePrs } : {}),
-              ...(releaseRemovePrs ? { removePrs: releaseRemovePrs } : {}),
-              author: holder || res.previousLease?.holder || discovered.config?.defaultAuthor || 'Developer',
-            });
-          }
-          if (notes) {
-            await storage.addComment(res.ticketKey || targetArg, {
-              author: holder || res.previousLease?.holder || discovered.config?.defaultAuthor || 'Agent',
-              text: notes,
-            });
-          }
-          await refreshCliSnapshotAfterMutation(storage, discovered, [
-            updatedTicket?.projectDescriptor?.code || updatedTicket?.meta?.project || res.previousLease?.project || project,
-          ]);
-          if (false) {
-            ({
-            });
-          }
-          if (isJson) {
-            console.log(
-              JSON.stringify(
-                {
-                  ...res,
+
+          if (isBatchLease) {
+            const affectedProjSet = new Set<string>();
+            let mutatedAny = false;
+            let refreshed = false;
+            try {
+              const releaseResults = storage.releaseTickets
+                ? await storage.releaseTickets({
+                    ticketIds: targetArgs,
+                    holder,
+                    hostname: identity.hostname,
+                    sessionId: identity.sessionId,
+                    force: isForce,
+                    project,
+                  })
+                : await Promise.all(
+                    targetArgs.map((tid) =>
+                      storage.releaseTicket({
+                        ticketId: tid,
+                        holder,
+                        hostname: identity.hostname,
+                        sessionId: identity.sessionId,
+                        force: isForce,
+                        project,
+                      })
+                    )
+                  );
+              mutatedAny = releaseResults.some((r) => r.released);
+              for (const r of releaseResults) {
+                const match = String(r.ticketKey || '').match(/^([a-zA-Z0-9]+)-/);
+                const pCode = r.previousLease?.project || (match ? match[1] : undefined) || project;
+                if (pCode) affectedProjSet.add(pCode);
+              }
+
+              const updatedByKey = new Map<string, any>();
+              if (finalStatus || hasReleaseProvenance) {
+                const isTerminalStatus = finalStatus === 'Completed' || finalStatus === 'Rejected';
+                const baseUpdates: any = {
+                  ...(finalStatus ? { status: finalStatus } : {}),
+                  ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+                  ...(releaseTag !== undefined ? { release: releaseTag } : {}),
+                  ...(releaseBranch !== undefined ? { branch: releaseBranch } : {}),
+                  ...(releaseCommits ? { commits: releaseCommits } : {}),
+                  ...(releaseRemoveCommits ? { removeCommits: releaseRemoveCommits } : {}),
+                  ...(releasePrs ? { prs: releasePrs } : {}),
+                  ...(releaseRemovePrs ? { removePrs: releaseRemovePrs } : {}),
+                };
+                const groups = new Map<string, { keys: string[]; defaultBranch?: string; author: string }>();
+                for (const r of releaseResults) {
+                  const defBranch =
+                    finalStatus === 'Completed' && releaseBranch === undefined ? r.previousLease?.branch : undefined;
+                  const effectiveAuthor =
+                    holder || r.previousLease?.holder || discovered.config?.defaultAuthor || 'Developer';
+                  const groupKey = `${defBranch || ''}||${effectiveAuthor}`;
+                  let grp = groups.get(groupKey);
+                  if (!grp) {
+                    grp = { keys: [], defaultBranch: defBranch, author: effectiveAuthor };
+                    groups.set(groupKey, grp);
+                  }
+                  grp.keys.push(r.ticketKey);
+                }
+                for (const grp of groups.values()) {
+                  const groupUpdates = {
+                    ...baseUpdates,
+                    ...(grp.defaultBranch ? { defaultBranch: grp.defaultBranch } : {}),
+                    author: grp.author,
+                  };
+                  if (storage.updateTickets && grp.keys.length > 1) {
+                    const updatedList = await storage.updateTickets(grp.keys, groupUpdates);
+                    mutatedAny = true;
+                    for (const t of updatedList) {
+                      const pCode = t.projectDescriptor?.code || t.meta.project;
+                      if (pCode) affectedProjSet.add(pCode);
+                      updatedByKey.set(`${pCode}-${t.meta.id}`.toLowerCase(), t);
+                      if (finalStatus && t.meta.links) {
+                        for (const lnk of t.meta.links) {
+                          if (lnk.targetProject) affectedProjSet.add(lnk.targetProject);
+                        }
+                      }
+                    }
+                  } else {
+                    for (const key of grp.keys) {
+                      const t = await storage.updateTicket(key, groupUpdates);
+                      mutatedAny = true;
+                      const pCode = t.projectDescriptor?.code || t.meta.project;
+                      if (pCode) affectedProjSet.add(pCode);
+                      updatedByKey.set(key.toLowerCase(), t);
+                      if (finalStatus && t.meta.links) {
+                        for (const lnk of t.meta.links) {
+                          if (lnk.targetProject) affectedProjSet.add(lnk.targetProject);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              if (notes) {
+                for (const r of releaseResults) {
+                  await storage.addComment(r.ticketKey, {
+                    author: holder || r.previousLease?.holder || discovered.config?.defaultAuthor || 'Agent',
+                    text: notes,
+                  });
+                  mutatedAny = true;
+                }
+              }
+
+              await refreshCliSnapshotAfterMutation(storage, discovered, Array.from(affectedProjSet));
+              refreshed = true;
+
+              const items = releaseResults.map((r) => {
+                const updatedTicket = updatedByKey.get(r.ticketKey.toLowerCase());
+                return {
+                  ...r,
                   ...(updatedTicket
                     ? {
                         status: updatedTicket.meta.status,
                         isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
                         ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                        ...(updatedTicket.meta.release ? { release: updatedTicket.meta.release } : {}),
                         ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
                         ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
                         ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
                         sha1: updatedTicket.sha1,
                       }
                     : {}),
-                },
-                null,
-                2
-              )
-            );
-          } else {
-            if (res.released) {
-              console.log(
-                `${colors.green}✔ Released lease on Ticket ${res.ticketKey}${colors.reset}${
-                  res.previousLease ? ` (previously held by ${res.previousLease.holder})` : ''
-                }${finalStatus ? ` -> ${finalStatus}` : ''}`
-              );
-            } else {
-              console.log(`${colors.dim}Ticket ${res.ticketKey} had no active lease.${colors.reset}`);
+                };
+              });
+
+              if (isJson) {
+                console.log(JSON.stringify({ success: true, count: items.length, released: items }, null, 2));
+              } else {
+                const releasedCount = items.filter((i) => i.released).length;
+                console.log(
+                  `${colors.green}✔ Processed lease release for ${items.length} ticket(s)${colors.reset} (${releasedCount} released)${
+                    finalStatus ? ` -> ${finalStatus}` : ''
+                  }:`
+                );
+                for (const item of items) {
+                  if (item.released) {
+                    console.log(
+                      `  - ${item.ticketKey} released${item.previousLease ? ` (was ${item.previousLease.holder})` : ''}${
+                        finalStatus ? ` -> ${finalStatus}` : ''
+                      }`
+                    );
+                  } else {
+                    console.log(`  - ${item.ticketKey} (no active lease)${finalStatus ? ` -> ${finalStatus}` : ''}`);
+                  }
+                }
+              }
+              return;
+            } finally {
+              if (mutatedAny && !refreshed && affectedProjSet.size > 0) {
+                try {
+                  await refreshCliSnapshotAfterMutation(storage, discovered, Array.from(affectedProjSet));
+                } catch {}
+              }
             }
           }
-          return;
+
+          const affectedProjSet = new Set<string>();
+          let mutatedAny = false;
+          let refreshed = false;
+          try {
+            const res = await storage.releaseTicket({
+              ticketId: targetArg,
+              holder,
+              hostname: identity.hostname,
+              sessionId: identity.sessionId,
+              force: isForce,
+              project,
+            });
+            if (res.released) mutatedAny = true;
+            if (res.previousLease?.project) affectedProjSet.add(res.previousLease.project);
+            else if (project) affectedProjSet.add(project);
+
+            let updatedTicket;
+            if (finalStatus || hasReleaseProvenance) {
+              const isTerminalStatus = finalStatus === 'Completed' || finalStatus === 'Rejected';
+              updatedTicket = await storage.updateTicket(res.ticketKey || targetArg, {
+                ...(finalStatus ? { status: finalStatus } : {}),
+                ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+                ...(finalStatus === 'Completed' && res.previousLease?.branch
+                  ? { defaultBranch: res.previousLease.branch }
+                  : {}),
+                ...(releaseTag !== undefined ? { release: releaseTag } : {}),
+                ...(releaseBranch !== undefined ? { branch: releaseBranch } : {}),
+                ...(releaseCommits ? { commits: releaseCommits } : {}),
+                ...(releaseRemoveCommits ? { removeCommits: releaseRemoveCommits } : {}),
+                ...(releasePrs ? { prs: releasePrs } : {}),
+                ...(releaseRemovePrs ? { removePrs: releaseRemovePrs } : {}),
+                author: holder || res.previousLease?.holder || discovered.config?.defaultAuthor || 'Developer',
+              });
+              mutatedAny = true;
+              const uProj = updatedTicket.projectDescriptor?.code || updatedTicket.meta?.project;
+              if (uProj) affectedProjSet.add(uProj);
+              if (finalStatus && updatedTicket.meta?.links) {
+                for (const lnk of updatedTicket.meta.links) {
+                  if (lnk.targetProject) affectedProjSet.add(lnk.targetProject);
+                }
+              }
+            }
+            if (notes) {
+              await storage.addComment(res.ticketKey || targetArg, {
+                author: holder || res.previousLease?.holder || discovered.config?.defaultAuthor || 'Agent',
+                text: notes,
+              });
+              mutatedAny = true;
+            }
+            await refreshCliSnapshotAfterMutation(storage, discovered, Array.from(affectedProjSet));
+            refreshed = true;
+            if (isJson) {
+              console.log(
+                JSON.stringify(
+                  {
+                    ...res,
+                    ...(updatedTicket
+                      ? {
+                          status: updatedTicket.meta.status,
+                          isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
+                          ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                          ...(updatedTicket.meta.release ? { release: updatedTicket.meta.release } : {}),
+                          ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
+                          ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
+                          ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
+                          sha1: updatedTicket.sha1,
+                        }
+                      : {}),
+                  },
+                  null,
+                  2
+                )
+              );
+            } else {
+              if (res.released) {
+                console.log(
+                  `${colors.green}✔ Released lease on Ticket ${res.ticketKey}${colors.reset}${
+                    res.previousLease ? ` (previously held by ${res.previousLease.holder})` : ''
+                  }${finalStatus ? ` -> ${finalStatus}` : ''}`
+                );
+              } else {
+                console.log(`${colors.dim}Ticket ${res.ticketKey} had no active lease.${colors.reset}`);
+              }
+            }
+            return;
+          } finally {
+            if (mutatedAny && !refreshed && affectedProjSet.size > 0) {
+              try {
+                await refreshCliSnapshotAfterMutation(storage, discovered, Array.from(affectedProjSet));
+              } catch {}
+            }
+          }
         }
 
         console.error(`${colors.red}Error: Unknown lease action "${subAction}". Valid actions: claim, renew, release, list${colors.reset}`);

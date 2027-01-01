@@ -33,9 +33,9 @@ When Esedre MCP is active in your agent session (`.agents/mcp.json` or `.agents/
 | `esedre_save_plan` | Save implementation plan markdown with OCC | `ticketId`, `planMarkdown`/`plan`/`content`, `lastHash` |
 | `esedre_create_ticket` | Mint one or more tickets with auto sequential IDs (supports `tickets[]` atomic batch mode with single snapshot refresh, retro-ticketing `status`, and initial `comment`/`notes` at revision 1; omits `detail`, `comments`, and `planMarkdown` unless `includeDetails`/`includePlan`/`includeContent: true`) | `title` (max 48 chars) or `tickets[]`, `type`, `project`, `status`, `priority`, `milestone`, `release`, `featureFlag`, `effort`, `summary`, `detail`, `plan`, `comment`/`notes`, `branch`, `commit`/`commits`, `pr`/`prs`, `links` (`[{ relation, targetTicketId }]`), `includeDetails`, `includePlan`, `includeContent`, `includeRaw` |
 | `esedre_update_ticket` | Update one or more tickets' attributes & Git provenance with OCC (pass `ticketIds[]` + optional `lastHashes` to apply shared fields atomically with one snapshot refresh and compact receipt; single-ticket mode also supports `title`, `summary`, `detail`, `plan`, and `lastHash`) | `ticketId`/`ticketIds`, `status`, `type`, `priority`, `milestone`, `release`, `title`, `summary`, `detail`, `detailMarkdown`, `plan`, `branch`, `commit`/`commits`, `unlinkCommit`, `pr`/`prs`, `unlinkPr`, `comment`, `links`, `complexity`, `effort`, `inDevelopment`, `featureFlag`, `lastHash`/`lastHashes`, `includePlan`, `includeDetails`, `includeContent`, `includeRaw` |
-| `esedre_claim_ticket` | Claim an ephemeral TTL lease on a ticket (`In Development`, returns updated `sha1` & `revision`, preserves OCC `lastHash` continuity, and adopts pre-claimed leases on matching same-host `sessionId`) | `ticketId`, `holder`/`workerId`, `agentType`/`system`, `sessionId`, `ttlMinutes`, `branch`, `force` |
-| `esedre_renew_lease` | Extend an active ticket lease TTL (recognizes matching `holder` or same-host `sessionId` relay ownership) | `ticketId`, `holder`/`workerId`, `sessionId`, `system`, `ttlMinutes`, `force` |
-| `esedre_release_ticket` | Release a ticket lease (recognizes matching `holder` or same-host `sessionId`), retain lease `branch` on `Completed`, and optionally record `release` / commits / PRs | `ticketId`, `holder`/`workerId`, `sessionId`, `system`, `finalStatus`, `release`, `branch`, `commit`/`commits`, `pr`/`prs`, `notes`, `force` |
+| `esedre_claim_ticket` | Claim an ephemeral TTL lease on one or more tickets (`In Development`, returns updated `sha1` & `revision`, preserves OCC `lastHash` continuity, adopts pre-claimed leases on matching same-host `sessionId`, and supports `ticketIds[]` atomic batch claiming with one snapshot refresh) | `ticketId`/`ticketIds`, `holder`/`workerId`, `agentType`/`system`, `sessionId`, `ttlMinutes`, `branch`, `force`, `project` |
+| `esedre_renew_lease` | Extend one or more active ticket lease TTLs (supports `ticketIds[]` atomic batch renewal with one snapshot refresh; recognizes matching `holder` or same-host `sessionId` relay ownership) | `ticketId`/`ticketIds`, `holder`/`workerId`, `sessionId`, `system`, `ttlMinutes`, `force`, `project` |
+| `esedre_release_ticket` | Release one or more ticket leases (supports `ticketIds[]` atomic batch release with one snapshot refresh; recognizes matching `holder` or same-host `sessionId`), retain lease `branch` on `Completed`, and optionally record `release` / commits / PRs | `ticketId`/`ticketIds`, `holder`/`workerId`, `sessionId`, `system`, `finalStatus`, `release`, `branch`, `commit`/`commits`, `pr`/`prs`, `notes`, `force`, `project` |
 | `esedre_list_leases` | List all active unexpired ticket leases | `project` |
 | `esedre_link_ticket` | Establish bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `relation` (`relates-to` \| `blocks` \| `parent-of` \| `duplicates`), `targetTicketId`/`targetTicketIds`, `author` |
 | `esedre_unlink_ticket` | Remove bi-directional ticket relationship(s) | `sourceTicketId`/`id`, `targetTicketId`/`targetTicketIds`, `relation` |
@@ -102,11 +102,11 @@ When authoring or updating a ticket's `detail.md` (via `--detail`, `--file`, or 
 
 ### Ticket Leases (`ese lease`)
 ```bash
-.esedre/ese lease claim <ticketId> [--worker-id <id>] [--session-id <id>] [--system <name>] [--ttl <minutes>] [--branch <branch>] [--force] [--json]
-.esedre/ese lease renew <ticketId> [--worker-id <id>] [--session-id <id>] [--system <name>] [--ttl <minutes>] [--force] [--json]
-.esedre/ese lease release <ticketId> [--worker-id <id>] [--session-id <id>] [--system <name>] [--status <Completed|Planned>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
+.esedre/ese lease claim <ticketId...> [--worker-id <id>] [--session-id <id>] [--system <name>] [--ttl <minutes>] [--branch <branch>] [--force] [--json]
+.esedre/ese lease renew <ticketId...> [--worker-id <id>] [--session-id <id>] [--system <name>] [--ttl <minutes>] [--force] [--json]
+.esedre/ese lease release <ticketId...> [--worker-id <id>] [--session-id <id>] [--system <name>] [--status <Completed|Planned>] [--release <ver>] [--commit <sha|HEAD|url>] [--pr <n|url>] [--notes "..."] [--force] [--json]
 .esedre/ese lease list [-p|--project <code|all>] [--json]
-# Top-level aliases: ese claim, ese renew, ese release, ese leases
+# Top-level aliases (also support multiple ticket IDs): ese claim, ese renew, ese release, ese leases
 ```
 
 ### Append, Edit, or Delete Comments

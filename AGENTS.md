@@ -155,7 +155,7 @@
    - `ese.cmd` / `esedre.cmd` must dispatch via `call :run %*` and `goto :eof` without `:done` labels. `ese.ps1` / `esedre.ps1` must enforce UTF-8 console encodings at startup.
 5. **Ticket Leases (`ese lease`)**:
    - Ephemeral ticket leases (`projects/<Code>/tickets/<id>/lease.json`) provide TTL-backed mutual exclusion across concurrent agent sessions, subagents, CLI workflows, and remote machines without overwriting durable `meta.assignee`.
-   - CLI: `ese lease [claim|release|renew|list]` (and top-level aliases `ese claim|release|renew|leases`). MCP: `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket`, `esedre_list_leases`.
+   - CLI: `ese lease [claim|release|renew|list] <id...>` (and top-level aliases `ese claim|release|renew|leases`). MCP: `esedre_claim_ticket`, `esedre_renew_lease`, `esedre_release_ticket` (supporting both singular `ticketId` and atomic batch `ticketIds[]` / `ids[]` with upfront conflict validation and single snapshot refresh), `esedre_list_leases`.
    - Same-host `sessionId` relay handover (`isMatchingLeaseOwner`): when an active lease has a non-empty `sessionId` and the caller presents a matching non-empty `sessionId` on the same `hostname` (case-insensitive), `claim`, `renew`, and `release` recognize ownership and adopt/update `holder` without requiring `force: true`; mismatched `(holder, sessionId)` or cross-host callers still throw `EsedreLeaseConflictError`.
 6. **Storage Migration & Multi-Version Compatibility Engine (`src/migrations/`)**:
    - `project.json` and ticket `meta.json` stamp `schemaVersion` (`CURRENT_DATA_VERSION`) and `esedreVersion` (`CURRENT_ESEDRE_VERSION`).

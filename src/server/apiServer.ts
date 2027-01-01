@@ -1275,8 +1275,52 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
 
         if (pathname === '/api/planning/leases/claim') {
           invalidateApiCache();
-          const { ticketId, holder, agentType, hostname, sessionId, branch, worktree, ttlMinutes, force, project } = body;
-          if (!ticketId) {
+          const { ticketId, ticketIds, ids, holder, agentType, hostname, sessionId, branch, worktree, ttlMinutes, force, project } = body || {};
+          const rawBatchIds = ticketIds !== undefined ? ticketIds : ids;
+          const hasSingle = ticketId !== undefined && ticketId !== null && String(ticketId).trim() !== '';
+          const hasBatch = rawBatchIds !== undefined;
+          if (hasSingle && hasBatch) {
+            sendJson(res, 400, { error: 'Provide either ticketId or ticketIds, not both.' });
+            return true;
+          }
+          if (hasBatch) {
+            if (!Array.isArray(rawBatchIds) || rawBatchIds.length === 0) {
+              sendJson(res, 400, { error: 'ticketIds must be a non-empty array of ticket IDs.' });
+              return true;
+            }
+            const results = reqStorage.claimTickets
+              ? await reqStorage.claimTickets({
+                  ticketIds: rawBatchIds,
+                  holder,
+                  agentType,
+                  hostname,
+                  sessionId,
+                  branch,
+                  worktree,
+                  ttlMinutes,
+                  force: Boolean(force),
+                  project,
+                })
+              : await Promise.all(
+                  rawBatchIds.map((id: any) =>
+                    reqStorage.claimTicket({
+                      ticketId: id,
+                      holder,
+                      agentType,
+                      hostname,
+                      sessionId,
+                      branch,
+                      worktree,
+                      ttlMinutes,
+                      force: Boolean(force),
+                      project,
+                    })
+                  )
+                );
+            sendJson(res, 200, { success: true, count: results.length, results });
+            return true;
+          }
+          if (!hasSingle) {
             sendJson(res, 400, { error: 'ticketId is required.' });
             return true;
           }
@@ -1298,8 +1342,46 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
 
         if (pathname === '/api/planning/leases/renew') {
           invalidateApiCache();
-          const { ticketId, holder, hostname, sessionId, ttlMinutes, force, project } = body;
-          if (!ticketId) {
+          const { ticketId, ticketIds, ids, holder, hostname, sessionId, ttlMinutes, force, project } = body || {};
+          const rawBatchIds = ticketIds !== undefined ? ticketIds : ids;
+          const hasSingle = ticketId !== undefined && ticketId !== null && String(ticketId).trim() !== '';
+          const hasBatch = rawBatchIds !== undefined;
+          if (hasSingle && hasBatch) {
+            sendJson(res, 400, { error: 'Provide either ticketId or ticketIds, not both.' });
+            return true;
+          }
+          if (hasBatch) {
+            if (!Array.isArray(rawBatchIds) || rawBatchIds.length === 0) {
+              sendJson(res, 400, { error: 'ticketIds must be a non-empty array of ticket IDs.' });
+              return true;
+            }
+            const leases = reqStorage.renewLeases
+              ? await reqStorage.renewLeases({
+                  ticketIds: rawBatchIds,
+                  holder,
+                  hostname,
+                  sessionId,
+                  ttlMinutes,
+                  force: Boolean(force),
+                  project,
+                })
+              : await Promise.all(
+                  rawBatchIds.map((id: any) =>
+                    reqStorage.renewLease({
+                      ticketId: id,
+                      holder,
+                      hostname,
+                      sessionId,
+                      ttlMinutes,
+                      force: Boolean(force),
+                      project,
+                    })
+                  )
+                );
+            sendJson(res, 200, { success: true, count: leases.length, leases });
+            return true;
+          }
+          if (!hasSingle) {
             sendJson(res, 400, { error: 'ticketId is required.' });
             return true;
           }
@@ -1320,6 +1402,8 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
           invalidateApiCache();
           const {
             ticketId,
+            ticketIds,
+            ids,
             holder,
             hostname,
             sessionId,
@@ -1340,18 +1424,14 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             unlinkPr,
             removePrs,
           } = body || {};
-          if (!ticketId) {
-            sendJson(res, 400, { error: 'ticketId is required.' });
+          const rawBatchIds = ticketIds !== undefined ? ticketIds : ids;
+          const hasSingle = ticketId !== undefined && ticketId !== null && String(ticketId).trim() !== '';
+          const hasBatch = rawBatchIds !== undefined;
+          if (hasSingle && hasBatch) {
+            sendJson(res, 400, { error: 'Provide either ticketId or ticketIds, not both.' });
             return true;
           }
-          const result = await reqStorage.releaseTicket({
-            ticketId,
-            holder,
-            hostname,
-            sessionId,
-            force: Boolean(force),
-            project,
-          });
+
           const targetStatus = (finalStatus || status) as any;
           const commitsList =
             commits === null
@@ -1391,6 +1471,129 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
             (Array.isArray(prsList) && prsList.length > 0) ||
             removePrsList.length > 0;
 
+          if (hasBatch) {
+            if (!Array.isArray(rawBatchIds) || rawBatchIds.length === 0) {
+              sendJson(res, 400, { error: 'ticketIds must be a non-empty array of ticket IDs.' });
+              return true;
+            }
+            const releaseResults = reqStorage.releaseTickets
+              ? await reqStorage.releaseTickets({
+                  ticketIds: rawBatchIds,
+                  holder,
+                  hostname,
+                  sessionId,
+                  force: Boolean(force),
+                  project,
+                })
+              : await Promise.all(
+                  rawBatchIds.map((id: any) =>
+                    reqStorage.releaseTicket({
+                      ticketId: id,
+                      holder,
+                      hostname,
+                      sessionId,
+                      force: Boolean(force),
+                      project,
+                    })
+                  )
+                );
+
+            const updatedByKey = new Map<string, any>();
+            if (targetStatus || hasProvenanceUpdates) {
+              const isTerminalStatus = targetStatus === 'Completed' || targetStatus === 'Rejected';
+              const baseUpdates: any = {
+                ...(targetStatus ? { status: targetStatus } : {}),
+                ...(isTerminalStatus ? { isActivePlanning: false } : {}),
+                ...(release !== undefined ? { release } : {}),
+                ...(branch !== undefined ? { branch } : {}),
+                ...(commitsList === null || (Array.isArray(commitsList) && commitsList.length > 0)
+                  ? { commits: commitsList }
+                  : {}),
+                ...(removeCommitsList.length > 0 ? { removeCommits: removeCommitsList } : {}),
+                ...(prsList === null || (Array.isArray(prsList) && prsList.length > 0)
+                  ? { prs: prsList }
+                  : {}),
+                ...(removePrsList.length > 0 ? { removePrs: removePrsList } : {}),
+              };
+              // Group by effective (defaultBranch, author) so updateTickets can batch shared updates cleanly
+              const groups = new Map<string, { keys: string[]; defaultBranch?: string; author?: string }>();
+              for (const r of releaseResults) {
+                const defBranch = targetStatus === 'Completed' && branch === undefined ? r.previousLease?.branch : undefined;
+                const effectiveAuthor = holder || r.previousLease?.holder || undefined;
+                const groupKey = `${defBranch || ''}||${effectiveAuthor || ''}`;
+                let grp = groups.get(groupKey);
+                if (!grp) {
+                  grp = { keys: [], defaultBranch: defBranch, author: effectiveAuthor };
+                  groups.set(groupKey, grp);
+                }
+                grp.keys.push(r.ticketKey);
+              }
+              for (const grp of groups.values()) {
+                const groupUpdates = {
+                  ...baseUpdates,
+                  ...(grp.defaultBranch ? { defaultBranch: grp.defaultBranch } : {}),
+                  ...(grp.author ? { author: grp.author } : {}),
+                };
+                if (reqStorage.updateTickets && grp.keys.length > 1) {
+                  const updatedList = await reqStorage.updateTickets(grp.keys, groupUpdates);
+                  for (const t of updatedList) {
+                    const k = `${t.projectDescriptor?.code || t.meta.project}-${t.meta.id}`.toLowerCase();
+                    updatedByKey.set(k, t);
+                  }
+                } else {
+                  for (const key of grp.keys) {
+                    const t = await reqStorage.updateTicket(key, groupUpdates);
+                    updatedByKey.set(key.toLowerCase(), t);
+                  }
+                }
+              }
+            }
+
+            if (notes) {
+              for (const r of releaseResults) {
+                await reqStorage.addComment(r.ticketKey, {
+                  author: holder || r.previousLease?.holder || 'Developer',
+                  text: notes,
+                });
+              }
+            }
+
+            const items = releaseResults.map((r) => {
+              const updatedTicket = updatedByKey.get(r.ticketKey.toLowerCase());
+              return {
+                ...r,
+                ...(updatedTicket
+                  ? {
+                      status: updatedTicket.meta.status,
+                      isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
+                      ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                      ...(updatedTicket.meta.release ? { release: updatedTicket.meta.release } : {}),
+                      ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
+                      ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
+                      ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),
+                      sha1: updatedTicket.sha1,
+                      ticket: updatedTicket,
+                    }
+                  : {}),
+              };
+            });
+            sendJson(res, 200, { success: true, count: items.length, results: items });
+            return true;
+          }
+
+          if (!hasSingle) {
+            sendJson(res, 400, { error: 'ticketId is required.' });
+            return true;
+          }
+          const result = await reqStorage.releaseTicket({
+            ticketId,
+            holder,
+            hostname,
+            sessionId,
+            force: Boolean(force),
+            project,
+          });
+
           let updatedTicket;
           if (targetStatus || hasProvenanceUpdates) {
             const isTerminalStatus = targetStatus === 'Completed' || targetStatus === 'Rejected';
@@ -1429,6 +1632,7 @@ export function createApiHandler(storage: StorageAdapter, workspaceRoot: string)
                   status: updatedTicket.meta.status,
                   isActivePlanning: Boolean(updatedTicket.meta.isActivePlanning),
                   ...(updatedTicket.meta.completedAt ? { completedAt: updatedTicket.meta.completedAt } : {}),
+                  ...(updatedTicket.meta.release ? { release: updatedTicket.meta.release } : {}),
                   ...(updatedTicket.meta.branch ? { branch: updatedTicket.meta.branch } : {}),
                   ...(updatedTicket.meta.commits ? { commits: updatedTicket.meta.commits } : {}),
                   ...(updatedTicket.meta.prs ? { prs: updatedTicket.meta.prs } : {}),

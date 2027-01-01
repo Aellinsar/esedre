@@ -315,6 +315,10 @@ export interface ClaimLeaseInput {
   project?: string;
 }
 
+export interface BatchClaimLeaseInput extends Omit<ClaimLeaseInput, 'ticketId'> {
+  ticketIds: Array<number | string>;
+}
+
 export interface RenewLeaseInput {
   ticketId: number | string;
   holder?: string;
@@ -323,6 +327,10 @@ export interface RenewLeaseInput {
   ttlMinutes?: number;
   force?: boolean;
   project?: string;
+}
+
+export interface BatchRenewLeaseInput extends Omit<RenewLeaseInput, 'ticketId'> {
+  ticketIds: Array<number | string>;
 }
 
 export interface ReleaseLeaseInput {
@@ -334,11 +342,21 @@ export interface ReleaseLeaseInput {
   project?: string;
 }
 
+export interface BatchReleaseLeaseInput extends Omit<ReleaseLeaseInput, 'ticketId'> {
+  ticketIds: Array<number | string>;
+}
+
 export interface ClaimLeaseResult {
   lease: TicketLease;
   ticket: EsedreTicket;
   renewed: boolean;
   overridden?: boolean;
+}
+
+export interface ReleaseLeaseResult {
+  released: boolean;
+  ticketKey: string;
+  previousLease?: TicketLease;
 }
 
 export class EsedreLeaseConflictError extends Error {

@@ -21,9 +21,13 @@ import {
   TicketLinkRelation,
   TicketLease,
   ClaimLeaseInput,
+  BatchClaimLeaseInput,
   RenewLeaseInput,
+  BatchRenewLeaseInput,
   ReleaseLeaseInput,
+  BatchReleaseLeaseInput,
   ClaimLeaseResult,
+  ReleaseLeaseResult,
   EsedreConflictError,
   EsedreLeaseConflictError,
   GitSyncStatusReport,
@@ -972,6 +976,41 @@ export class HttpStorageAdapter implements StorageAdapter {
     return data;
   }
 
+  public async claimTickets(input: BatchClaimLeaseInput): Promise<ClaimLeaseResult[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+    const effectiveProject = input.project || this.config.projectCode;
+    const qualifiedIds: string[] = [];
+    const seen = new Set<string>();
+    const targetProjects = new Set<string>();
+    for (const id of input.ticketIds) {
+      const qualified = this.qualifyTicketId(id, effectiveProject);
+      const lower = qualified.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        qualifiedIds.push(qualified);
+        const prefixMatch = qualified.match(/^([a-zA-Z0-9]{1,8})-\d+$/);
+        const proj = prefixMatch ? prefixMatch[1] : effectiveProject;
+        if (proj) targetProjects.add(proj);
+      }
+    }
+    const singleProject = targetProjects.size === 1 ? Array.from(targetProjects)[0] : effectiveProject;
+    const identity = this.resolveClientIdentity({ ...input, project: singleProject });
+    const { worktree: _omitLocalWorktree, ticketIds: _omitIds, ...restInput } = input;
+    const { data } = await this.request<{ results?: ClaimLeaseResult[] }>('POST', '/api/planning/leases/claim', {
+      ...restInput,
+      ticketIds: qualifiedIds,
+      project: singleProject,
+      holder: identity.holder,
+      hostname: identity.hostname,
+      ...(identity.agentType ? { agentType: identity.agentType } : {}),
+      ...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
+      ...(identity.branch ? { branch: identity.branch } : {}),
+    });
+    return Array.isArray(data?.results) ? data.results : [];
+  }
+
   public async renewLease(input: RenewLeaseInput): Promise<TicketLease> {
     const effectiveProject = input.project || this.config.projectCode;
     const qualified = this.qualifyTicketId(input.ticketId, effectiveProject);
@@ -992,9 +1031,42 @@ export class HttpStorageAdapter implements StorageAdapter {
     return data.lease;
   }
 
+  public async renewLeases(input: BatchRenewLeaseInput): Promise<TicketLease[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+    const effectiveProject = input.project || this.config.projectCode;
+    const qualifiedIds: string[] = [];
+    const seen = new Set<string>();
+    for (const id of input.ticketIds) {
+      const qualified = this.qualifyTicketId(id, effectiveProject);
+      const lower = qualified.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        qualifiedIds.push(qualified);
+      }
+    }
+    const identity = this.resolveClientIdentity({
+      holder: input.holder,
+      hostname: input.hostname,
+      sessionId: input.sessionId,
+      project: effectiveProject,
+    });
+    const { ticketIds: _omitIds, ...restInput } = input;
+    const { data } = await this.request<{ leases?: TicketLease[] }>('POST', '/api/planning/leases/renew', {
+      ...restInput,
+      ticketIds: qualifiedIds,
+      project: effectiveProject,
+      holder: input.holder || identity.holder,
+      hostname: identity.hostname,
+      ...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
+    });
+    return Array.isArray(data?.leases) ? data.leases : [];
+  }
+
   public async releaseTicket(
     input: ReleaseLeaseInput
-  ): Promise<{ released: boolean; ticketKey: string; previousLease?: TicketLease }> {
+  ): Promise<ReleaseLeaseResult> {
     const effectiveProject = input.project || this.config.projectCode;
     const qualified = this.qualifyTicketId(input.ticketId, effectiveProject);
     const identity = this.resolveClientIdentity({
@@ -1020,6 +1092,50 @@ export class HttpStorageAdapter implements StorageAdapter {
       ticketKey: data?.ticketKey || String(qualified),
       ...(data?.previousLease ? { previousLease: data.previousLease } : {}),
     };
+  }
+
+  public async releaseTickets(input: BatchReleaseLeaseInput): Promise<ReleaseLeaseResult[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+    const effectiveProject = input.project || this.config.projectCode;
+    const qualifiedIds: string[] = [];
+    const seen = new Set<string>();
+    for (const id of input.ticketIds) {
+      const qualified = this.qualifyTicketId(id, effectiveProject);
+      const lower = qualified.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        qualifiedIds.push(qualified);
+      }
+    }
+    const identity = this.resolveClientIdentity({
+      holder: input.holder,
+      hostname: input.hostname,
+      sessionId: input.sessionId,
+      project: effectiveProject,
+    });
+    const { ticketIds: _omitIds, ...restInput } = input;
+    const { data } = await this.request<{ results?: ReleaseLeaseResult[] }>(
+      'POST',
+      '/api/planning/leases/release',
+      {
+        ...restInput,
+        ticketIds: qualifiedIds,
+        project: effectiveProject,
+        holder: input.holder || identity.holder,
+        hostname: identity.hostname,
+        ...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
+      }
+    );
+    if (!Array.isArray(data?.results)) {
+      return [];
+    }
+    return data.results.map((item) => ({
+      released: Boolean(item?.released),
+      ticketKey: item?.ticketKey || '',
+      ...(item?.previousLease ? { previousLease: item.previousLease } : {}),
+    }));
   }
 
   public async getTicketLease(id: number | string, projectCode?: string): Promise<TicketLease | null> {

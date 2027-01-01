@@ -17,9 +17,13 @@ import {
   TicketLinkRelation,
   TicketLease,
   ClaimLeaseInput,
+  BatchClaimLeaseInput,
   RenewLeaseInput,
+  BatchRenewLeaseInput,
   ReleaseLeaseInput,
+  BatchReleaseLeaseInput,
   ClaimLeaseResult,
+  ReleaseLeaseResult,
   EsedreLeaseConflictError,
   GitSyncStatusReport,
   GitSyncResult,
@@ -881,6 +885,65 @@ export class SecurityFilter implements StorageAdapter {
     }
   }
 
+  public async claimTickets(input: BatchClaimLeaseInput): Promise<ClaimLeaseResult[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+    if (input.project && !isProjectAuthorized(input.project, this.config.allowedProjects)) {
+      throw new EsedreAuthorizationError(input.project);
+    }
+    const resolvedIds: Array<number | string> = [];
+    const seen = new Set<string>();
+    for (const rawId of input.ticketIds) {
+      const { lookupId, ticket } = await this.resolveTicketLookup(rawId, input.project);
+      if (!ticket) {
+        throw new Error(`Ticket #${rawId} not found`);
+      }
+      const code = ticket.projectDescriptor?.code || ticket.meta.project;
+      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(code);
+      }
+      const norm = String(lookupId).trim().toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        resolvedIds.push(lookupId);
+      }
+    }
+    try {
+      if (this.target.claimTickets) {
+        const results = await this.target.claimTickets({
+          ...input,
+          ticketIds: resolvedIds,
+          project: input.project || this.config.projectCode,
+        });
+        return results.map((res) => ({
+          ...res,
+          lease: this.redactLease(res.lease)!,
+          ticket: this.redactLinks(res.ticket),
+        }));
+      }
+      const results: ClaimLeaseResult[] = [];
+      for (const lookupId of resolvedIds) {
+        const res = await this.target.claimTicket({
+          ...input,
+          ticketId: lookupId,
+          project: input.project || this.config.projectCode,
+        });
+        results.push({
+          ...res,
+          lease: this.redactLease(res.lease)!,
+          ticket: this.redactLinks(res.ticket),
+        });
+      }
+      return results;
+    } catch (err: any) {
+      if (err instanceof EsedreLeaseConflictError) {
+        throw new EsedreLeaseConflictError(err.ticketKey, this.redactLease(err.activeLease)!);
+      }
+      throw err;
+    }
+  }
+
   public async renewLease(input: RenewLeaseInput): Promise<TicketLease> {
     if (input.project && !isProjectAuthorized(input.project, this.config.allowedProjects)) {
       throw new EsedreAuthorizationError(input.project);
@@ -901,9 +964,60 @@ export class SecurityFilter implements StorageAdapter {
     return this.redactLease(lease)!;
   }
 
+  public async renewLeases(input: BatchRenewLeaseInput): Promise<TicketLease[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+    if (input.project && !isProjectAuthorized(input.project, this.config.allowedProjects)) {
+      throw new EsedreAuthorizationError(input.project);
+    }
+    const resolvedIds: Array<number | string> = [];
+    const seen = new Set<string>();
+    for (const rawId of input.ticketIds) {
+      const { lookupId, ticket } = await this.resolveTicketLookup(rawId, input.project);
+      if (!ticket) {
+        throw new Error(`Ticket #${rawId} not found`);
+      }
+      const code = ticket.projectDescriptor?.code || ticket.meta.project;
+      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(code);
+      }
+      const norm = String(lookupId).trim().toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        resolvedIds.push(lookupId);
+      }
+    }
+    try {
+      if (this.target.renewLeases) {
+        const leases = await this.target.renewLeases({
+          ...input,
+          ticketIds: resolvedIds,
+          project: input.project || this.config.projectCode,
+        });
+        return leases.map((l) => this.redactLease(l)!);
+      }
+      const leases: TicketLease[] = [];
+      for (const lookupId of resolvedIds) {
+        const lease = await this.target.renewLease({
+          ...input,
+          ticketId: lookupId,
+          project: input.project || this.config.projectCode,
+        });
+        leases.push(this.redactLease(lease)!);
+      }
+      return leases;
+    } catch (err: any) {
+      if (err instanceof EsedreLeaseConflictError) {
+        throw new EsedreLeaseConflictError(err.ticketKey, this.redactLease(err.activeLease)!);
+      }
+      throw err;
+    }
+  }
+
   public async releaseTicket(
     input: ReleaseLeaseInput
-  ): Promise<{ released: boolean; ticketKey: string; previousLease?: TicketLease }> {
+  ): Promise<ReleaseLeaseResult> {
     if (input.project && !isProjectAuthorized(input.project, this.config.allowedProjects)) {
       throw new EsedreAuthorizationError(input.project);
     }
@@ -924,6 +1038,63 @@ export class SecurityFilter implements StorageAdapter {
       ...res,
       ...(res.previousLease ? { previousLease: this.redactLease(res.previousLease) } : {}),
     };
+  }
+
+  public async releaseTickets(input: BatchReleaseLeaseInput): Promise<ReleaseLeaseResult[]> {
+    if (!Array.isArray(input.ticketIds) || input.ticketIds.length === 0) {
+      return [];
+    }
+    if (input.project && !isProjectAuthorized(input.project, this.config.allowedProjects)) {
+      throw new EsedreAuthorizationError(input.project);
+    }
+    const resolvedIds: Array<number | string> = [];
+    const seen = new Set<string>();
+    for (const rawId of input.ticketIds) {
+      const { lookupId, ticket } = await this.resolveTicketLookup(rawId, input.project);
+      if (!ticket) {
+        throw new Error(`Ticket #${rawId} not found`);
+      }
+      const code = ticket.projectDescriptor?.code || ticket.meta.project;
+      if (code && !isProjectAuthorized(code, this.config.allowedProjects)) {
+        throw new EsedreAuthorizationError(code);
+      }
+      const norm = String(lookupId).trim().toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        resolvedIds.push(lookupId);
+      }
+    }
+    try {
+      if (this.target.releaseTickets) {
+        const results = await this.target.releaseTickets({
+          ...input,
+          ticketIds: resolvedIds,
+          project: input.project || this.config.projectCode,
+        });
+        return results.map((res) => ({
+          ...res,
+          ...(res.previousLease ? { previousLease: this.redactLease(res.previousLease) } : {}),
+        }));
+      }
+      const results: ReleaseLeaseResult[] = [];
+      for (const lookupId of resolvedIds) {
+        const res = await this.target.releaseTicket({
+          ...input,
+          ticketId: lookupId,
+          project: input.project || this.config.projectCode,
+        });
+        results.push({
+          ...res,
+          ...(res.previousLease ? { previousLease: this.redactLease(res.previousLease) } : {}),
+        });
+      }
+      return results;
+    } catch (err: any) {
+      if (err instanceof EsedreLeaseConflictError) {
+        throw new EsedreLeaseConflictError(err.ticketKey, this.redactLease(err.activeLease)!);
+      }
+      throw err;
+    }
   }
 
   public async getTicketLease(id: number | string, projectCode?: string): Promise<TicketLease | null> {
